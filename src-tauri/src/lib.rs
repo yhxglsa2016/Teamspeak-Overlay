@@ -110,38 +110,20 @@ pub fn run() -> Result<(), StartupError> {
             let config_ready = config.is_ok();
             app.manage(config);
             app.manage(commands::config::ConfigSyncCoordinator::new());
-            let bridge_runtime: Option<Arc<config::bridge::BridgeRuntime>> = if config_ready {
-                let async_handle = tauri::async_runtime::handle();
-                let tokio_handle = async_handle.inner().clone();
-                let _entered = tokio_handle.enter();
-                match config::bridge::BridgeRuntime::initialize_app_data(
-                    &initial_config,
-                    |_event| {},
-                ) {
-                    Ok(runtime) => Some(Arc::new(runtime)),
-                    Err(error) => {
-                        tracing::warn!(%error, "TS3 Bridge 初始化失败");
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            app.manage(bridge_runtime);
-
             let initial_source_mode: domain::DataSourceMode =
                 initial_config.data_source.mode.into();
             let initial_preferred = match initial_config.data_source.default_preferred {
                 config::PreferredSource::Ts6 => PreferredSource::Ts6,
                 config::PreferredSource::Ts3 => PreferredSource::Ts3,
             };
-            let initial_voice = initial_config.overlays.voice;
+            let initial_voice = initial_config.overlays.voice.clone();
             let initial_voice_visible = initial_voice.visible;
             let overlay_manager = overlay::OverlayManager::new(app.handle().clone(), initial_voice);
             app.manage(overlay_manager);
 
             let handle = app.handle().clone();
             let voice_store = Arc::new(voice::VoiceStateStore::new(move |event| {
+                // Store 在持锁时调用此闭包。主线程调度可能内联执行，回调只使用事件载荷。
                 voice::events::emit(&handle, event);
                 match event {
                     voice::VoiceEvent::Snapshot { has_valid_data, .. }
@@ -249,6 +231,45 @@ pub fn run() -> Result<(), StartupError> {
                 active_source,
             )?;
             app.manage(tray);
+            let bridge_runtime = if config_ready {
+                let driver = std::sync::Mutex::new(sources::ts3::runtime::Ts3Runtime::new(
+                    Arc::clone(&coordinator),
+                ));
+                let bridge = config::bridge::BridgeRuntime::for_app_data(move |event| {
+                    if let Ok(mut driver) = driver.lock() {
+                        driver.consume(event);
+                    }
+                });
+                match bridge {
+                    Ok(mut runtime) => {
+                        let async_handle = tauri::async_runtime::handle();
+                        let _entered = async_handle.inner().enter();
+                        if let Err(error) = runtime.start(&initial_config) {
+                            tracing::warn!(%error, "TS3 Bridge 初始化失败");
+                            let _ = coordinator.update_ts3_status(domain::Ts3Status {
+                                port: Some(initial_config.data_source.ts3_bridge_port),
+                                last_error: Some(error.to_string()),
+                                ..domain::Ts3Status::default()
+                            });
+                        }
+                        Some(Arc::new(runtime))
+                    }
+                    Err(error) => {
+                        let _ = coordinator.update_ts3_status(domain::Ts3Status {
+                            last_error: Some(error.to_string()),
+                            ..domain::Ts3Status::default()
+                        });
+                        None
+                    }
+                }
+            } else {
+                let _ = coordinator.update_ts3_status(domain::Ts3Status {
+                    last_error: Some("配置存储不可用，无法启动 TS3 Bridge".into()),
+                    ..domain::Ts3Status::default()
+                });
+                None
+            };
+            app.manage(bridge_runtime);
             tracing::info!("应用窗口、多悬浮窗管理器与系统托盘初始化完成");
             Ok(())
         })
@@ -281,6 +302,7 @@ pub fn run() -> Result<(), StartupError> {
             commands::mock::stop_mock,
             commands::ts6::repair_ts6_pairing,
             commands::bridge::set_ts3_bridge_port,
+            commands::bridge::open_ts3_plugin_directory,
         ])
         .run(tauri::generate_context!())
         .map_err(StartupError::Runtime)
@@ -339,7 +361,8 @@ mod tests {
                 "allow-trigger-mock-action",
                 "allow-stop-mock",
                 "allow-repair-ts6-pairing",
-                "allow-set-ts3-bridge-port"
+                "allow-set-ts3-bridge-port",
+                "allow-open-ts3-plugin-directory"
             ])
         );
         assert_eq!(

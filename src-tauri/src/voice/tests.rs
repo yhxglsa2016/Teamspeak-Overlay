@@ -191,6 +191,8 @@ fn set_source_mode_updates_only_mode_without_overwriting_mock_or_active_source()
             plugin_authenticated: true,
             in_server: false,
             ready: false,
+            port: Some(23579),
+            syncing: false,
             plugin_version: Some("1.0.0".into()),
             last_error: None,
         },

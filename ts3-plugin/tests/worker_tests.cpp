@@ -717,6 +717,21 @@ private:
     HMODULE module_;
 };
 
+void verifyDllMetadata(const wchar_t* dll, std::wstring_view version) {
+    const LoadedPlugin plugin(dll);
+    const auto readText = [&](const char* name) {
+        return std::string_view(plugin.function<const char* (*)()>(name)());
+    };
+    check(readText("ts3plugin_name") == "TeamSpeak Overlay Bridge", "DLL 插件名不匹配");
+    check(readText("ts3plugin_author") == "yhxglsa2016", "DLL 作者不匹配");
+    check(readText("ts3plugin_description") ==
+          "TeamSpeak Overlay 语音悬浮窗桥接插件，通过本地可信 TCP 实时同步语音频道与发言状态。",
+          "DLL 简体中文简介不匹配");
+    const auto actual = readText("ts3plugin_version");
+    check(std::wstring(actual.begin(), actual.end()) == version, "DLL 与清单版本不一致");
+    check(plugin.function<int (*)()>("ts3plugin_apiVersion")() == 26, "DLL SDK API 版本不匹配");
+}
+
 void testDllShutdown(const wchar_t* dll) {
     TempIni ini;
     Listener listener;
@@ -743,6 +758,10 @@ void testDllShutdown(const wchar_t* dll) {
 
 int wmain(int argc, wchar_t** argv) {
     try {
+        if (argc == 4 && std::wstring_view(argv[1]) == L"--verify-metadata") {
+            verifyDllMetadata(argv[2], argv[3]);
+            return 0;
+        }
         check(argc == 2, "CTest 须提供实际发布 DLL 路径");
         const Winsock winsock;
         const std::pair<const char*, void (*)()> cases[] = {

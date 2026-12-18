@@ -17,10 +17,19 @@ use super::protocol::{
 /// Bridge Server 向上层输出的无敏感凭据事件。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BridgeEvent {
+    Listening {
+        port: u16,
+    },
+    Stopped,
+    HandshakeStarted,
+    HandshakeFinished,
     /// 插件完成双向鉴权并成功占用唯一会话槽位。
     Authenticated {
         bridge_session_id: String,
         plugin_version: String,
+    },
+    Synchronizing {
+        bridge_session_id: String,
     },
     /// 完整快照或分片重组完成的快照。
     Snapshot {
@@ -35,7 +44,9 @@ pub enum BridgeEvent {
         payload: DeltaPayload,
     },
     /// 已认证连接结束并释放唯一会话。
-    Disconnected { bridge_session_id: String },
+    Disconnected {
+        bridge_session_id: String,
+    },
 }
 
 #[derive(Default)]
@@ -63,6 +74,7 @@ pub struct BridgeSession {
     bridge_session_id: Option<String>,
     last_accepted_seq: u64,
     voice_session_id: Option<u64>,
+    awaiting_snapshot: bool,
     reassembler: SnapshotReassembler,
 }
 
@@ -75,6 +87,7 @@ impl BridgeSession {
             bridge_session_id: None,
             last_accepted_seq: 0,
             voice_session_id: None,
+            awaiting_snapshot: false,
             reassembler: SnapshotReassembler::new(),
         }
     }
@@ -191,7 +204,8 @@ impl BridgeSession {
         true
     }
 
-    fn send_resync(&self, reason: ResyncReason, outcome: &mut SessionOutcome) {
+    fn send_resync(&mut self, reason: ResyncReason, outcome: &mut SessionOutcome) {
+        self.begin_snapshot(outcome);
         if let Some(bridge_session_id) = self.bridge_session_id.clone() {
             outcome.responses.push(Message::ResyncReq(ResyncReq {
                 bridge_session_id,
@@ -200,12 +214,28 @@ impl BridgeSession {
         }
     }
 
+    fn begin_snapshot(&mut self, outcome: &mut SessionOutcome) {
+        if !self.awaiting_snapshot {
+            self.awaiting_snapshot = true;
+            if let Some(bridge_session_id) = &self.bridge_session_id {
+                outcome.events.push(BridgeEvent::Synchronizing {
+                    bridge_session_id: bridge_session_id.clone(),
+                });
+            }
+        }
+    }
+
     fn handle_snapshot(&mut self, frame: SnapshotFrame, outcome: &mut SessionOutcome) {
-        if !self.validate_data_header(&frame.header, outcome) {
+        if !self.validate_data_header(&frame.header, outcome)
+            || self
+                .voice_session_id
+                .is_some_and(|current| frame.header.voice_session_id < current)
+        {
             return;
         }
         self.reassembler.reset();
         self.voice_session_id = Some(frame.header.voice_session_id);
+        self.awaiting_snapshot = false;
         let Some(bridge_session_id) = self.bridge_session_id.clone() else {
             outcome.close = true;
             return;
@@ -218,12 +248,17 @@ impl BridgeSession {
     }
 
     fn handle_chunk(&mut self, chunk: SnapshotChunk, outcome: &mut SessionOutcome) {
-        if !self.validate_data_header(&chunk.header, outcome) {
+        if !self.validate_data_header(&chunk.header, outcome)
+            || self
+                .voice_session_id
+                .is_some_and(|current| chunk.header.voice_session_id < current)
+        {
             return;
         }
         match self.reassembler.push(&chunk) {
             Ok(Some(assembled)) => {
                 self.voice_session_id = Some(assembled.voice_session_id);
+                self.awaiting_snapshot = false;
                 let Some(bridge_session_id) = self.bridge_session_id.clone() else {
                     outcome.close = true;
                     return;
@@ -234,7 +269,7 @@ impl BridgeSession {
                     payload: assembled.payload,
                 });
             }
-            Ok(None) => {}
+            Ok(None) => self.begin_snapshot(outcome),
             Err(error) => {
                 self.reassembler.reset();
                 tracing::warn!(
@@ -257,7 +292,7 @@ impl BridgeSession {
             Some(current) if current != frame.header.voice_session_id => {
                 // 延迟到达的旧语音会话增量直接丢弃，不污染当前会话。
             }
-            Some(_) => {
+            Some(_) if !self.awaiting_snapshot => {
                 let Some(bridge_session_id) = self.bridge_session_id.clone() else {
                     outcome.close = true;
                     return;
@@ -268,6 +303,7 @@ impl BridgeSession {
                     payload: frame.payload,
                 });
             }
+            Some(_) => {}
         }
     }
 }

@@ -124,10 +124,12 @@ export interface SourceStatus {
     lastError: string | null;
   };
   ts3: {
+    port: number | null;
     serverListening: boolean;
     pluginConnected: boolean;
     pluginAuthenticated: boolean;
     inServer: boolean;
+    syncing: boolean;
     ready: boolean;
     pluginVersion: string | null;
     lastError: string | null;
@@ -230,7 +232,7 @@ export interface ChannelActivityEvent {
 
 > **内部接入模型（M2-T3）**：`src-tauri/src/sources/status.rs` 统一定义 `SourceSnapshotInput` / `SourceDeltaInput` / `SourceActivityInput`、`SourceStatusUpdate` 与就绪状态聚合辅助函数；`src-tauri/src/sources/arbiter.rs` 提供 `SourceArbiter` 与 `SourceResyncRequest`。快照、增量与进出动态必须携带当前仲裁会话的 `session_id` 与匹配 `source`，来自非活动源或过期源会话的输入一律丢弃且不污染 `VoiceStateStore`。自动仲裁中 `30_000ms` 自身发言窗口含边界（`<= 30_000ms`），`10_000ms` 活动源保持期在边界处解除；任一源上报 `ready = false` 时同步清空该源 `last_self_talk_ms`，避免普通断线重连后复用旧会话发言历史；`next_recompute_deadline_ms()` 精确计算双源 Ready 下保持期或发言窗口到期时刻，就绪源可通过 `report_self_talk` 独立上报自身真实发言（`Talking` / `Whispering`）以立即抢占。切换活动源、会话重置（含应用启动、自己切频道、服务器 Tab 切换、断线重连、客户端断开服务器、Mock 开关）或关闭 Mock 时，仲裁器返回对应真实源的完整快照重同步请求。
 >
-> **M2-T4 运行时接线**：`src-tauri/src/sources/coordinator.rs` 的 `SourceCoordinator` 将 TS6 运行时、TS3 接入位、Mock 引擎与配置变更统一收口到同一个 `SourceArbiter`，所有状态更新、快照/增量提交与会话重置串行执行；提供 `apply_data_source_config` 在单次加锁内原子更新 `mode` 与 `defaultPreferred` 并执行一次仲裁，提供 `report_self_talk` / `next_arbitration_deadline_ms` / `arbitrate_if_due` 与零轮询可取消异步计时器 `ArbiterDeadlineTimer`（到达保持期或发言窗口到期时刻自动触发重算，状态变更自动取消重排，应用退出时有界超时干净停止）。仲裁器产生的重同步请求通过非阻塞回调派发回对应真实源适配器，回调不得重入协调器。Mock 开启/重启始终通过仲裁器分配全新 Mock 会话，关闭后立即恢复原仲裁模式并向已就绪 TS6 派发携带全新 `session_id` 的静默完整快照重同步（不生成进出动态）；Mock 接管期间后台 TS6 事件由仲裁器丢弃。修改配置 `dataSource.mode` / `defaultPreferred` 时原子通知仲裁器重算（手动选择未就绪源展示空状态且不回退），修改 `dataSource.ts6Port` 时通过回执确认自动重启 TS6 适配器连接到新端口。
+> **运行时接线**：`src-tauri/src/sources/coordinator.rs` 的 `SourceCoordinator` 将 TS6、TS3 运行时、Mock 引擎与配置变更统一收口到同一个 `SourceArbiter`，所有状态更新、快照/增量提交与会话重置串行执行；提供 `apply_data_source_config` 在单次加锁内原子更新 `mode` 与 `defaultPreferred` 并执行一次仲裁，提供 `report_self_talk` / `next_arbitration_deadline_ms` / `arbitrate_if_due` 与零轮询可取消异步计时器 `ArbiterDeadlineTimer`（到达保持期或发言窗口到期时刻自动触发重算，状态变更自动取消重排，应用退出时有界超时干净停止）。仲裁器产生的重同步请求通过非阻塞回调派发回对应真实源适配器，回调不得重入协调器。Mock 开启/重启始终通过仲裁器分配全新 Mock 会话，关闭后立即恢复原仲裁模式并向已就绪 TS6 派发携带全新 `session_id` 的静默完整快照重同步（不生成进出动态）；TS3 在后台继续维护自身频道缓存，对应源激活或从 Mock 恢复时把最新缓存作为新仲裁会话的完整快照发布。后台增量不会写入活动语音存储或生成动态条。修改配置 `dataSource.mode` / `defaultPreferred` 时原子通知仲裁器重算（手动选择未就绪源展示空状态且不回退），修改 `dataSource.ts6Port` 时通过回执确认自动重启 TS6 适配器连接到新端口。
 
 ---
 
@@ -327,7 +329,9 @@ export interface ChannelActivityEvent {
     - **`snapshot_chunk`**：`{"v":1,"type":"snapshot_chunk","bridgeSessionId":"...","voiceSessionId":"...","seq":N,"chunkIndex":I,"totalChunks":T,"data":"<SnapshotPayload JSON 文本片段>"}`。`chunkIndex` 从 0 开始，`totalChunks` 范围 `1..=1024`；`data` 为拼接后构成完整 `SnapshotPayload` JSON 文本的 UTF-8 片段（分片不得截断 UTF-8 字符），各片按 0、1、2… 严格顺序到达；任一片解码后 UTF-8 字节数累计不得超过 `524288` 字节；乱序/重复/跳号/元数据（`bridgeSessionId`、`voiceSessionId`、`totalChunks`）不一致/未收齐即视为拒绝并丢弃本轮分片，等待重同步；重组完成后按 `SnapshotPayload` 同规则解析校验，失败同样拒绝。
     - **`delta`**：`{"v":1,"type":"delta","bridgeSessionId":"...","voiceSessionId":"...","seq":N,"payload":<DeltaPayload>}`。`DeltaPayload` 字段顺序：`kind`（`talk|member_update|member_joined|member_left`）、`clientId`（十进制字符串）、`timestampMs`（u64），可选按序包含 `talkStatus`、`properties`（`MemberPatch` 对象，仅允许出现发生变化的成员字段，字段顺序同 Snapshot 成员：`nickname`、`talkStatus`、`inputMuted`、`outputMuted`、`inputHardwareDisabled`、`away`、`isRecording`、`prioritySpeaker`、`talkStartedAtMs`、`lastTalkEndedAtMs`，可空时间戳显式 `null` 表示清空）、`member`（完整成员对象，`member_joined` 必填）、`reason`。约束：`talk` 必须携带 `talkStatus`；`member_update` 必须携带 `properties`；`member_joined` 必须携带 `member`；`member_left` 不携带额外必填字段。
   - **跨语言确定性测试夹具（M3-T1）**：Rust 与 C++ 共同读取 `docs/fixtures/bridge/` 下的合成测试数据（不含真实密钥）：`messages.json`（消息规范化编解码与拒绝样例）、`b01_stream.json`（拆包/粘包/UTF-8 边界/非法 JSON/非法 UTF-8/64 KiB 精确边界与超长帧）、`b01_snapshot.json`（分片正常重组、乱序、缺片、元数据不一致与累计超过 512 KiB 拒绝）、`b02_auth_vectors.json`（SHA-256/HMAC-SHA256 与双向鉴权原文、证明值向量）。
-  - **Rust Bridge Server 实现约定（M3-T2）**：`src-tauri/src/sources/ts3/{auth,session,server}.rs` 提供 `BridgeServer`、`BridgeServerConfig` 与 `BridgeEvent`；固定仅监听 `127.0.0.1` 并在绑定前启用 `SO_EXCLUSIVEADDRUSE`，默认握手超时 `5s`、心跳间隔 `5s`、无帧超时 `15s`（可注入更短超时用于测试）。服务端按冻结协议执行双向 HMAC-SHA256 握手，握手超时下发 `auth_err(code="timeout")` 并断开；未认证前收到数据帧或心跳下发 `auth_err(code="unauthenticated")` 或 `bad_hello` 并立即断开，绝不产出语音事件；同时仅允许一个已认证插件会话，已有活跃会话时新连接在合法 `hello` 或认证竞态阶段返回 `auth_err(code="busy")` 且不影响既有会话。认证后数据帧的 `bridgeSessionId` 不匹配直接断开；`seq` 严格从 `1` 起逐帧连续，发现断层时忽略该帧、重置未完成分片并下发 `resync_req(reason="seq_gap")`，插件重同步快照须使用服务端当前期望的下一 `seq` 续接并可递增 `voiceSessionId`；分片乱序/缺片/元数据不一致/累计超过 `512 KiB` 时丢弃本轮分片并下发 `resync_req(reason="server_request")`；旧 `voiceSessionId` 增量忽略不污染当前会话。非法 UTF-8/JSON/未知结构或超过 `64 KiB` 单帧在流式解码失败后安全断连；向上层仅通过 `BridgeEvent` 输出认证、完整快照、增量与断开事件，不含密钥或证明值；停机与连接异常均以有界超时取消全部后台任务并释放监听端口。DPAPI 密钥/INI 派生与端口原子切换仍由 M3-T3 实现，正式 `SourceCoordinator`/UI 接线由 M3-T7 实现。
+  - **Rust Bridge Server 实现约定（M3-T2）**：`src-tauri/src/sources/ts3/{auth,session,server}.rs` 提供 `BridgeServer`、`BridgeServerConfig` 与 `BridgeEvent`；固定仅监听 `127.0.0.1` 并在绑定前启用 `SO_EXCLUSIVEADDRUSE`，默认握手超时 `5s`、心跳间隔 `5s`、无帧超时 `15s`（可注入更短超时用于测试）。服务端按冻结协议执行双向 HMAC-SHA256 握手，握手超时下发 `auth_err(code="timeout")` 并断开；未认证前收到数据帧或心跳下发 `auth_err(code="unauthenticated")` 或 `bad_hello` 并立即断开，绝不产出语音事件；同时仅允许一个已认证插件会话，已有活跃会话时新连接在合法 `hello` 或认证竞态阶段返回 `auth_err(code="busy")` 且不影响既有会话。认证后数据帧的 `bridgeSessionId` 不匹配直接断开；`seq` 严格从 `1` 起逐帧连续，发现断层时忽略该帧、重置未完成分片并下发 `resync_req(reason="seq_gap")`，插件重同步快照须使用服务端当前期望的下一 `seq` 续接并可递增 `voiceSessionId`；分片乱序/缺片/元数据不一致/累计超过 `512 KiB` 时丢弃本轮分片并下发 `resync_req(reason="server_request")`；旧 `voiceSessionId` 数据帧在校验传输序号后忽略；发生序号断层、分片待齐或重组失败时暂停接收增量，收到完整快照后恢复。非法 UTF-8/JSON/未知结构或超过 `64 KiB` 单帧在流式解码失败后安全断连；向上层通过 `BridgeEvent` 输出监听、TCP 鉴权阶段、同步开始、完整快照、增量与断开事件，事件负载仅含状态和语音数据；停机与连接异常均以有界超时取消全部后台任务并释放监听端口。Bridge 最多并行处理 16 条 TCP 连接（包括正在鉴权的连接）。
+
+- **TS3 数据源运行时（M3-T7）**：`Ts3Runtime` 从已认证连接的快照及增量构建 `ts3:<connectionId>:<clientId>` 成员标识，交由 `SourceCoordinator` 与 `SourceArbiter` 决定可发布到语音存储的会话。完整快照含当前频道、自身成员及唯一成员 ID 时才置为 `ready`。真实进出频道才生成动态条；换频道、Tab、监听或重新同步时静默恢复。监听世代切换和断开立即清理旧会话缓存；共享运行时只消费当前世代的网络事件。Store 发布回调只使用事件载荷，禁止回读 Store，包括可能同步内联的主线程调度。
 
 #### 3.4.4 `.ts3_plugin` 打包与安装规范
 - 统一产物命名：DLL 固定为 `plugins/ts_overlay_bridge_win64.dll`，打包文件为 `ts_overlay_bridge.ts3_plugin`（ZIP 根目录直接包含 `package.ini` 与 `plugins/`，不得多套一层外层目录）。
@@ -340,7 +344,8 @@ export interface ChannelActivityEvent {
   Platforms = win64
   Description = TeamSpeak Overlay 语音悬浮窗桥接插件，通过本地可信 TCP 实时同步语音频道与发言状态。
   ```
-- 设置页提供 `.ts3_plugin` 目录打开按钮，并附带 Windows 未关联 `.ts3_plugin` 时调用 TS3 `package_inst.exe` 的手动安装指引。
+- 打包脚本校验 x64 DLL、SDK API 26、所有已实现的 C ABI 导出、清单和 DLL 的作者/版本、简体中文描述、仅允许 `KERNEL32.dll`、`WS2_32.dll`、`CRYPT32.dll`、`bcrypt.dll` 的依赖列表、无动态 CRT，以及 ZIP 仅含清单和指定 DLL。
+- 发布构建先运行 `ts3-plugin/scripts/pack-plugin.ps1`，再合并 `src-tauri/tauri.ts3.conf.json` 资源配置，将安装包放到应用资源的 `ts3-plugin/` 目录。开发态可从工作区 `ts3-plugin/` 打开已打包的文件。
 
 ---
 
@@ -453,9 +458,9 @@ export interface ChannelActivityEvent {
   - `schemaVersion: 1` 的顶层包含 `dataSource`、`overlays` 与 `system`。两端字段定义见 [Rust 配置模型](../src-tauri/src/config/model.rs) 与 [TypeScript 配置类型](../src/types/config.ts)，默认值以 [共同测试夹具](../src/types/config.defaults.test.json) 校验。
   - 首次启动写入默认值。缺少版本号或版本为 `0` 时补齐缺失字段，校验成功后迁移至 `1`。损坏或结构、字段校验失败时，先将原文件内容备份到同目录的 `config.corrupt.<timestamp>.json` 再恢复默认值，时间戳附进程号和序号以避免覆盖。检测到较新版本时保留原文件，并向配置命令返回升级提示。若读取、备份或恢复失败，配置命令返回对应错误，可在修复后重启应用。
   - 写入时同步同目录临时文件，Windows 用 `MoveFileExW` 原子替换（`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`）。替换成功后才更新内存配置；失败时保留上次成功保存的配置。
-  - **字段级补丁与竞态防护**：`ConfigStore::apply_patch` 在配置互斥锁内基于最新已提交状态合并 `AppConfigPatch`（仅允许 `dataSource` 的 `mode` / `defaultPreferred` / `ts6Port` / `ts3BridgePort` 与 `overlays.voice` 的 `maxVisibleUsers` / `bgOpacity` / `scale` / `accentColor` / `align` / `activityFeedEnabled` / `activityFeedDurationSec`），校验后原子写盘并返回合并后的最新完整 `AppConfig`。补丁严格拒绝未知字段、越界字段、`locked` 与任何密钥字段；外观/行为补丁不携带 `visible` / `x` / `y` / `monitorId`，因此不会覆盖由拖拽或托盘刚刚落盘的最新位置/显隐状态。设置页对连续滑块输入按 `120ms` 合并补丁并串行提交 `patch_config`，避免高频整份写盘；悬浮窗位置/显隐持久化或配置应用失败时，命令显式向前端返回错误并刷新最新配置，不再静默吞掉写盘错误。
+  - **字段级补丁与竞态防护**：`ConfigStore::apply_patch` 在配置互斥锁内基于最新已提交状态合并 `AppConfigPatch`（仅允许 `dataSource` 的 `mode` / `defaultPreferred` / `ts6Port` 与 `overlays.voice` 的 `maxVisibleUsers` / `bgOpacity` / `scale` / `accentColor` / `align` / `activityFeedEnabled` / `activityFeedDurationSec`），校验后原子写盘并返回合并后的最新完整 `AppConfig`。补丁严格拒绝未知字段、越界字段、`locked` 与任何密钥字段；外观/行为补丁不携带 `visible` / `x` / `y` / `monitorId`，因此不会覆盖由拖拽或托盘刚刚落盘的最新位置/显隐状态。设置页对连续滑块输入按 `120ms` 合并补丁并串行提交 `patch_config`，避免高频整份写盘；悬浮窗位置/显隐持久化或配置应用失败时，命令显式向前端返回错误并刷新最新配置，不再静默吞掉写盘错误。
   - **端口修改原子流程与失败恢复**：校验端口合法性且不与 TS6 端口相同 → 尝试绑定新端口（`SO_EXCLUSIVEADDRUSE`）→ 绑定成功后先原子写入 `config.json` 再原子重写 `ts3_bridge.ini`；若 INI 写入失败则回滚 `config.json` 与监听端口并报错；每次启动时主动校验并重新派生 `ts3_bridge.ini` 以自愈历史不一致。
-  - **M3-T3 运行时端口切换实现**：主窗口专用命令 `set_ts3_bridge_port({ port })` 执行上述事务并返回生效端口数值（不返回密钥或 `tokenDpapi`）；每次切换生成新的 256-bit Bridge 共享密钥与 `tokenDpapi`，先绑定新监听再提交主配置与派生 INI，成功后停止旧监听并释放旧端口；主配置或 INI 任一步失败时停止新监听、回滚主配置与派生 INI 并保持原监听与旧密钥有效。应用启动时初始化 Bridge 派生文件与监听，退出时优雅停止监听释放端口。
+  - **M3-T3 运行时端口切换实现**：主窗口专用命令 `set_ts3_bridge_port({ port })` 执行上述事务并返回生效端口数值（不返回密钥或 `tokenDpapi`）；每次切换生成新的 256-bit Bridge 共享密钥与 `tokenDpapi`，先绑定新监听再提交主配置与派生 INI，提交时清除旧会话并将运行时事件切换至新监听世代，随后停止旧监听并释放旧端口；主配置或 INI 任一步失败时停止新监听、回滚主配置与派生 INI 并保持原监听与旧密钥有效。应用启动时初始化 Bridge 派生文件与监听，启动绑定失败时仍可通过专用命令保存端口重试，退出时停止监听并释放端口。`patch_config` 和 `update_config` 拒绝修改 `ts3BridgePort`，由专用命令独占该字段的写入。
 - **密钥安全与窗口权限**：
   - TS6 `apiKey`（仅 Rust）与 Bridge 共享 `tokenDpapi`（Rust 加密、C++ 插件内存解密）均由 **Windows DPAPI（CurrentUser）** 保护，不进入前端 React 状态、不落明文到 `config.json` 或 `ts3_bridge.ini`、Debug 原始日志同样强制脱敏。
   - Tauri v2 Capabilities 与自定义 Command 均显式按窗口鉴权（校验 `window.label()`）：`overlay-voice` 仅允许只读拉取状态、保存自身拖拽坐标与触发自身锁定；配置修改/配对/托盘控制仅限 `main` 窗口调用。
@@ -470,7 +475,8 @@ export interface ChannelActivityEvent {
 - **Mock 模拟预览**：通过统一 `VoiceStateStore` 分发快照、增量与动态事件，支持**可重复的固定测试剧本** `s01`（12 人频道快速轮流插话）、`s02`（12 人频道 10 人同时发言与满席优先发言者插话）、`s03`（人数在 `N` 与 `N+1` 之间反复进出，`N` 取当前配置 `overlays.voice.maxVisibleUsers` 并钳位至 `3..=20`，`N = 8` 保持经典行为，同一 `(script, N)` 重复执行完全确定，成员命名池扩至 22 人）与 `showcase`（综合状态演示），支持显式 `seed` 的确定性随机模拟（自动生成种子限制在 JavaScript 安全整数 `1..=9007199254740991` 内，界面展示的种子可原样复现），以及手动快捷控制（加载 5 人/12 人预设、第 11 人插话开关、10 人同时发言含优先发言者、耳语切换、成员进出频道、闭麦、闭耳、硬件禁用、Away、录音、优先发言者开关与重置）。固定 12 人手动动作会校验标准成员 ID 集合（`mock:1:1001`～`mock:1:1012`）是否完整，任一缺失时先原子切回标准 12 人预设再执行，避免半途 `UnknownMember` 与部分状态污染。开启、切换、关闭或重置 Mock 时均先递增单调 `task_generation` 并终止旧模拟任务再触发会话重置，旧任务不得向新会话泄漏增量或动态事件；剧本/随机后台线程自然退出回调前严格校验 `task_generation` 仍匹配当前任务才清除运行中标记并向 `main` 定向推送 `mock://state` 事件刷新 Mock 面板，避免切换预设或退出时的过期回调竞态。Mock 控制命令 `get_mock_state`、`start_mock_preset`、`run_mock_script`（可选 `maxVisibleUsers`，缺省读取后端当前配置 `N`）、`start_mock_random`、`trigger_mock_action`、`stop_mock` 仅允许 `main` 窗口调用。
 - **系统托盘**：左键/双击唤起设置页；右键菜单提供「显示/隐藏 语音悬浮窗」「解锁位置/锁定穿透」「恢复悬浮窗置顶」「打开设置」「退出程序（释放监听与热键、保存配置）」。
 - **当前实现（M1-T9）**：`main` 设置窗口按 UI Spec §4 提供「连接与数据源 / 语音悬浮窗 / 扩展悬浮窗 / 通用与系统」四页与底部快捷控制卡；`src-tauri/src/tray/` 在单实例插件之后创建唯一系统托盘，图标按「编辑态琥珀 > 已连入绿 > 未连接灰」切换，并通过 `OverlayManager` / `VoiceStateStore` 与设置页共享同一运行状态。TS6、TS3 卡片展示真实 `SourceStatus` 与端口配置，系统能力保留禁用设置行与接入位，不伪造连接状态或成功提示；退出托盘菜单先停止 Mock 模拟线程再退出进程。
-- **M2-T4 设置页接线**：「连接与数据源」页实时展示当前活动数据源、TS6 九态认证徽章、在服/同步就绪状态、脱敏 `lastError`（如有）与逐态中文引导：未连接/连接中提示在 TS6 `Settings → Remote Apps` 启用本地连接；`AwaitingApproval` 提示前往 TS6 客户端弹窗点击允许并禁用「重新配对」按钮（附等待授权确认提示，防止重复弹窗）；`Rejected` 醒目提示授权被拒绝或密钥已撤销且已停止自动重试，提供「重新配对」按钮并附 TS6 端 `Settings → Remote Apps` 撤销旧授权指引；`Incompatible` 展示协议不兼容与脱敏诊断信息；`Ready` 且 `ts6.ready === true` 时结合 `activeSource` 区分文案（`ts6` 提示已实时驱动语音悬浮窗、`mock` 提示已就绪当前由 Mock 模拟预览接管、其余提示后台已就绪当前未作为活动数据源）；重新配对成功提示“已清除本地密钥并重新发起连接，请在 TS6 客户端确认授权”，失败展示后端真实中文错误。TS3 仍保持未接入占位状态，不伪造连接成功。
+- **M2-T4 设置页接线**：「连接与数据源」页实时展示当前活动数据源、TS6 九态认证徽章、在服/同步就绪状态、脱敏 `lastError`（如有）与逐态中文引导：未连接/连接中提示在 TS6 `Settings → Remote Apps` 启用本地连接；`AwaitingApproval` 提示前往 TS6 客户端弹窗点击允许并禁用「重新配对」按钮（附等待授权确认提示，防止重复弹窗）；`Rejected` 醒目提示授权被拒绝或密钥已撤销且已停止自动重试，提供「重新配对」按钮并附 TS6 端 `Settings → Remote Apps` 撤销旧授权指引；`Incompatible` 展示协议不兼容与脱敏诊断信息；`Ready` 且 `ts6.ready === true` 时结合 `activeSource` 区分文案（`ts6` 提示已实时驱动语音悬浮窗、`mock` 提示已就绪当前由 Mock 模拟预览接管、其余提示后台已就绪当前未作为活动数据源）；重新配对成功提示“已清除本地密钥并重新发起连接，请在 TS6 客户端确认授权”，失败展示后端真实中文错误。
+- **M3-T7 设置页接线**：TS3 状态卡区分监听等待、已连接鉴权中、已认证等待入服、频道同步中、就绪和监听异常，显示当前监听端口、鉴权成功的插件版本及中文提示。TS6 与 TS3 分别保存端口。TS3 保存失败后恢复当前端口，并展示后端中文错误。「打开插件目录」调用仅限 `main` 的 `open_ts3_plugin_directory`，命令仅打开包含安装包的固定资源或开发目录，设置卡提供 `package_inst.exe` 手动安装指引。
 
 ---
 
@@ -584,3 +590,4 @@ export interface ChannelActivityEvent {
 | 2026-12-18 | M3-T4 同步：§3.4.2 补充 SDK 与 M3-T4 实现约定（SDK RAII `freeMemory`、当前 Handler 主动采集与 T301 快照、`voiceSessionId`/`revision` 递增规则、订阅/频道更新静默重建、额外订阅回调、增量补丁与 `reason` 取值、C ABI 异常保护）。 |
 | 2026-12-18 | M3-T5 同步：§3.4.2～§3.4.3 补充队列容量、字段合并、频道缓存重同步、快照优先出队及停止与重置唤醒。 |
 | 2026-12-18 | M3-T6 同步：§3.4.2～§3.4.3 记录插件可取消的网络线程与卸载顺序，以及 INI 重读、双向鉴权、心跳、分片和重同步行为。 |
+| 2026-12-18 | M3-T7 同步：§3.1～§3.2、§3.4.3～§3.4.4、§6.1～§6.2 记录 TS3 状态与语音接入、双源仲裁、端口事务、设置卡及正式插件资源与打包校验。 |

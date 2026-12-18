@@ -11,11 +11,13 @@ $buildDir = Join-Path $pluginRoot 'build'
 $manifestPath = Join-Path $pluginRoot 'package.ini'
 $dllName = 'ts_overlay_bridge_win64.dll'
 $dllPath = Join-Path (Join-Path $buildDir 'Release') $dllName
+$metadataCheck = Join-Path (Join-Path $buildDir 'Release') 'ts_overlay_bridge_worker_tests.exe'
 $dllEntryName = "plugins/$dllName"
 $packagePath = Join-Path $pluginRoot 'ts_overlay_bridge.ts3_plugin'
 
-if (-not (Test-Path -LiteralPath $dllPath -PathType Leaf)) {
-    throw "Release DLL not found. Build first with cmake --build ts3-plugin/build --config Release."
+if (-not (Test-Path -LiteralPath $dllPath -PathType Leaf) -or
+    -not (Test-Path -LiteralPath $metadataCheck -PathType Leaf)) {
+    throw 'Build the Release DLL and metadata validator with cmake --build ts3-plugin/build --config Release.'
 }
 
 $dumpbinPath = (Get-Content -LiteralPath (Join-Path $buildDir 'dumpbin-path.txt') -Raw).Trim()
@@ -47,6 +49,24 @@ function Test-PluginDll([string]$Path) {
         'ts3plugin_setFunctionPointers'
         'ts3plugin_init'
         'ts3plugin_shutdown'
+        'ts3plugin_currentServerConnectionChanged'
+        'ts3plugin_onConnectStatusChangeEvent'
+        'ts3plugin_onServerStopEvent'
+        'ts3plugin_onTalkStatusChangeEvent'
+        'ts3plugin_onClientMoveEvent'
+        'ts3plugin_onClientMoveMovedEvent'
+        'ts3plugin_onClientMoveTimeoutEvent'
+        'ts3plugin_onClientMoveSubscriptionEvent'
+        'ts3plugin_onClientKickFromChannelEvent'
+        'ts3plugin_onClientKickFromServerEvent'
+        'ts3plugin_onClientBanFromServerEvent'
+        'ts3plugin_onChannelSubscribeEvent'
+        'ts3plugin_onChannelSubscribeFinishedEvent'
+        'ts3plugin_onChannelUnsubscribeEvent'
+        'ts3plugin_onUpdateChannelEvent'
+        'ts3plugin_onUpdateChannelEditedEvent'
+        'ts3plugin_onUpdateClientEvent'
+        'ts3plugin_onClientSelfVariableUpdateEvent'
     )
     $exports = foreach ($line in (Invoke-Dumpbin /EXPORTS $Path)) {
         if ($line -cmatch '^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(ts3plugin_\w+)\s*$') {
@@ -68,6 +88,11 @@ function Test-PluginDll([string]$Path) {
     if ($dynamicCrt) {
         throw "Dynamic CRT imports found: $($dynamicCrt -join ', ')"
     }
+    $allowedImports = @('KERNEL32.dll', 'WS2_32.dll', 'CRYPT32.dll', 'bcrypt.dll')
+    $unexpectedImports = @($imports | Where-Object { $allowedImports -notcontains $_ })
+    if (-not $imports -or $unexpectedImports.Count -gt 0) {
+        throw "Unexpected system DLL imports: $($unexpectedImports -join ', ')"
+    }
 
     Write-Host "DLL validated: x64, $($requiredExports.Count) required exports, no dynamic CRT imports."
     Write-Host "Imported DLLs: $($imports -join ', ')"
@@ -88,6 +113,25 @@ function Test-PackageManifest([IO.Compression.ZipArchiveEntry]$Entry) {
         if ([string]::IsNullOrWhiteSpace($manifest) -or $manifest.Contains([string][char]0)) {
             throw 'Root package.ini must contain UTF-8 manifest text.'
         }
+        $fields = @{}
+        foreach ($line in $manifest.TrimEnd() -split '\r?\n') {
+            if ($line -cnotmatch '^(Name|Type|Author|Version|Platforms|Description)\s*=\s*(\S.*)$' -or
+                $fields.ContainsKey($Matches[1])) {
+                throw 'Invalid or duplicate package.ini field.'
+            }
+            $fields[$Matches[1]] = $Matches[2]
+        }
+        if ($fields.Count -ne 6 -or $fields.Name -cne 'TeamSpeak Overlay Bridge' -or
+            $fields.Type -cne 'Plugin' -or $fields.Author -cne 'yhxglsa2016' -or
+            $fields.Platforms -cne 'win64' -or $fields.Version -cnotmatch '^\d+\.\d+\.\d+$' -or
+            $fields.Description -notmatch '\p{IsCJKUnifiedIdeographs}') {
+            throw 'Invalid release metadata in package.ini.'
+        }
+        $versionLine = Select-String -LiteralPath (Join-Path $buildDir 'CMakeCache.txt') -Pattern '^CMAKE_PROJECT_VERSION:STATIC=(.+)$'
+        if (-not $versionLine -or $fields.Version -cne $versionLine.Matches[0].Groups[1].Value) {
+            throw 'package.ini version does not match the configured CMake project.'
+        }
+        return $fields.Version
     } finally {
         $buffer.Dispose()
         $entryStream.Dispose()
@@ -116,13 +160,17 @@ try {
             throw "Expected exactly two ZIP entries: root package.ini and $dllEntryName."
         }
 
-        Test-PackageManifest $manifestEntry
+        $packageVersion = Test-PackageManifest $manifestEntry
         [IO.Compression.ZipFileExtensions]::ExtractToFile($dllEntry, $stagedDll)
     } finally {
         $zip.Dispose()
     }
 
     Test-PluginDll $stagedDll
+    & $metadataCheck --verify-metadata $stagedDll $packageVersion
+    if ($LASTEXITCODE -ne 0) {
+        throw 'The packaged DLL metadata failed validation.'
+    }
     if ([IO.File]::Exists($packagePath)) {
         [IO.File]::Replace($stagedPackage, $packagePath, [NullString]::Value)
     } else {

@@ -287,6 +287,16 @@ html[data-window="overlay-voice"] body::-webkit-scrollbar {
   flex-shrink: 0;
 }
 
+.settings-bridge-port {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.settings-bridge-port .settings-row-text {
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
+}
+
 .settings-port-row p {
   margin: 0;
 }

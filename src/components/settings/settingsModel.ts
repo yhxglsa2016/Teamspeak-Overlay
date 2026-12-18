@@ -561,14 +561,24 @@ export function describeActiveSource(status: SourceStatus | null): ActiveSourceM
   }
 }
 
-export function ts3StatusPill(status: SourceStatus): StatusPillModel {
+export function describeTs3Status(status: SourceStatus | null): {
+  pill: StatusPillModel;
+  guidance: string;
+} {
+  if (!status) return { pill: { label: "读取中", tone: "off" }, guidance: "正在读取 Bridge 状态。" };
   const ts3 = status.ts3;
-  if (ts3.lastError) return { label: "连接异常", tone: "error" };
-  if (ts3.ready && ts3.inServer) return { label: "已连入", tone: "ok" };
-  if (ts3.pluginAuthenticated) return { label: "插件已认证", tone: "wait" };
-  if (ts3.pluginConnected) return { label: "插件已连接", tone: "wait" };
-  if (ts3.serverListening) return { label: "监听中 · 等待插件", tone: "wait" };
-  return { label: "未连接", tone: "off" };
+  if (ts3.lastError) return { pill: { label: "监听异常", tone: "error" }, guidance: "检查端口占用后保存端口，或改用其他端口。" };
+  if (ts3.ready) return {
+    pill: { label: "已就绪", tone: "ok" },
+    guidance: status.activeSource === "ts3"
+      ? "已同步当前频道，正在驱动语音悬浮窗。"
+      : "已同步当前频道，正在后台更新。",
+  };
+  if (ts3.syncing) return { pill: { label: "同步中", tone: "wait" }, guidance: "正在等待当前频道的完整成员快照。" };
+  if (ts3.pluginAuthenticated) return { pill: { label: "已认证 · 等待入服", tone: "wait" }, guidance: "请在 TS3 客户端加入服务器。" };
+  if (ts3.pluginConnected) return { pill: { label: "插件已连接 · 鉴权中", tone: "wait" }, guidance: "正在验证本地插件连接。" };
+  if (ts3.serverListening) return { pill: { label: "监听中 · 等待插件", tone: "wait" }, guidance: "请在 TS3 客户端安装并启用桥接插件。" };
+  return { pill: { label: "未监听", tone: "off" }, guidance: "TS3 Bridge 当前未监听。" };
 }
 
 export function mockStatusPill(state: MockRuntimeState): StatusPillModel {

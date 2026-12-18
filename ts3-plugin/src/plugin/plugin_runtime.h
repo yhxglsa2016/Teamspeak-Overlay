@@ -10,7 +10,7 @@ inline constexpr const char kPluginName[] = "TeamSpeak Overlay Bridge";
 inline constexpr const char kPluginVersion[] = "1.0.0";
 inline constexpr const char kPluginAuthor[] = "yhxglsa2016";
 inline constexpr const char kPluginDescription[] =
-    "TeamSpeak Overlay 语音悬浮窗桥接插件（M0 生命周期验证版）";
+    "TeamSpeak Overlay 语音悬浮窗桥接插件，通过本地可信 TCP 实时同步语音频道与发言状态。";
 inline constexpr int kPluginApiVersion = 26;
 
 class PluginRuntime {

@@ -10,7 +10,7 @@ use thiserror::Error;
 
 use crate::domain::{
     ChannelActivityEvent, DataSourceKind, DataSourceMode, DecimalId, SourceStatus, SyncState,
-    TalkStatus, Ts3Status, Ts6Status, VoiceDeltaKind,
+    TalkStatus, Ts3Status, Ts6Status, VoiceDeltaEvent, VoiceDeltaKind, VoiceSnapshot,
 };
 use crate::voice::{MemberChange, SessionReset, StoreError, VoiceStateStore};
 
@@ -139,6 +139,7 @@ pub struct SourceArbiter {
     default_preferred: PreferredSource,
     ts6: Ts6Status,
     ts3: Ts3Status,
+    ts3_snapshot: Option<VoiceSnapshot>,
     mock_enabled: bool,
     active_source: DataSourceKind,
     session_id: DecimalId,
@@ -161,6 +162,7 @@ impl SourceArbiter {
             default_preferred: PreferredSource::Ts6,
             ts6: status.ts6,
             ts3: status.ts3,
+            ts3_snapshot: None,
             mock_enabled: status.mock_enabled,
             active_source: status.active_source,
             session_id: snapshot
@@ -298,6 +300,7 @@ impl SourceArbiter {
             SourceStatusUpdate::Ts3(status) => {
                 if !status.ready {
                     self.last_self_talk_ms.clear(DataSourceKind::Ts3);
+                    self.ts3_snapshot = None;
                 }
                 self.ts3 = status.clone();
             }
@@ -518,6 +521,7 @@ impl SourceArbiter {
             DataSourceKind::Mock => {}
         }
         self.push_status()?;
+        self.restore_ts3_snapshot(now_ms)?;
 
         let mut resync_requests = Vec::new();
         if new_source != DataSourceKind::None {
@@ -534,6 +538,104 @@ impl SourceArbiter {
             input_accepted: false,
             accepted_activity: None,
         })
+    }
+
+    /// TS3 持续同步，即使手动指定了另一数据源或 Mock 正在接管。
+    pub(crate) fn accept_ts3_snapshot(
+        &mut self,
+        status: Ts3Status,
+        snapshot: VoiceSnapshot,
+        reset: Option<SessionResetTrigger>,
+        self_talk: Option<TalkStatus>,
+        now_ms: u64,
+    ) -> Result<ArbiterOutcome, ArbiterError> {
+        self.ensure_initialized(now_ms)?;
+        self.ts3_snapshot = Some(snapshot);
+        self.apply_update_in_place(&SourceStatusUpdate::Ts3(status));
+        let previous_session = self.session_id;
+        if reset.is_none() && self_talk.is_some_and(is_actual_talk) {
+            self.last_self_talk_ms.record(DataSourceKind::Ts3, now_ms);
+        }
+        let outcome = match reset {
+            Some(trigger) => self.notify_session_reset(DataSourceKind::Ts3, trigger, now_ms)?,
+            None => self.reconcile(now_ms)?,
+        };
+        if self.session_id == previous_session {
+            self.restore_ts3_snapshot(now_ms)?;
+        }
+        if reset.is_some() && self_talk.is_some_and(is_actual_talk) {
+            self.last_self_talk_ms.record(DataSourceKind::Ts3, now_ms);
+            let after_talk = self.reconcile(now_ms)?;
+            if after_talk.session_id != outcome.session_id {
+                return Ok(after_talk);
+            }
+        }
+        Ok(outcome)
+    }
+
+    fn restore_ts3_snapshot(&mut self, now_ms: u64) -> Result<(), ArbiterError> {
+        if self.active_source == DataSourceKind::Ts3 {
+            if let Some(mut snapshot) = self.ts3_snapshot.clone() {
+                snapshot.session_id = self.session_id;
+                if let Some(stored) = self.store.replace_snapshot(snapshot)? {
+                    self.session_ready = stored.sync_state == SyncState::Ready;
+                }
+                self.last_evaluated_ms = self.last_evaluated_ms.max(now_ms);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn accept_ts3_delta(
+        &mut self,
+        mut delta: VoiceDeltaEvent,
+        reason: Option<String>,
+        now_ms: u64,
+    ) -> Result<ArbiterOutcome, ArbiterError> {
+        let Some(snapshot) = &mut self.ts3_snapshot else {
+            return Ok(self.dropped_outcome());
+        };
+        let index = snapshot
+            .members
+            .iter()
+            .position(|member| member.id == delta.member_id);
+        let mut self_talk = None;
+        match (delta.kind, index) {
+            (VoiceDeltaKind::MemberJoined, None) => {
+                let Some(member) = &delta.member else {
+                    return Ok(self.dropped_outcome());
+                };
+                snapshot.members.push(member.clone());
+            }
+            (VoiceDeltaKind::MemberLeft, Some(index)) if !snapshot.members[index].is_self => {
+                snapshot.members.remove(index);
+            }
+            (VoiceDeltaKind::TalkChanged | VoiceDeltaKind::MemberUpdated, Some(index)) => {
+                let Some(patch) = &delta.patch else {
+                    return Ok(self.dropped_outcome());
+                };
+                let member = &mut snapshot.members[index];
+                if member.is_self {
+                    self_talk = patch.talk_status.filter(|status| is_actual_talk(*status));
+                }
+                patch.clone().apply(member);
+            }
+            _ => return Ok(self.dropped_outcome()),
+        }
+        snapshot.updated_at_ms = now_ms;
+        if let Some(status) = self_talk {
+            let outcome = self.report_self_talk(DataSourceKind::Ts3, status, now_ms)?;
+            if !outcome.resync_requests.is_empty() {
+                // 抢占时新会话已从包含此次发言的缓存快照恢复。
+                return Ok(outcome);
+            }
+        }
+        delta.session_id = self.session_id;
+        let mut input = SourceDeltaInput::new(DataSourceKind::Ts3, delta);
+        if let Some(reason) = reason {
+            input = input.with_reason(reason);
+        }
+        self.submit_delta(input, now_ms)
     }
 
     /// 提交数据源完整快照。
@@ -771,6 +873,7 @@ impl SourceArbiter {
         self.session_id = session.session_id;
         self.session_ready = false;
         self.push_status()?;
+        self.restore_ts3_snapshot(now_ms)?;
         let mut outcome = ArbiterOutcome::empty(self.active_source, self.session_id);
         outcome.resync_requests.push(SourceResyncRequest {
             source,
@@ -904,6 +1007,8 @@ mod tests {
             plugin_authenticated: true,
             in_server: true,
             ready: true,
+            port: Some(23579),
+            syncing: false,
             plugin_version: Some("1.0.0".into()),
             last_error: None,
         }
@@ -1169,6 +1274,8 @@ mod tests {
             plugin_authenticated: true,
             in_server: true,
             ready: false,
+            port: Some(23579),
+            syncing: false,
             plugin_version: Some("1.0.0".into()),
             last_error: None,
         };
@@ -2382,6 +2489,8 @@ mod tests {
             plugin_authenticated: true,
             in_server: true,
             ready: true,
+            port: Some(23579),
+            syncing: false,
             plugin_version: Some("1.0.0".into()),
             last_error: None,
         };

@@ -361,6 +361,35 @@ impl SourceCoordinator {
         Ok(inner.arbiter.status())
     }
 
+    pub(crate) fn accept_ts3_snapshot(
+        &self,
+        status: Ts3Status,
+        snapshot: VoiceSnapshot,
+        reset: Option<SessionResetTrigger>,
+        self_talk: Option<TalkStatus>,
+    ) -> Result<(), StoreError> {
+        let mut inner = self.lock()?;
+        let outcome = inner
+            .arbiter
+            .accept_ts3_snapshot(status, snapshot, reset, self_talk, self.now_ms())
+            .map_err(map_arbiter_error)?;
+        self.after_arbiter_locked(&inner, &outcome);
+        Ok(())
+    }
+
+    pub(crate) fn accept_ts3_delta(
+        &self,
+        delta: VoiceDeltaEvent,
+        reason: Option<String>,
+    ) -> Result<(), StoreError> {
+        let mut inner = self.lock()?;
+        let outcome = inner
+            .arbiter
+            .accept_ts3_delta(delta, reason, self.now_ms())
+            .map_err(map_arbiter_error)?;
+        self.after_arbiter_locked(&inner, &outcome);
+        Ok(())
+    }
     /// 上报真实数据源当前连接的自身真实发言（即使该源当前不是活动源也能触发抢占）。
     pub fn report_self_talk(
         &self,
@@ -637,6 +666,8 @@ mod tests {
             plugin_authenticated: true,
             in_server: true,
             ready: true,
+            port: Some(23579),
+            syncing: false,
             plugin_version: Some("1.0.0".into()),
             last_error: None,
         }

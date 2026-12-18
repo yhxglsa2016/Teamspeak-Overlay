@@ -24,10 +24,12 @@ export interface SourceStatus {
     lastError: string | null;
   };
   ts3: {
+    port: number | null;
     serverListening: boolean;
     pluginConnected: boolean;
     pluginAuthenticated: boolean;
     inServer: boolean;
+    syncing: boolean;
     ready: boolean;
     pluginVersion: string | null;
     lastError: string | null;

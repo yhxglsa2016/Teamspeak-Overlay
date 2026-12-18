@@ -58,6 +58,7 @@ function describeError(cause: unknown): string {
 export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const configRef = useRef<AppConfig | null>(null);
+  const bridgePortRef = useRef<number | null>(null);
   const patchSchedulerRef = useRef<ConfigPatchScheduler | null>(null);
 
   const [overlay, setOverlay] = useState<OverlayStateSnapshot | null>(null);
@@ -73,6 +74,12 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
   const [notice, setNotice] = useState("");
 
   function applyConfig(next: AppConfig) {
+    if (bridgePortRef.current !== null) {
+      next = {
+        ...next,
+        dataSource: { ...next.dataSource, ts3BridgePort: bridgePortRef.current },
+      };
+    }
     configRef.current = next;
     setConfig(next);
   }
@@ -128,8 +135,19 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
     patchSchedulerRef.current?.enqueue(patch);
   }
 
+  function syncBridgePort(port: number) {
+    bridgePortRef.current = port;
+    const current = configRef.current;
+    if (current && current.dataSource.ts3BridgePort !== port) applyConfig(current);
+  }
+
   useEffect(() => {
     let disposed = false;
+    let receivedSourceEvent = false;
+    function applySourceStatus(status: SourceStatus) {
+      if (status.ts3.port !== null) syncBridgePort(status.ts3.port);
+      setSourceStatus(status);
+    }
     const unlisteners: (() => void)[] = [];
     const scheduler = new ConfigPatchScheduler({ submit: submitConfigPatch });
     patchSchedulerRef.current = scheduler;
@@ -158,7 +176,8 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
           "source://status",
           ({ payload }) => {
             if (disposed) return;
-            setSourceStatus(payload);
+            receivedSourceEvent = true;
+            applySourceStatus(payload);
             void invoke<MockRuntimeState>("get_mock_state").then(
               (next) => {
                 if (!disposed) setMockState(next);
@@ -205,7 +224,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
         }
       }, report);
       void invoke<SourceStatus>("get_source_status").then((next) => {
-        if (!disposed) setSourceStatus(next);
+        if (!disposed && !receivedSourceEvent) applySourceStatus(next);
       }, report);
       void invoke<MockRuntimeState>("get_mock_state").then((next) => {
         if (!disposed) setMockState(next);
@@ -452,9 +471,8 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
             onPreferredSourceChange={(preferred: PreferredSource) =>
               updateConfigPatch(createDataSourcePatch({ defaultPreferred: preferred }))
             }
-            onSavePorts={(ts6Port, ts3Port) =>
-              updateConfigPatch(createDataSourcePatch({ ts6Port, ts3BridgePort: ts3Port }))
-            }
+            onSaveTs6Port={(ts6Port) => updateConfigPatch(createDataSourcePatch({ ts6Port }))}
+            onTs3PortSaved={syncBridgePort}
             onRepairTs6Pairing={() => void handleRepairTs6Pairing()}
             onMockPreset={handleMockPreset}
             onMockScript={handleMockScript}

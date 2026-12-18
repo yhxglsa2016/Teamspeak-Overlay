@@ -60,7 +60,6 @@ fn full_update_and_position_update_round_trip() -> Result<(), Box<dyn std::error
     let store = ConfigStore::open_in(&directory.0)?;
     let mut config = store.get()?;
     config.data_source.ts6_port = 1024;
-    config.data_source.ts3_bridge_port = 65535;
     config.overlays.voice.max_visible_users = 20;
     config.overlays.voice.accent_color = "#aaBbc0".into();
     config.overlays.voice.bg_opacity = 0.0;
@@ -270,9 +269,7 @@ fn apply_patch_preserves_latest_position_and_visibility_and_returns_merged_confi
     let store = ConfigStore::open_in(&directory.0)?;
 
     // 模拟托盘切换显隐与拖拽保存最新坐标。
-    let mut config = store.get()?;
-    config.overlays.voice.visible = false;
-    store.update(config)?;
+    store.save_voice_visibility(false)?;
     store.save_voice_position(VoiceOverlayPosition {
         x: -1920,
         y: -480,
@@ -315,7 +312,7 @@ fn apply_patch_preserves_latest_position_and_visibility_and_returns_merged_confi
             "mode": "ts3",
             "defaultPreferred": "ts3",
             "ts6Port": 6000,
-            "ts3BridgePort": 24000
+            "ts3BridgePort": 23579
         }
     }))?)?;
     assert_eq!(rev2, rev1 + 1);
@@ -325,7 +322,7 @@ fn apply_patch_preserves_latest_position_and_visibility_and_returns_merged_confi
         model::PreferredSource::Ts3
     );
     assert_eq!(merged.data_source.ts6_port, 6000);
-    assert_eq!(merged.data_source.ts3_bridge_port, 24000);
+    assert_eq!(merged.data_source.ts3_bridge_port, 23579);
     assert!(!merged.overlays.voice.visible);
     assert_eq!(merged.overlays.voice.x, -1920);
     assert_eq!(merged.overlays.voice.scale, 1.25);

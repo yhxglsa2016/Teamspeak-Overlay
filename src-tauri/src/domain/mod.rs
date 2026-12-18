@@ -71,10 +71,12 @@ pub struct Ts6Status {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Ts3Status {
+    pub port: Option<u16>,
     pub server_listening: bool,
     pub plugin_connected: bool,
     pub plugin_authenticated: bool,
     pub in_server: bool,
+    pub syncing: bool,
     pub ready: bool,
     pub plugin_version: Option<String>,
     pub last_error: Option<String>,

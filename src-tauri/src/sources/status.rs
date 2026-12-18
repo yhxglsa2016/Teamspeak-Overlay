@@ -339,6 +339,8 @@ mod tests {
             plugin_authenticated: true,
             in_server: true,
             ready: true,
+            port: Some(23579),
+            syncing: false,
             plugin_version: Some("1.0.0".into()),
             last_error: None,
         };

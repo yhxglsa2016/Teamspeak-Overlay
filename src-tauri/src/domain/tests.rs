@@ -60,8 +60,8 @@ fn source_status_wire_shape_and_auth_states_match_frontend() {
         json!({
             "mode": "auto", "activeSource": "none", "mockEnabled": false,
             "ts6": {"authState": "disconnected", "inServer": false, "ready": false, "lastError": null},
-            "ts3": {"serverListening": false, "pluginConnected": false, "pluginAuthenticated": false,
-                "inServer": false, "ready": false, "pluginVersion": null, "lastError": null}
+            "ts3": {"port": null, "serverListening": false, "pluginConnected": false, "pluginAuthenticated": false,
+                "inServer": false, "syncing": false, "ready": false, "pluginVersion": null, "lastError": null}
         })
     );
     for value in [

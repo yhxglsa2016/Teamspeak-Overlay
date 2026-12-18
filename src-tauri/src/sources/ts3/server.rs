@@ -258,7 +258,7 @@ async fn run_server(
     loop {
         tokio::select! {
             _ = wait_for_shutdown(&mut shutdown_rx) => break,
-            accepted = listener.accept() => {
+            accepted = listener.accept(), if connections.len() < 16 => {
                 match accepted {
                     Ok((stream, _peer)) => {
                         let _ = stream.set_nodelay(true);
@@ -321,6 +321,14 @@ async fn run_server(
     }
 }
 
+struct PendingHandshake(EventSink);
+
+impl Drop for PendingHandshake {
+    fn drop(&mut self) {
+        (self.0)(BridgeEvent::HandshakeFinished);
+    }
+}
+
 async fn handle_connection(
     mut stream: TcpStream,
     token: Arc<[u8; 32]>,
@@ -329,6 +337,8 @@ async fn handle_connection(
     active_slot: Arc<AtomicBool>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
+    sink(BridgeEvent::HandshakeStarted);
+    let mut pending = Some(PendingHandshake(Arc::clone(&sink)));
     let mut session = BridgeSession::new(token, active_slot);
     let mut decoder = FrameDecoder::default();
     let mut read_buffer = [0u8; 8192];
@@ -384,6 +394,9 @@ async fn handle_connection(
                                 }
                                 for event in outcome.events {
                                     sink(event);
+                                }
+                                if session.is_authenticated() {
+                                    drop(pending.take());
                                 }
                             }
                             if write_failed || outcome.close {
@@ -497,6 +510,14 @@ mod tests {
         let events = Arc::new(StdMutex::new(Vec::new()));
         let sink_events = Arc::clone(&events);
         let server = BridgeServer::spawn(config, move |event| {
+            if matches!(
+                event,
+                BridgeEvent::HandshakeStarted
+                    | BridgeEvent::HandshakeFinished
+                    | BridgeEvent::Synchronizing { .. }
+            ) {
+                return; // 此收集器用于协议帧断言，运行时集成测试单独断言连接阶段。
+            }
             if let Ok(mut guard) = sink_events.lock() {
                 guard.push(event);
             }

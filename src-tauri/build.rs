@@ -24,6 +24,7 @@ fn main() -> tauri_build::Result<()> {
             "stop_mock",
             "repair_ts6_pairing",
             "set_ts3_bridge_port",
+            "open_ts3_plugin_directory",
         ]),
     ))
 }

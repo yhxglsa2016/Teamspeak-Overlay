@@ -358,9 +358,9 @@ impl OverlayManager {
 
     pub fn set_user_visible(&self, visible: bool) -> Result<OverlayStateSnapshot, String> {
         if let Ok(store) = self.app.state::<ConfigState>().as_ref() {
-            let mut cfg = store.get().map_err(|error| error.to_string())?;
-            cfg.overlays.voice.visible = visible;
-            let _ = store.update(cfg).map_err(|error| error.to_string())?;
+            store
+                .save_voice_visibility(visible)
+                .map_err(|error| error.to_string())?;
         }
 
         let should_show = {

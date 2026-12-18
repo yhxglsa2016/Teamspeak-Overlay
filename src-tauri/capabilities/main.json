@@ -24,6 +24,7 @@
     "allow-trigger-mock-action",
     "allow-stop-mock",
     "allow-repair-ts6-pairing",
-    "allow-set-ts3-bridge-port"
+    "allow-set-ts3-bridge-port",
+    "allow-open-ts3-plugin-directory"
   ]
 }

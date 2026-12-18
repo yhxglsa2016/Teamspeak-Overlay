@@ -10,12 +10,10 @@ import {
   MOCK_SCRIPT_BUTTONS,
   PREFERRED_SOURCE_OPTIONS,
   TS6_REVOKE_GUIDANCE,
-  type StatusPillModel,
   describeActiveSource,
   describeMockState,
   describeTs6Status,
   parseOptionalSeed,
-  ts3StatusPill,
   validatePorts,
 } from "./settingsModel";
 import {
@@ -25,7 +23,7 @@ import {
   StatusPill,
 } from "./SettingsControls";
 
-const LOADING_PILL: StatusPillModel = { label: "读取中", tone: "off" };
+import { Ts3BridgeCard } from "./Ts3BridgeCard";
 
 export interface ConnectionsPageProps {
   config: AppConfig;
@@ -35,7 +33,8 @@ export interface ConnectionsPageProps {
   ts6RepairBusy?: boolean;
   onDataSourceModeChange: (mode: DataSourceMode) => void;
   onPreferredSourceChange: (preferred: PreferredSource) => void;
-  onSavePorts: (ts6Port: number, ts3Port: number) => void;
+  onSaveTs6Port: (ts6Port: number) => void;
+  onTs3PortSaved: (port: number) => void;
   onRepairTs6Pairing: () => void;
   onMockPreset: (preset: MockPreset) => void;
   onMockScript: (script: MockScriptId) => void;
@@ -52,7 +51,8 @@ export function ConnectionsPage({
   ts6RepairBusy = false,
   onDataSourceModeChange,
   onPreferredSourceChange,
-  onSavePorts,
+  onSaveTs6Port,
+  onTs3PortSaved,
   onRepairTs6Pairing,
   onMockPreset,
   onMockScript,
@@ -61,7 +61,6 @@ export function ConnectionsPage({
   onMockStop,
 }: ConnectionsPageProps) {
   const [ts6Draft, setTs6Draft] = useState(String(config.dataSource.ts6Port));
-  const [ts3Draft, setTs3Draft] = useState(String(config.dataSource.ts3BridgePort));
   const [seedDraft, setSeedDraft] = useState("");
   const [seedError, setSeedError] = useState("");
 
@@ -69,26 +68,16 @@ export function ConnectionsPage({
     setTs6Draft(String(config.dataSource.ts6Port));
   }, [config.dataSource.ts6Port]);
 
-  useEffect(() => {
-    setTs3Draft(String(config.dataSource.ts3BridgePort));
-  }, [config.dataSource.ts3BridgePort]);
-
-  const portValidation = validatePorts(ts6Draft, ts3Draft);
-  const portsDirty =
-    portValidation.ok &&
-    (portValidation.ts6Port !== config.dataSource.ts6Port ||
-      portValidation.ts3Port !== config.dataSource.ts3BridgePort);
-
+  const portValidation = validatePorts(ts6Draft, String(config.dataSource.ts3BridgePort));
+  const ts6PortDirty = portValidation.ok && portValidation.ts6Port !== config.dataSource.ts6Port;
   const ts6Details = describeTs6Status(sourceStatus, ts6RepairBusy);
   const ts6Pill = ts6Details.pill;
-  const ts3Pill = sourceStatus ? ts3StatusPill(sourceStatus) : LOADING_PILL;
   const activeSource = describeActiveSource(sourceStatus);
   const mockSummary = describeMockState(mockState);
   const mockEnabled = mockState?.enabled ?? false;
 
-  function applyPorts() {
-    if (!portValidation.ok) return;
-    onSavePorts(portValidation.ts6Port, portValidation.ts3Port);
+  function applyTs6Port() {
+    if (portValidation.ok && ts6PortDirty) onSaveTs6Port(portValidation.ts6Port);
   }
 
   function startRandom() {
@@ -106,7 +95,7 @@ export function ConnectionsPage({
       <header className="settings-page-header">
         <h1 className="settings-page-title">连接与数据源</h1>
         <p className="settings-page-sub">
-          实时接入 TS6 官方 Remote Apps 通道并统一仲裁；未连接 TeamSpeak 时可使用内置 Mock 离线预览
+          接入 TS6 官方 Remote Apps 与 TS3 本地桥接插件。未连接 TeamSpeak 时可使用 Mock 离线预览。
         </p>
       </header>
 
@@ -184,9 +173,20 @@ export function ConnectionsPage({
               value={ts6Draft}
               onChange={(event) => setTs6Draft(event.currentTarget.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter") applyPorts();
+                if (event.key === "Enter") applyTs6Port();
               }}
             />
+          </div>
+          <div className="settings-port-row">
+            {!portValidation.ok && <p className="settings-inline-error" role="alert">{portValidation.error}</p>}
+            <button
+              type="button"
+              className="settings-btn settings-btn--primary"
+              disabled={!ts6PortDirty}
+              onClick={applyTs6Port}
+            >
+              保存 TS6 端口
+            </button>
           </div>
           <div className="settings-row">
             <div className="settings-row-text">
@@ -212,56 +212,12 @@ export function ConnectionsPage({
           </div>
         </SettingsCard>
 
-        <SettingsCard>
-          <div className="settings-card-head">
-            <span className="settings-card-title">TS3 自制插件</span>
-            <StatusPill model={ts3Pill} />
-          </div>
-          <div className="settings-row">
-            <div className="settings-row-text">
-              <div className="settings-row-title">本地 Bridge 端口</div>
-              <div className="settings-row-desc">范围 1024 ~ 65535，不可与 TS6 端口相同</div>
-            </div>
-            <input
-              className="settings-input settings-input--mono"
-              aria-label="TS3 Bridge 端口"
-              inputMode="numeric"
-              value={ts3Draft}
-              onChange={(event) => setTs3Draft(event.currentTarget.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") applyPorts();
-              }}
-            />
-          </div>
-          <div className="settings-row">
-            <div className="settings-row-text">
-              <div className="settings-row-title">接入计划</div>
-              <div className="settings-row-desc">
-                TS3 插件与可信 TCP Bridge 将在 M3 接入，当前未接入真实 TS3 数据源。
-              </div>
-            </div>
-            <StatusPill model={{ label: "M3 接入", tone: "wait" }} />
-          </div>
-        </SettingsCard>
-      </div>
-
-      <div className="settings-port-row">
-        <p
-          className={portValidation.ok ? "settings-row-desc" : "settings-inline-error"}
-          role={portValidation.ok ? undefined : "alert"}
-        >
-          {portValidation.ok
-            ? "端口范围 1024 ~ 65535，TS6 与 TS3 Bridge 端口不可相同；修改后需保存生效。"
-            : portValidation.error}
-        </p>
-        <button
-          type="button"
-          className="settings-btn settings-btn--primary"
-          disabled={!portValidation.ok || !portsDirty}
-          onClick={applyPorts}
-        >
-          保存端口
-        </button>
+        <Ts3BridgeCard
+          sourceStatus={sourceStatus}
+          configuredPort={config.dataSource.ts3BridgePort}
+          ts6Port={config.dataSource.ts6Port}
+          onPortSaved={onTs3PortSaved}
+        />
       </div>
 
       <SettingsCard className="settings-mock-card">

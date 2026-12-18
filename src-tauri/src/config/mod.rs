@@ -35,6 +35,8 @@ pub enum ConfigError {
     StoreUnavailable,
     #[error("无法编码配置")]
     Encoding,
+    #[error("请通过 TS3 卡片的专用端口设置修改 Bridge 端口")]
+    BridgePortRequiresTransaction,
     #[error("{operation}失败")]
     Io {
         operation: &'static str,
@@ -136,6 +138,14 @@ impl ConfigStore {
         Ok(())
     }
 
+    pub fn save_voice_visibility(&self, visible: bool) -> Result<(), ConfigError> {
+        let mut current = self.lock()?;
+        let mut next = current.config.clone();
+        next.overlays.voice.visible = visible;
+        self.commit(&mut current, next)?;
+        Ok(())
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, ConfigStateInner>, ConfigError> {
         self.current
             .lock()
@@ -144,6 +154,9 @@ impl ConfigStore {
 
     fn commit(&self, current: &mut ConfigStateInner, next: AppConfig) -> Result<u64, ConfigError> {
         next.validate()?;
+        if next.data_source.ts3_bridge_port != current.config.data_source.ts3_bridge_port {
+            return Err(ConfigError::BridgePortRequiresTransaction);
+        }
         write_atomic(&self.path, &next)?;
         let revision = current.revision.saturating_add(1);
         current.config = next;

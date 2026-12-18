@@ -35,7 +35,7 @@ import {
   mockStatusPill,
   normalizeHexColor,
   parseOptionalSeed,
-  ts3StatusPill,
+  describeTs3Status,
   ts6StatusPill,
   validatePorts,
   validatePortText,
@@ -51,6 +51,8 @@ function makeSourceStatus(overrides: Partial<SourceStatus> = {}): SourceStatus {
     activeSource: "none",
     ts6: { authState: "disconnected", inServer: false, ready: false, lastError: null },
     ts3: {
+      port: 23579,
+      syncing: false,
       serverListening: false,
       pluginConnected: false,
       pluginAuthenticated: false,
@@ -367,7 +369,7 @@ test("coalesces continuous slider patches within the debounce window and submits
 test("derives status pills for TS6, TS3 and Mock from real source state", () => {
   const disconnected = makeSourceStatus();
   expect(ts6StatusPill(disconnected)).toEqual({ label: "未连接", tone: "off" });
-  expect(ts3StatusPill(disconnected)).toEqual({ label: "未连接", tone: "off" });
+  expect(describeTs3Status(disconnected).pill).toEqual({ label: "未监听", tone: "off" });
 
   expect(
     ts6StatusPill(
@@ -406,9 +408,11 @@ test("derives status pills for TS6, TS3 and Mock from real source state", () => 
   ).toEqual({ label: "已授权 · 等待入服", tone: "wait" });
 
   expect(
-    ts3StatusPill(
+    describeTs3Status(
       makeSourceStatus({
         ts3: {
+          port: 23579,
+          syncing: false,
           serverListening: true,
           pluginConnected: false,
           pluginAuthenticated: false,
@@ -418,12 +422,14 @@ test("derives status pills for TS6, TS3 and Mock from real source state", () => 
           lastError: null,
         },
       }),
-    ),
+    ).pill,
   ).toEqual({ label: "监听中 · 等待插件", tone: "wait" });
   expect(
-    ts3StatusPill(
+    describeTs3Status(
       makeSourceStatus({
         ts3: {
+          port: 23579,
+          syncing: false,
           serverListening: true,
           pluginConnected: true,
           pluginAuthenticated: true,
@@ -433,8 +439,8 @@ test("derives status pills for TS6, TS3 and Mock from real source state", () => 
           lastError: null,
         },
       }),
-    ),
-  ).toEqual({ label: "已连入", tone: "ok" });
+    ).pill,
+  ).toEqual({ label: "已就绪", tone: "ok" });
 
   expect(mockStatusPill(makeMockState())).toEqual({ label: "未启用", tone: "off" });
   expect(mockStatusPill(makeMockState({ enabled: true }))).toEqual({

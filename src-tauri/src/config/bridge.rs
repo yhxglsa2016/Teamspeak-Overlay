@@ -521,58 +521,91 @@ fn spawn_bridge_server(
     })
 }
 
-struct ActiveBridge {
-    server: BridgeServer,
-    port: u16,
-    _secret: BridgeSecret,
+#[derive(Default)]
+struct EventRoute {
+    next_generation: u64,
+    active_generation: Option<u64>,
+    closed: bool,
 }
 
 /// TS3 Bridge 监听生命周期与配置事务控制器。
 pub struct BridgeRuntime {
     ini_path: PathBuf,
     sink: BridgeEventSink,
-    active: tokio::sync::Mutex<Option<ActiveBridge>>,
+    route: Arc<std::sync::Mutex<EventRoute>>,
+    active: tokio::sync::Mutex<Option<BridgeServer>>,
     #[cfg(test)]
     fail_next_ini_write: std::sync::atomic::AtomicBool,
 }
 
 impl BridgeRuntime {
-    /// 在 `%APPDATA%\TeamSpeakOverlay\` 下初始化派生 INI 并启动监听。
-    pub fn initialize_app_data(
-        config: &AppConfig,
+    pub fn for_app_data(
         sink: impl Fn(BridgeEvent) + Send + Sync + 'static,
     ) -> Result<Self, BridgeConfigError> {
         let app_data = std::env::var_os("APPDATA")
             .filter(|value| Path::new(value).is_absolute())
             .ok_or(BridgeConfigError::AppDataUnavailable)?;
-        Self::initialize_in(Path::new(&app_data).join("TeamSpeakOverlay"), config, sink)
+        Ok(Self::new(
+            Path::new(&app_data).join("TeamSpeakOverlay"),
+            sink,
+        ))
     }
 
-    /// 在显式目录下初始化派生 INI 并启动监听（调用方需处于 Tokio 运行时上下文）。
+    fn new(directory: PathBuf, sink: impl Fn(BridgeEvent) + Send + Sync + 'static) -> Self {
+        Self {
+            ini_path: directory.join(TS3_BRIDGE_INI_FILE),
+            sink: Arc::new(sink),
+            route: Arc::default(),
+            active: tokio::sync::Mutex::new(None),
+            #[cfg(test)]
+            fail_next_ini_write: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(test)]
     pub fn initialize_in(
         directory: impl AsRef<Path>,
         config: &AppConfig,
         sink: impl Fn(BridgeEvent) + Send + Sync + 'static,
     ) -> Result<Self, BridgeConfigError> {
+        let mut runtime = Self::new(directory.as_ref().to_path_buf(), sink);
+        runtime.start(config)?;
+        Ok(runtime)
+    }
+
+    pub fn start(&mut self, config: &AppConfig) -> Result<(), BridgeConfigError> {
         let port = config.data_source.ts3_bridge_port;
         validate_bridge_port(port, config.data_source.ts6_port)?;
-        let ini_path = directory.as_ref().join(TS3_BRIDGE_INI_FILE);
-        let secret = prepare_derived_ini(&ini_path, port)?;
-        let sink: BridgeEventSink = Arc::new(sink);
-        let server_sink = Arc::clone(&sink);
-        let server = spawn_bridge_server(port, &secret, move |event| server_sink(event))?;
-        tracing::info!(port, "TS3 可信 Bridge 监听已初始化");
-        Ok(Self {
-            ini_path,
-            sink,
-            active: tokio::sync::Mutex::new(Some(ActiveBridge {
-                server,
-                port,
-                _secret: secret,
-            })),
-            #[cfg(test)]
-            fail_next_ini_write: std::sync::atomic::AtomicBool::new(false),
-        })
+        let secret = prepare_derived_ini(&self.ini_path, port)?;
+        let mut route = self
+            .route
+            .lock()
+            .map_err(|_| BridgeConfigError::RuntimeUnavailable)?;
+        let (server, generation) = self.bind(port, &secret, &mut route)?;
+        *self.active.get_mut() = Some(server);
+        route.active_generation = Some(generation);
+        (self.sink)(BridgeEvent::Listening { port });
+        Ok(())
+    }
+
+    fn bind(
+        &self,
+        port: u16,
+        secret: &BridgeSecret,
+        route: &mut EventRoute,
+    ) -> Result<(BridgeServer, u64), BridgeConfigError> {
+        route.next_generation += 1;
+        let generation = route.next_generation;
+        let event_route = Arc::clone(&self.route);
+        let sink = Arc::clone(&self.sink);
+        let server = spawn_bridge_server(port, secret, move |event| {
+            if let Ok(route) = event_route.lock() {
+                if route.active_generation == Some(generation) {
+                    sink(event);
+                }
+            }
+        })?;
+        Ok((server, generation))
     }
 
     #[cfg(test)]
@@ -583,9 +616,13 @@ impl BridgeRuntime {
     /// 有界停止当前 Bridge 监听并释放端口。
     pub async fn shutdown(&self) {
         let mut active = self.active.lock().await;
-        if let Some(bridge) = active.take() {
-            tracing::info!(port = bridge.port, "正在停止 TS3 可信 Bridge 监听");
-            bridge.server.shutdown().await;
+        if let Ok(mut route) = self.route.lock() {
+            route.closed = true;
+            route.active_generation = None;
+            (self.sink)(BridgeEvent::Stopped);
+        }
+        if let Some(server) = active.take() {
+            server.shutdown().await;
         }
     }
 
@@ -609,13 +646,29 @@ impl BridgeRuntime {
         new_port: u16,
     ) -> Result<(), BridgeConfigError> {
         let mut active = self.active.lock().await;
-        if active.is_none() {
-            return Err(BridgeConfigError::RuntimeUnavailable);
+        let mut candidate = None;
+        let result = self.commit_port(store, new_port, &mut active, &mut candidate);
+        if let Some(failed) = candidate {
+            failed.shutdown().await;
         }
-        let original_config = store.get()?;
-        validate_bridge_port(new_port, original_config.data_source.ts6_port)?;
-        if new_port == original_config.data_source.ts3_bridge_port {
-            return Ok(());
+        if let Some(old) = result? {
+            old.shutdown().await;
+        }
+        Ok(())
+    }
+
+    fn commit_port(
+        &self,
+        store: &ConfigStore,
+        port: u16,
+        active: &mut Option<BridgeServer>,
+        candidate: &mut Option<BridgeServer>,
+    ) -> Result<Option<BridgeServer>, BridgeConfigError> {
+        // 通用配置、拖拽和托盘写入也用此锁，无法读到端口事务的中间状态。
+        let mut current = store.lock()?;
+        validate_bridge_port(port, current.config.data_source.ts6_port)?;
+        if active.as_ref().is_some_and(|server| server.port() == port) {
+            return Ok(None);
         }
         let original_ini = match fs::read(&self.ini_path) {
             Ok(bytes) => Some(bytes),
@@ -624,56 +677,46 @@ impl BridgeRuntime {
                 return Err(BridgeConfigError::Io {
                     operation: "读取原派生 INI",
                     source,
-                });
+                })
             }
         };
 
-        // 步骤 1：生成新密钥并先绑定新端口监听。
-        let new_secret = generate_bridge_secret()?;
-        let new_token_dpapi = protect_bridge_secret(&new_secret)?;
-        let sink = Arc::clone(&self.sink);
-        let new_server = spawn_bridge_server(new_port, &new_secret, move |event| sink(event))?;
-
-        // 步骤 2：原子提交主配置；失败时仅需停止新监听。
-        let mut next_config = original_config.clone();
-        next_config.data_source.ts3_bridge_port = new_port;
-        if let Err(error) = store.update(next_config) {
-            new_server.shutdown().await;
-            return Err(error.into());
+        let secret = generate_bridge_secret()?;
+        let token_dpapi = protect_bridge_secret(&secret)?;
+        // 就算插件立即读取新 INI 并连接，也要等事务提交后才消费新监听事件。
+        let mut route = self
+            .route
+            .lock()
+            .map_err(|_| BridgeConfigError::RuntimeUnavailable)?;
+        if route.closed {
+            return Err(BridgeConfigError::RuntimeUnavailable);
         }
+        let (server, generation) = self.bind(port, &secret, &mut route)?;
+        *candidate = Some(server);
 
-        // 步骤 3：原子重写派生 INI；失败时回滚主配置与原派生 INI，并保持旧监听。
-        let rendered = render_bridge_ini(new_port, &new_token_dpapi);
+        let mut next = current.config.clone();
+        next.data_source.ts3_bridge_port = port;
+        super::write_atomic(&store.path, &next)?;
+        let rendered = render_bridge_ini(port, &token_dpapi);
         if let Err(source) = self.write_ini_for_switch(rendered.as_bytes()) {
-            new_server.shutdown().await;
-            if let Err(rollback_error) = store.update(original_config) {
-                tracing::error!(%rollback_error, "回滚 TS3 Bridge 主配置失败");
-                return Err(BridgeConfigError::ConfigRollback(rollback_error));
-            }
-            if let Err(rollback_source) =
-                restore_original_ini(&self.ini_path, original_ini.as_deref())
-            {
-                tracing::error!(%rollback_source, "回滚 TS3 Bridge 派生 INI 失败");
-                return Err(BridgeConfigError::IniRollback(rollback_source));
-            }
-            tracing::warn!("TS3 Bridge 派生 INI 写入失败，已回滚主配置并保留原监听");
+            let rollback_config = super::write_atomic(&store.path, &current.config);
+            let rollback_ini = restore_original_ini(&self.ini_path, original_ini.as_deref());
+            rollback_config.map_err(BridgeConfigError::ConfigRollback)?;
+            rollback_ini.map_err(BridgeConfigError::IniRollback)?;
             return Err(BridgeConfigError::Io {
                 operation: "写入派生 INI",
                 source,
             });
         }
 
-        // 步骤 4：停掉旧监听并激活新监听状态。
-        if let Some(old) = active.take() {
-            old.server.shutdown().await;
-        }
-        *active = Some(ActiveBridge {
-            server: new_server,
-            port: new_port,
-            _secret: new_secret,
-        });
-        tracing::info!(port = new_port, "TS3 Bridge 监听端口已切换");
-        Ok(())
+        current.config = next;
+        current.revision = current.revision.saturating_add(1);
+        let old = std::mem::replace(active, candidate.take());
+        drop(current);
+        route.active_generation = Some(generation);
+        (self.sink)(BridgeEvent::Listening { port });
+        tracing::info!(port, "TS3 Bridge 监听端口已切换");
+        Ok(old)
     }
 }
 
@@ -747,7 +790,9 @@ mod tests {
 
     fn setup_store(directory: &Path, port: u16) -> Result<ConfigStore, BridgeConfigError> {
         let store = ConfigStore::open_in(directory)?;
-        store.update(config_with_bridge_port(port))?;
+        let config = config_with_bridge_port(port);
+        super::super::write_atomic(&store.path, &config)?;
+        store.lock()?.config = config;
         Ok(store)
     }
 
@@ -791,36 +836,45 @@ mod tests {
         }
     }
 
-    async fn authenticate_port(port: u16, secret: &BridgeSecret) -> String {
+    async fn connect_port(port: u16) -> TcpStream {
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let mut stream = timeout(Duration::from_secs(2), TcpStream::connect(addr))
+        timeout(Duration::from_secs(2), TcpStream::connect(addr))
             .await
             .expect("连接 Bridge 端口超时")
-            .expect("连接 Bridge 端口失败");
+            .expect("连接 Bridge 端口失败")
+    }
+
+    async fn authenticate_port(port: u16, secret: &BridgeSecret) -> String {
+        authenticate_stream(&mut connect_port(port).await, secret).await
+    }
+
+    async fn authenticate_stream(stream: &mut TcpStream, secret: &BridgeSecret) -> String {
         let hello = Message::Hello(Hello {
             plugin_version: "1.0.0".into(),
             ts3_api_version: 26,
             client_nonce: CLIENT_NONCE.into(),
             ts_ms: 1,
         });
-        write_message(&mut stream, &hello).await;
-        let challenge = match read_message(&mut stream).await {
+        write_message(stream, &hello).await;
+        let challenge = match read_message(stream).await {
             Message::Challenge(challenge) => challenge,
             other => panic!("期望 challenge，收到 {other:?}"),
         };
         let proof = client_proof(secret.expose(), CLIENT_NONCE, &challenge.server_nonce);
         write_message(
-            &mut stream,
+            stream,
             &Message::Auth(Auth {
                 client_proof: proof,
             }),
         )
         .await;
-        match read_message(&mut stream).await {
+        match read_message(stream).await {
             Message::AuthOk(auth_ok) => auth_ok.bridge_session_id,
             other => panic!("期望 auth_ok，收到 {other:?}"),
         }
     }
+
+    include!("bridge_integration_tests.rs");
 
     async fn assert_port_closed(port: u16) {
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -1180,7 +1234,9 @@ mod tests {
         let original_secret = unprotect_bridge_secret(original.token_dpapi())?;
 
         // 主配置端口漂移：派生 INI 仍停留在旧端口。
-        store.update(config_with_bridge_port(port_b))?;
+        let config = config_with_bridge_port(port_b);
+        super::super::write_atomic(&store.path, &config)?;
+        store.lock()?.config = config;
         let runtime = BridgeRuntime::initialize_in(directory.path(), &store.get()?, |_| {})?;
         let repaired = read_ini(&ini_path)?;
         assert_eq!(repaired.port(), port_b);
