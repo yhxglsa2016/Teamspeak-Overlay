@@ -8,10 +8,13 @@ void PluginRuntime::setFunctionPointers(const TS3Functions& functions) {
     sdk_.setFunctions(functions);
 }
 
-int PluginRuntime::init() {
+int PluginRuntime::init() try {
     state_.initialize();
     sdk_.log(LogLevel_INFO, "TeamSpeak Overlay Bridge initialized", 0);
     return 0;
+} catch (...) {
+    state_.shutdown();
+    throw;
 }
 
 void PluginRuntime::shutdown() {

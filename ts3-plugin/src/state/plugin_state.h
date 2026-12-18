@@ -1,40 +1,35 @@
 #pragma once
 
-#include "protocol/messages.h"
+#include "queue/event_queue.h"
 #include "sdk/ts3_sdk.h"
 
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <optional>
-#include <vector>
 
 namespace ts_overlay::state {
 
 using ClockFn = std::function<std::uint64_t()>;
 
-struct StateEvent {
-    enum class Kind {
-        Snapshot,
-        Delta,
-    };
-
-    Kind kind = Kind::Snapshot;
-    std::uint64_t voiceSessionId = 0;
-    std::optional<protocol::SnapshotPayload> snapshot;
-    std::optional<protocol::DeltaPayload> delta;
-};
-
+// An optional synchronous observer. It must not call back into PluginState.
 using EventHandler = std::function<void(const StateEvent&)>;
 
 class PluginState {
 public:
-    explicit PluginState(sdk::SdkClient& sdk, ClockFn clock = {}, EventHandler eventHandler = {});
+    explicit PluginState(sdk::SdkClient& sdk, ClockFn clock = {}, EventHandler eventHandler = {},
+                         std::size_t deltaCapacity = queue::kDeltaCapacity);
 
     void setClock(ClockFn clock);
     void setEventHandler(EventHandler eventHandler);
 
     void initialize();
     void shutdown();
+    void requestResync();
+    std::optional<StateEvent> tryNextEvent();
+    std::optional<StateEvent> waitNextEvent(std::chrono::milliseconds timeout);
 
     void onCurrentServerConnectionChanged(std::uint64_t handler);
     void onConnectStatusChange(std::uint64_t handler, int newStatus, unsigned int errorNumber);
@@ -71,20 +66,25 @@ public:
     void onClientSelfVariableUpdate(std::uint64_t handler, int flag, const char* oldValue,
                                     const char* newValue);
 
-    const protocol::SnapshotPayload& snapshot() const noexcept { return snapshot_; }
-    bool isReady() const noexcept { return snapshot_.syncState == protocol::SyncState::Ready; }
-    std::uint64_t currentHandler() const noexcept { return currentHandler_; }
-    std::uint64_t voiceSessionId() const noexcept { return voiceSessionId_; }
-    std::uint64_t revision() const noexcept { return revision_; }
+    protocol::SnapshotPayload snapshot() const;
+    bool isReady() const;
+    std::uint64_t currentHandler() const;
+    std::uint64_t voiceSessionId() const;
+    std::uint64_t revision() const;
 
 private:
+    std::optional<StateEvent> takeNextEvent(std::optional<std::uint64_t> generation);
+    StateEvent snapshotEvent() const;
+    void publishEvent(StateEvent event);
     std::uint64_t nowMs() const;
+    bool ready() const noexcept;
     bool isCurrent(std::uint64_t handler) const noexcept;
     void bumpVoiceSession() noexcept;
     void publishSnapshot(protocol::SnapshotPayload snapshot);
     void publishInvalidated(std::uint64_t connectionId, std::uint64_t now);
     void publishDelta(protocol::DeltaPayload delta);
     void rebuildSnapshot(bool preserveExisting);
+    protocol::SnapshotPayload captureSnapshot(bool preserveExisting);
 
     void handleClientMove(std::uint64_t handler, std::uint32_t clientId, std::uint64_t oldChannelId,
                           std::uint64_t newChannelId, const char* reason);
@@ -104,11 +104,15 @@ private:
     sdk::SdkClient& sdk_;
     ClockFn clock_;
     EventHandler eventHandler_;
+    // State changes and queue publication have the same order. The queue never acquires this lock.
+    mutable std::mutex stateMutex_;
+    queue::EventQueue queue_;
 
     std::uint64_t revision_ = 0;
     std::uint64_t voiceSessionId_ = 1;
     std::uint64_t currentHandler_ = 0;
     bool initialized_ = false;
+    bool active_ = false;
     protocol::SnapshotPayload snapshot_;
 };
 

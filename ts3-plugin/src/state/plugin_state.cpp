@@ -39,8 +39,10 @@ bool parseInteger(const char* text, long long& value) {
 
 }  // namespace
 
-PluginState::PluginState(sdk::SdkClient& sdk, ClockFn clock, EventHandler eventHandler)
-    : sdk_(sdk), clock_(std::move(clock)), eventHandler_(std::move(eventHandler)) {
+PluginState::PluginState(sdk::SdkClient& sdk, ClockFn clock, EventHandler eventHandler,
+                         std::size_t deltaCapacity)
+    : sdk_(sdk), clock_(std::move(clock)), eventHandler_(std::move(eventHandler)),
+      queue_(deltaCapacity) {
     snapshot_.syncState = protocol::SyncState::Invalidated;
     if (!clock_) {
         clock_ = systemNowMs;
@@ -48,15 +50,82 @@ PluginState::PluginState(sdk::SdkClient& sdk, ClockFn clock, EventHandler eventH
 }
 
 void PluginState::setClock(ClockFn clock) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
     clock_ = clock ? std::move(clock) : ClockFn(systemNowMs);
 }
 
 void PluginState::setEventHandler(EventHandler eventHandler) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
     eventHandler_ = std::move(eventHandler);
+}
+
+protocol::SnapshotPayload PluginState::snapshot() const {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    return snapshot_;
+}
+
+bool PluginState::isReady() const {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    return ready();
+}
+
+std::uint64_t PluginState::currentHandler() const {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    return currentHandler_;
+}
+
+std::uint64_t PluginState::voiceSessionId() const {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    return voiceSessionId_;
+}
+
+std::uint64_t PluginState::revision() const {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    return revision_;
+}
+
+void PluginState::requestResync() {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    queue_.requestResync();
+}
+
+std::optional<StateEvent> PluginState::tryNextEvent() {
+    return takeNextEvent(std::nullopt);
+}
+
+std::optional<StateEvent> PluginState::waitNextEvent(std::chrono::milliseconds timeout) {
+    if (const auto generation = queue_.waitForWork(timeout)) {
+        return takeNextEvent(generation);
+    }
+    return std::nullopt;
+}
+
+std::optional<StateEvent> PluginState::takeNextEvent(std::optional<std::uint64_t> generation) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    auto next = queue_.tryPop(generation);
+    if (auto* event = std::get_if<StateEvent>(&next)) {
+        return std::move(*event);
+    }
+    if (std::holds_alternative<queue::ResyncNeeded>(next)) {
+        try {
+            auto event = snapshotEvent();
+            snapshot_.revision = ++revision_;
+            event.snapshot->revision = revision_;
+            return event;
+        } catch (...) {
+            queue_.requestResync();
+            throw;
+        }
+    }
+    return std::nullopt;
 }
 
 std::uint64_t PluginState::nowMs() const {
     return clock_ ? clock_() : 0;
+}
+
+bool PluginState::ready() const noexcept {
+    return snapshot_.syncState == protocol::SyncState::Ready;
 }
 
 bool PluginState::isCurrent(std::uint64_t handler) const noexcept {
@@ -70,17 +139,27 @@ void PluginState::bumpVoiceSession() noexcept {
     }
 }
 
-void PluginState::publishSnapshot(protocol::SnapshotPayload snapshot) {
-    snapshot.revision = ++revision_;
-    snapshot_ = std::move(snapshot);
-    if (!eventHandler_) {
-        return;
-    }
+StateEvent PluginState::snapshotEvent() const {
     StateEvent event;
     event.kind = StateEvent::Kind::Snapshot;
     event.voiceSessionId = voiceSessionId_;
     event.snapshot = snapshot_;
-    eventHandler_(event);
+    return event;
+}
+
+void PluginState::publishSnapshot(protocol::SnapshotPayload snapshot) {
+    snapshot.revision = ++revision_;
+    snapshot_ = std::move(snapshot);
+    publishEvent(snapshotEvent());
+}
+
+void PluginState::publishEvent(StateEvent event) {
+    if (eventHandler_) {
+        queue_.push(event);
+        eventHandler_(event);
+    } else {
+        queue_.push(std::move(event));
+    }
 }
 
 void PluginState::publishInvalidated(std::uint64_t connectionId, std::uint64_t now) {
@@ -97,17 +176,17 @@ void PluginState::publishInvalidated(std::uint64_t connectionId, std::uint64_t n
 }
 
 void PluginState::publishDelta(protocol::DeltaPayload delta) {
-    if (!eventHandler_) {
-        return;
-    }
     StateEvent event;
     event.kind = StateEvent::Kind::Delta;
     event.voiceSessionId = voiceSessionId_;
     event.delta = std::move(delta);
-    eventHandler_(event);
+    publishEvent(std::move(event));
 }
 
 void PluginState::initialize() {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    queue_.reset();
+    active_ = true;
     if (initialized_) {
         bumpVoiceSession();
     }
@@ -126,6 +205,9 @@ void PluginState::initialize() {
 }
 
 void PluginState::shutdown() {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    queue_.stop();
+    active_ = false;
     currentHandler_ = 0;
     snapshot_ = protocol::SnapshotPayload{};
     snapshot_.syncState = protocol::SyncState::Invalidated;
@@ -221,33 +303,42 @@ const protocol::SnapshotMember* PluginState::findMember(std::uint32_t clientId) 
 }
 
 void PluginState::rebuildSnapshot(bool preserveExisting) {
+    protocol::SnapshotPayload payload;
+    try {
+        payload = captureSnapshot(preserveExisting);
+    } catch (...) {
+        publishInvalidated(currentHandler_, snapshot_.updatedAtMs);
+        throw;
+    }
+    publishSnapshot(std::move(payload));
+}
+
+protocol::SnapshotPayload PluginState::captureSnapshot(bool preserveExisting) {
     const std::uint64_t now = nowMs();
+    protocol::SnapshotPayload payload;
+    payload.connectionId = currentHandler_;
+    payload.updatedAtMs = now;
     if (currentHandler_ == 0) {
-        publishInvalidated(0, now);
-        return;
+        return payload;
     }
     const auto status = sdk_.connectionStatus(currentHandler_);
     if (!status || *status != STATUS_CONNECTION_ESTABLISHED) {
-        publishInvalidated(currentHandler_, now);
-        return;
+        return payload;
     }
     const auto selfId = sdk_.selfClientId(currentHandler_);
     if (!selfId) {
-        publishInvalidated(currentHandler_, now);
-        return;
+        return payload;
     }
     const auto channelId = sdk_.clientChannelId(currentHandler_, *selfId);
     if (!channelId || *channelId == 0) {
-        publishInvalidated(currentHandler_, now);
-        return;
+        return payload;
     }
     const auto clientIds = sdk_.channelClientIds(currentHandler_, *channelId);
     if (!clientIds) {
-        publishInvalidated(currentHandler_, now);
-        return;
+        return payload;
     }
 
-    if (preserveExisting && isReady() && snapshot_.channelId != 0 &&
+    if (preserveExisting && ready() && snapshot_.channelId != 0 &&
         snapshot_.channelId != *channelId) {
         bumpVoiceSession();
         preserveExisting = false;
@@ -262,14 +353,11 @@ void PluginState::rebuildSnapshot(bool preserveExisting) {
     std::sort(ids.begin(), ids.end());
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
 
-    protocol::SnapshotPayload payload;
-    payload.connectionId = currentHandler_;
     payload.selfClientId = static_cast<std::uint64_t>(*selfId);
     payload.syncState = protocol::SyncState::Ready;
     payload.serverName = sdk_.serverName(currentHandler_);
     payload.channelId = *channelId;
     payload.channelName = sdk_.channelName(currentHandler_, *channelId);
-    payload.updatedAtMs = now;
     payload.members.reserve(ids.size());
 
     for (const std::uint32_t id : ids) {
@@ -302,10 +390,14 @@ void PluginState::rebuildSnapshot(bool preserveExisting) {
         payload.members.push_back(std::move(member));
     }
 
-    publishSnapshot(std::move(payload));
+    return payload;
 }
 
 void PluginState::onCurrentServerConnectionChanged(std::uint64_t handler) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    if (!active_) {
+        return;
+    }
     currentHandler_ = handler;
     bumpVoiceSession();
     if (currentHandler_ == 0) {
@@ -317,6 +409,7 @@ void PluginState::onCurrentServerConnectionChanged(std::uint64_t handler) {
 
 void PluginState::onConnectStatusChange(std::uint64_t handler, int newStatus,
                                         unsigned int errorNumber) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
     (void)errorNumber;
     if (!isCurrent(handler)) {
         return;
@@ -326,18 +419,19 @@ void PluginState::onConnectStatusChange(std::uint64_t handler, int newStatus,
         rebuildSnapshot(false);
         return;
     }
-    if (isReady()) {
+    if (ready()) {
         bumpVoiceSession();
         publishInvalidated(handler, nowMs());
     }
 }
 
 void PluginState::onServerStop(std::uint64_t handler, const char* shutdownMessage) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
     (void)shutdownMessage;
     if (!isCurrent(handler)) {
         return;
     }
-    if (isReady()) {
+    if (ready()) {
         bumpVoiceSession();
     }
     publishInvalidated(handler, nowMs());
@@ -345,7 +439,8 @@ void PluginState::onServerStop(std::uint64_t handler, const char* shutdownMessag
 
 void PluginState::onTalkStatusChange(std::uint64_t handler, int status, int isReceivedWhisper,
                                      std::uint32_t clientId) {
-    if (!isCurrent(handler) || !isReady()) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    if (!isCurrent(handler) || !ready()) {
         return;
     }
     protocol::SnapshotMember* member = findMember(clientId);
@@ -373,7 +468,8 @@ void PluginState::onTalkStatusChange(std::uint64_t handler, int status, int isRe
 void PluginState::handleClientMove(std::uint64_t handler, std::uint32_t clientId,
                                    std::uint64_t oldChannelId, std::uint64_t newChannelId,
                                    const char* reason) {
-    if (!isCurrent(handler) || !isReady()) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    if (!isCurrent(handler) || !ready()) {
         return;
     }
     if (static_cast<std::uint64_t>(clientId) == snapshot_.selfClientId) {
@@ -467,8 +563,9 @@ void PluginState::onClientMoveTimeout(std::uint64_t handler, std::uint32_t clien
 void PluginState::onClientMoveSubscription(std::uint64_t handler, std::uint32_t clientId,
                                            std::uint64_t oldChannelId, std::uint64_t newChannelId,
                                            int visibility) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
     (void)visibility;
-    if (!isCurrent(handler) || !isReady()) {
+    if (!isCurrent(handler) || !ready()) {
         return;
     }
     if (static_cast<std::uint64_t>(clientId) == snapshot_.selfClientId) {
@@ -510,30 +607,34 @@ void PluginState::onClientBanFromServer(std::uint64_t handler, std::uint32_t cli
 }
 
 void PluginState::onChannelSubscribe(std::uint64_t handler, std::uint64_t channelId) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
     (void)channelId;
-    if (!isCurrent(handler) || !isReady()) {
+    if (!isCurrent(handler) || !ready()) {
         return;
     }
     rebuildSnapshot(true);
 }
 
 void PluginState::onChannelSubscribeFinished(std::uint64_t handler) {
-    if (!isCurrent(handler) || !isReady()) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    if (!isCurrent(handler) || !ready()) {
         return;
     }
     rebuildSnapshot(true);
 }
 
 void PluginState::onChannelUnsubscribe(std::uint64_t handler, std::uint64_t channelId) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
     (void)channelId;
-    if (!isCurrent(handler) || !isReady()) {
+    if (!isCurrent(handler) || !ready()) {
         return;
     }
     rebuildSnapshot(true);
 }
 
 void PluginState::onUpdateChannel(std::uint64_t handler, std::uint64_t channelId) {
-    if (!isCurrent(handler) || !isReady()) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    if (!isCurrent(handler) || !ready()) {
         return;
     }
     if (channelId != 0 && snapshot_.channelId != channelId) {
@@ -543,7 +644,8 @@ void PluginState::onUpdateChannel(std::uint64_t handler, std::uint64_t channelId
 }
 
 void PluginState::onUpdateChannelEdited(std::uint64_t handler, std::uint64_t channelId) {
-    if (!isCurrent(handler) || !isReady()) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    if (!isCurrent(handler) || !ready()) {
         return;
     }
     if (channelId != 0 && snapshot_.channelId != channelId) {
@@ -553,7 +655,8 @@ void PluginState::onUpdateChannelEdited(std::uint64_t handler, std::uint64_t cha
 }
 
 void PluginState::onUpdateClient(std::uint64_t handler, std::uint32_t clientId) {
-    if (!isCurrent(handler) || !isReady()) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    if (!isCurrent(handler) || !ready()) {
         return;
     }
     protocol::SnapshotMember* member = findMember(clientId);
@@ -613,8 +716,9 @@ void PluginState::onUpdateClient(std::uint64_t handler, std::uint32_t clientId) 
 
 void PluginState::onClientSelfVariableUpdate(std::uint64_t handler, int flag, const char* oldValue,
                                              const char* newValue) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
     (void)oldValue;
-    if (!isCurrent(handler) || !isReady() || newValue == nullptr) {
+    if (!isCurrent(handler) || !ready() || newValue == nullptr) {
         return;
     }
     protocol::SnapshotMember* member = findMember(static_cast<std::uint32_t>(snapshot_.selfClientId));

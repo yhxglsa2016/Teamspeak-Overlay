@@ -458,11 +458,11 @@ struct Harness {
     std::uint64_t now = 1000;
     state::PluginState state;
 
-    Harness()
+    explicit Harness(std::size_t deltaCapacity = queue::kDeltaCapacity)
         : sdk(),
           events(),
           state(sdk, [this]() { return now; },
-                [this](const state::StateEvent& event) { events.push_back(event); }) {
+                [this](const state::StateEvent& event) { events.push_back(event); }, deltaCapacity) {
         FakeSdk::g_fake = &fake;
         sdk.setFunctions(fake.functions());
     }
@@ -591,7 +591,7 @@ void testTalkStatusEnumAndTimestamps() {
 
     harness.now = 1200;
     harness.state.onTalkStatusChange(7, STATUS_TALKING, 0, 2);
-    const auto& alice = memberById(harness.state.snapshot(), 2);
+    const auto alice = memberById(harness.state.snapshot(), 2);
     check(alice.talkStatus == protocol::TalkStatus::Talking, "TALKING 应映射为 talking");
     check(alice.talkStartedAtMs && *alice.talkStartedAtMs == 1200, "开始发言时间应为 1200");
     check(!alice.lastTalkEndedAtMs, "发言中 lastTalkEndedAtMs 应为空");
@@ -616,13 +616,13 @@ void testTalkStatusEnumAndTimestamps() {
 
     harness.now = 1400;
     harness.state.onTalkStatusChange(7, STATUS_TALKING, 1, 9);
-    const auto& bob = memberById(harness.state.snapshot(), 9);
+    const auto bob = memberById(harness.state.snapshot(), 9);
     check(bob.talkStatus == protocol::TalkStatus::Whispering, "耳语应映射为 whispering");
     check(*bob.talkStartedAtMs == 1400, "耳语开始时间应为 1400");
 
     harness.now = 1500;
     harness.state.onTalkStatusChange(7, STATUS_TALKING_WHILE_DISABLED, 0, 2);
-    const auto& mutedAlice = memberById(harness.state.snapshot(), 2);
+    const auto mutedAlice = memberById(harness.state.snapshot(), 2);
     check(mutedAlice.talkStatus == protocol::TalkStatus::Silent,
           "STATUS_TALKING_WHILE_DISABLED 应映射为 silent");
     check(!mutedAlice.talkStartedAtMs, "结束发言应清空 talkStartedAtMs");
@@ -632,7 +632,7 @@ void testTalkStatusEnumAndTimestamps() {
     harness.clearEvents();
     harness.now = 1600;
     harness.state.onTalkStatusChange(7, STATUS_NOT_TALKING, 0, 9);
-    const auto& endedBob = memberById(harness.state.snapshot(), 9);
+    const auto endedBob = memberById(harness.state.snapshot(), 9);
     check(endedBob.talkStatus == protocol::TalkStatus::Silent, "NOT_TALKING 应为 silent");
     check(endedBob.lastTalkEndedAtMs && *endedBob.lastTalkEndedAtMs == 1600,
           "Bob 结束时间应为 1600");
@@ -662,7 +662,7 @@ void testClientPropertiesAndSelfVariableUpdates() {
     harness.now = 2000;
     harness.state.onUpdateClient(7, 9);
 
-    const auto& updatedBob = memberById(harness.state.snapshot(), 9);
+    const auto updatedBob = memberById(harness.state.snapshot(), 9);
     check(updatedBob.nickname == "Bob 新昵称", "昵称更新失败");
     check(updatedBob.inputMuted && updatedBob.outputMuted && updatedBob.inputHardwareDisabled &&
               updatedBob.away && updatedBob.isRecording && updatedBob.prioritySpeaker,
@@ -699,7 +699,7 @@ void testClientPropertiesAndSelfVariableUpdates() {
     harness.state.onClientSelfVariableUpdate(7, static_cast<int>(CLIENT_IS_PRIORITY_SPEAKER), "0",
                                             "1");
     harness.state.onClientSelfVariableUpdate(7, static_cast<int>(CLIENT_NICKNAME), "Me", "Me2");
-    const auto& self = memberById(harness.state.snapshot(), 5);
+    const auto self = memberById(harness.state.snapshot(), 5);
     check(self.inputMuted && self.outputMuted && self.inputHardwareDisabled && self.away &&
               self.isRecording && self.prioritySpeaker && self.nickname == "Me2",
           "自身变量更新转换失败");
@@ -731,7 +731,7 @@ void testClientMoveEventsAndSelfChannelReset() {
     handler.clientChannels[6] = 200;
     harness.now = 3000;
     harness.state.onClientMove(7, 6, 200, 100, ENTER_VISIBILITY, "joined");
-    const auto& joined = memberById(harness.state.snapshot(), 6);
+    const auto joined = memberById(harness.state.snapshot(), 6);
     check(joined.nickname == "Carol" && !joined.isSelf, "onClientMove 进入频道成员错误");
     auto deltas = harness.deltaEvents();
     check(deltas.size() == 1 && deltas[0].delta->kind == protocol::DeltaKind::MemberJoined,
@@ -1109,7 +1109,7 @@ void testSdkFailureToleranceAndBoundaries() {
     boundary.fake.handlers[7].clients[65535] = maxClient;
     boundary.fake.handlers[7].clientChannels[65535] = 100;
     boundary.state.initialize();
-    const auto& maxMember = memberById(boundary.state.snapshot(), 65535);
+    const auto maxMember = memberById(boundary.state.snapshot(), 65535);
     check(maxMember.nickname == u8"边界😀", "最大 anyID 与 UTF-8 昵称应正确深拷贝");
     check(maxMember.inputHardwareDisabled, "最大 anyID 属性映射错误");
     boundary.fake.handlers[7].clients[65535].inputHardware = 2;
@@ -1121,6 +1121,117 @@ void testSdkFailureToleranceAndBoundaries() {
     check(memberById(boundary.state.snapshot(), 65535).inputHardwareDisabled,
           "CLIENT_INPUT_HARDWARE == 0 边界映射错误");
     boundary.checkMemory("边界值");
+}
+
+void testQueueOverflowAndRequestedResync() {
+    Harness harness(2);
+    configureStandardHandler(harness.fake);
+    harness.state.initialize();
+    const auto initial = harness.state.tryNextEvent();
+    check(initial && initial->snapshot && initial->snapshot->members.size() == 3,
+          "消费端必须首先收到初始快照");
+    const auto session = initial->voiceSessionId;
+
+    // The receiver already saw the start frame when the subsequent burst overflows.
+    harness.state.onTalkStatusChange(7, STATUS_TALKING, 0, 2);
+    const auto start = harness.state.tryNextEvent();
+    check(start && start->delta && start->delta->talkStatus == protocol::TalkStatus::Talking,
+          "接收端应已看到发言开始");
+    harness.now = 1200;
+    harness.state.onTalkStatusChange(7, STATUS_NOT_TALKING, 0, 2);
+    auto& handler = harness.fake.handlers[7];
+    handler.clients[6] = makeClient("Carol");
+    handler.clientChannels[6] = 100;
+    harness.state.onClientMove(7, 6, 200, 100, ENTER_VISIBILITY, nullptr);
+    handler.clientChannels[9] = 200;
+    harness.state.onClientMove(7, 9, 100, 200, LEAVE_VISIBILITY, nullptr);
+    // A callback after overflow must still reach the recovery snapshot.
+    handler.clients[6].nickname = "Carol Updated";
+    harness.now = 1300;
+    harness.state.onUpdateClient(7, 6);
+
+    const auto allocations = harness.fake.allocationCount;
+    const auto recovered = harness.state.tryNextEvent();
+    check(recovered && recovered->snapshot && recovered->voiceSessionId == session,
+          "T303 溢出后应优先收到当前会话的完整快照");
+    const auto& members = recovered->snapshot->members;
+    check(members.size() == 3 && members[0].clientId == 2 && members[1].clientId == 5 &&
+              members[2].clientId == 6 && members[2].nickname == "Carol Updated",
+          "T303 快照必须包含最新成员和属性，已离开的成员必须移除");
+    check(members[0].talkStatus == protocol::TalkStatus::Silent && !members[0].talkStartedAtMs &&
+              members[0].lastTalkEndedAtMs == 1200 && recovered->snapshot->updatedAtMs == 1300,
+          "T303 恢复快照必须清除发言高亮并保留停止时间");
+    check(recovered->snapshot->revision > initial->snapshot->revision &&
+              !harness.state.tryNextEvent() && harness.fake.allocationCount == allocations,
+          "溢出恢复应更新快照版本、清除失效增量且不查询 SDK");
+
+    harness.state.onTalkStatusChange(7, STATUS_TALKING, 1, 6);
+    harness.state.requestResync();
+    harness.now = 1400;
+    harness.state.onTalkStatusChange(7, STATUS_NOT_TALKING, 0, 6);
+    const auto requested = harness.state.waitNextEvent(std::chrono::milliseconds(100));
+    check(requested && requested->snapshot && requested->voiceSessionId == session &&
+              requested->snapshot->revision > recovered->snapshot->revision &&
+              memberById(*requested->snapshot, 6).lastTalkEndedAtMs == 1400 &&
+              !harness.state.tryNextEvent(),
+          "外部请求应丢弃待发增量并优先读取请求后的最新缓存");
+    harness.state.onTalkStatusChange(7, STATUS_TALKING, 0, 6);
+    const auto resumed = harness.state.tryNextEvent();
+    check(resumed && resumed->delta && resumed->voiceSessionId == session &&
+              resumed->delta->clientId == 6,
+          "恢复快照取出后应继续推送当前会话的新增量");
+    harness.checkMemory("T303 与主动重同步");
+}
+
+void testQueueSnapshotIsolation() {
+    Harness harness;
+    configureStandardHandler(harness.fake);
+    configureStandardHandler(harness.fake, 8);
+    harness.fake.currentHandler = 7;
+    harness.state.initialize();
+    const auto initial = harness.state.tryNextEvent();
+    check(initial && initial->snapshot, "初始化应提供完整快照");
+
+    harness.state.onTalkStatusChange(7, STATUS_TALKING, 0, 2);
+    harness.state.onCurrentServerConnectionChanged(8);
+    harness.state.onTalkStatusChange(7, STATUS_NOT_TALKING, 0, 2);
+    harness.state.onTalkStatusChange(8, STATUS_TALKING, 0, 9);
+    const auto switched = harness.state.tryNextEvent();
+    check(switched && switched->snapshot && switched->snapshot->connectionId == 8 &&
+              switched->voiceSessionId > initial->voiceSessionId,
+          "切换 Handler 应清除旧增量并先发送新会话快照");
+    const auto newDelta = harness.state.tryNextEvent();
+    check(newDelta && newDelta->delta && newDelta->delta->clientId == 9 &&
+              newDelta->voiceSessionId == switched->voiceSessionId && !harness.state.tryNextEvent(),
+          "切换后只应保留新快照之后的当前会话增量");
+
+    harness.state.onTalkStatusChange(8, STATUS_NOT_TALKING, 0, 9);
+    harness.fake.handlers[8].clientChannels[5] = 200;
+    harness.state.onClientMove(8, 5, 100, 200, RETAIN_VISIBILITY, nullptr);
+    const auto moved = harness.state.tryNextEvent();
+    check(moved && moved->snapshot && moved->snapshot->channelId == 200 &&
+              moved->voiceSessionId > switched->voiceSessionId && !harness.state.tryNextEvent(),
+          "自身切频道应替换旧频道待发增量");
+
+    harness.state.onTalkStatusChange(8, STATUS_TALKING, 0, 5);
+    harness.state.requestResync();
+    harness.state.onConnectStatusChange(8, STATUS_DISCONNECTED, 0);
+    const auto disconnected = harness.state.tryNextEvent();
+    check(disconnected && disconnected->snapshot &&
+              disconnected->snapshot->syncState == protocol::SyncState::Invalidated &&
+              disconnected->snapshot->members.empty() &&
+              disconnected->voiceSessionId > moved->voiceSessionId && !harness.state.tryNextEvent(),
+          "重同步等待期间断线应产出新会话的无效快照");
+
+    harness.state.shutdown();
+    harness.state.onCurrentServerConnectionChanged(7);
+    harness.state.requestResync();
+    check(!harness.state.tryNextEvent(), "停止后应拒绝回调和重同步请求");
+    harness.state.initialize();
+    const auto restarted = harness.state.tryNextEvent();
+    check(restarted && restarted->snapshot && restarted->snapshot->connectionId == 7 &&
+              restarted->voiceSessionId > disconnected->voiceSessionId,
+          "重新初始化后只能读到新会话");
 }
 
 void testExportedCallbacksAndExceptionGuard() {
@@ -1156,6 +1267,9 @@ void testExportedCallbacksAndExceptionGuard() {
     const auto& initial = runtime.state().snapshot();
     check(initial.syncState == protocol::SyncState::Ready && initial.members.size() == 7,
           "导出插件启用应采集完整频道快照");
+    const auto initialFrame = runtime.state().tryNextEvent();
+    check(initialFrame && initialFrame->snapshot && initialFrame->snapshot->members.size() == 7,
+          "导出插件启用应将快照接入发送队列");
     const auto initialSession = runtime.state().voiceSessionId();
 
     ts3plugin_currentServerConnectionChanged(7);
@@ -1217,12 +1331,18 @@ void testExportedCallbacksAndExceptionGuard() {
 
     fake.throwOnLog = true;
     check(ts3plugin_init() == 1, "日志回调抛出异常时初始化应返回失败码 1");
+    check(!runtime.state().tryNextEvent(), "初始化失败后队列应停止并清空");
     fake.throwOnLog = false;
     check(ts3plugin_init() == 0, "恢复正常后初始化应成功");
 
     fake.throwOnConnectionStatus = true;
     ts3plugin_onConnectStatusChangeEvent(7, STATUS_CONNECTION_ESTABLISHED, 0);
     fake.throwOnConnectionStatus = false;
+    const auto failedCapture = runtime.state().tryNextEvent();
+    check(failedCapture && failedCapture->snapshot &&
+              failedCapture->snapshot->syncState == protocol::SyncState::Invalidated &&
+              !runtime.state().tryNextEvent(),
+          "SDK 采集异常后的新会话应只提供无效快照");
 
     fake.throwOnCurrentHandler = true;
     check(ts3plugin_init() == 1, "查询当前 Handler 抛出异常时初始化应返回失败码 1");
@@ -1252,6 +1372,8 @@ int main() {
         &testConnectionStatusAndServerStop,
         &testServerTabSwitchAndIgnoreNonCurrent,
         &testSdkFailureToleranceAndBoundaries,
+        &testQueueOverflowAndRequestedResync,
+        &testQueueSnapshotIsolation,
         &testExportedCallbacksAndExceptionGuard,
     };
     std::size_t passed = 0;
