@@ -331,8 +331,9 @@ fn parses_auth_snapshot_and_never_exposes_api_key() {
             let connection = &auth.connections[0];
             assert_eq!(connection.id, 1);
             assert_eq!(connection.client_id, Some(2));
-            assert_eq!(connection.status, None);
-            assert!(connection.is_active_snapshot());
+            assert_eq!(connection.status, AuthConnectionStatusField::Missing);
+            assert!(!connection.is_active_snapshot(false));
+            assert!(!connection.is_active_snapshot(true));
             assert_eq!(connection.channels.len(), 1);
             assert_eq!(connection.channels[0].id, 3);
             assert_eq!(connection.clients.len(), 1);
@@ -349,7 +350,7 @@ fn parses_auth_snapshot_and_never_exposes_api_key() {
 }
 
 #[test]
-fn parses_capture_auth_with_redacted_status_as_unknown() {
+fn parses_capture_auth_with_redacted_status() {
     let records = fixture_records("capture/t602-already-joined-and-deny.ndjson");
     let frame = records
         .iter()
@@ -366,8 +367,9 @@ fn parses_capture_auth_with_redacted_status_as_unknown() {
             let connection = &auth.connections[0];
             assert_eq!(connection.id, 4);
             assert_eq!(connection.client_id, Some(6));
-            assert_eq!(connection.status, None);
-            assert!(connection.is_active_snapshot());
+            assert_eq!(connection.status, AuthConnectionStatusField::Redacted);
+            assert!(connection.is_active_snapshot(true));
+            assert!(!connection.is_active_snapshot(false));
             assert_eq!(connection.clients.len(), 3);
             assert_eq!(connection.clients[0].id, 6);
             assert_eq!(connection.clients[0].channel_id, Some(1));
@@ -393,6 +395,30 @@ fn rejects_invalid_enum_and_malformed_frames() {
     );
     assert_eq!(
         parse_frame(&json!({"type": "auth", "payload": {"connections": "bad"}})),
+        Err(ProtocolError::IncompatiblePayload)
+    );
+    assert_eq!(
+        parse_frame(&json!({
+            "type": "auth",
+            "status": {"code": 0},
+            "payload": {"connections": [{"id": "bad"}]}
+        })),
+        Err(ProtocolError::IncompatiblePayload)
+    );
+    assert_eq!(
+        parse_frame(&json!({
+            "type": "auth",
+            "status": {"code": 0},
+            "payload": {"connections": [{"id": 1, "clientInfos": "bad"}]}
+        })),
+        Err(ProtocolError::IncompatiblePayload)
+    );
+    assert_eq!(
+        parse_frame(&json!({
+            "type": "auth",
+            "status": {"code": 1},
+            "payload": {"connections": "bad"}
+        })),
         Err(ProtocolError::InvalidField("connections"))
     );
     assert_eq!(
@@ -573,7 +599,11 @@ fn replay_fixture_with(
     mut on_receive: impl FnMut(u64, &Ts6Session, &VoiceStateStore, &Arc<Mutex<Vec<Recorded>>>),
 ) -> (Ts6Session, VoiceStateStore, Arc<Mutex<Vec<Recorded>>>) {
     let (store, recorded) = new_store();
-    let mut session = Ts6Session::new();
+    let mut session = if relative.starts_with("smoke/") {
+        Ts6Session::new_for_synthetic_fixture_replay()
+    } else {
+        Ts6Session::new_for_redacted_fixture_replay()
+    };
     for record in fixture_records(relative) {
         if record.get("kind").and_then(Value::as_str) != Some("receive") {
             continue;
@@ -1639,7 +1669,7 @@ fn auth_selection_prefers_current_then_ready_then_active_snapshot_fallback() {
     assert!(session.is_ready());
 
     let (store, _recorded) = new_store();
-    let mut session = Ts6Session::new();
+    let mut session = Ts6Session::new_for_redacted_fixture_replay();
     apply_frame(
         &mut session,
         &store,
@@ -1651,6 +1681,7 @@ fn auth_selection_prefers_current_then_ready_then_active_snapshot_fallback() {
                 "connections": [{
                     "id": 3,
                     "clientId": 30,
+                    "status": "[REDACTED]",
                     "properties": {"name": "Srv"},
                     "channelInfos": {"rootChannels": [{"id": "6", "parentId": "0", "properties": {"name": "Room"}}]},
                     "clientInfos": [{"id": 30, "channelId": "6", "properties": {"nickname": "Self"}}]
@@ -1670,6 +1701,412 @@ fn auth_selection_prefers_current_then_ready_then_active_snapshot_fallback() {
     assert!(!member.input_muted);
     assert!(!member.output_muted);
     assert!(!member.input_hardware_disabled);
+}
+
+#[test]
+fn auth_selection_preserves_connections_array_order_for_ready_fallback() {
+    let (store, _recorded) = new_store();
+    let mut session = Ts6Session::new();
+    apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "auth",
+            "status": {"code": 0},
+            "payload": {
+                "currentConnectionId": 0,
+                "connections": [
+                    {
+                        "id": 8,
+                        "clientId": 80,
+                        "status": 4,
+                        "properties": {"name": "Eight"},
+                        "channelInfos": {
+                            "rootChannels": [
+                                {"id": "80", "parentId": "0", "properties": {"name": "Room8"}}
+                            ]
+                        },
+                        "clientInfos": [
+                            {"id": 80, "channelId": "80", "properties": {"nickname": "Self8"}}
+                        ]
+                    },
+                    {
+                        "id": 1,
+                        "clientId": 10,
+                        "status": 4,
+                        "properties": {"name": "One"},
+                        "channelInfos": {
+                            "rootChannels": [
+                                {"id": "10", "parentId": "0", "properties": {"name": "Room1"}}
+                            ]
+                        },
+                        "clientInfos": [
+                            {"id": 10, "channelId": "10", "properties": {"nickname": "Self1"}}
+                        ]
+                    }
+                ]
+            }
+        }),
+        1,
+    );
+    assert_eq!(session.current_connection_id(), Some(8));
+    assert!(session.is_ready());
+    let current = snapshot(&store);
+    assert_eq!(current.connection_id, Some(DecimalId(8)));
+    assert_eq!(member_ids(&current), vec!["ts6:8:80"]);
+}
+
+#[test]
+fn default_session_rejects_unknown_missing_invalid_and_redacted_auth_status() {
+    for status in [
+        Some(json!(5)),
+        None,
+        Some(json!("invalid")),
+        Some(json!("[REDACTED]")),
+    ] {
+        let mut connection = json!({
+            "id": 4,
+            "clientId": 6,
+            "properties": {"name": "Srv"},
+            "channelInfos": {
+                "rootChannels": [
+                    {"id": "1", "parentId": "0", "properties": {"name": "Lobby"}}
+                ]
+            },
+            "clientInfos": [
+                {"id": 6, "channelId": "1", "properties": {"nickname": "Self"}}
+            ]
+        });
+        if let Some(status) = status {
+            connection["status"] = status;
+        }
+        for current_connection_id in [0, 4] {
+            let (store, _recorded) = new_store();
+            let mut session = Ts6Session::new();
+            apply_frame(
+                &mut session,
+                &store,
+                json!({
+                    "type": "auth",
+                    "status": {"code": 0},
+                    "payload": {
+                        "currentConnectionId": current_connection_id,
+                        "connections": [connection.clone()]
+                    }
+                }),
+                1,
+            );
+            assert!(
+                !session.is_ready(),
+                "status={connection:?} current={current_connection_id}"
+            );
+            assert_eq!(session.sync_state(), SyncState::Syncing);
+            assert!(snapshot(&store).members.is_empty());
+        }
+    }
+}
+
+#[test]
+fn redacted_fixture_replay_allows_only_redacted_status_fallback() {
+    for (status, expected_ready) in [
+        (Some(json!("[REDACTED]")), true),
+        (Some(json!(5)), false),
+        (None, false),
+        (Some(json!("invalid")), false),
+    ] {
+        let mut connection = json!({
+            "id": 4,
+            "clientId": 6,
+            "properties": {"name": "Srv"},
+            "channelInfos": {
+                "rootChannels": [
+                    {"id": "1", "parentId": "0", "properties": {"name": "Lobby"}}
+                ]
+            },
+            "clientInfos": [
+                {"id": 6, "channelId": "1", "properties": {"nickname": "Self"}}
+            ]
+        });
+        if let Some(status) = status {
+            connection["status"] = status;
+        }
+        let (store, _recorded) = new_store();
+        let mut session = Ts6Session::new_for_redacted_fixture_replay();
+        apply_frame(
+            &mut session,
+            &store,
+            json!({
+                "type": "auth",
+                "status": {"code": 0},
+                "payload": {
+                    "currentConnectionId": 0,
+                    "connections": [connection]
+                }
+            }),
+            1,
+        );
+        assert_eq!(session.is_ready(), expected_ready);
+        if expected_ready {
+            assert_eq!(session.current_connection_id(), Some(4));
+            assert_eq!(member_ids(&snapshot(&store)), vec!["ts6:4:6"]);
+        } else {
+            assert_eq!(session.sync_state(), SyncState::Syncing);
+            assert!(snapshot(&store).members.is_empty());
+        }
+    }
+}
+
+#[test]
+fn session_surfaces_incompatible_auth_payload() {
+    let frame = json!({
+        "type": "auth",
+        "status": {"code": 0},
+        "payload": {"connections": {"bad": true}}
+    });
+    let mut session = Ts6Session::new();
+    assert_eq!(
+        session.handle_frame(1, &frame),
+        Err(ProtocolError::IncompatiblePayload)
+    );
+    assert!(session.is_protocol_incompatible());
+    assert!(!session.is_ready());
+    assert_eq!(session.sync_state(), SyncState::Syncing);
+
+    let mut json_session = Ts6Session::new();
+    assert!(json_session.handle_json(1, &frame.to_string()).is_empty());
+    assert!(json_session.is_protocol_incompatible());
+    assert!(!json_session.is_ready());
+    assert_eq!(json_session.sync_state(), SyncState::Syncing);
+
+    let malformed_fields = json!({
+        "type": "auth",
+        "status": {"code": 0},
+        "payload": {"connections": [{"id": 4, "clientInfos": "bad"}]}
+    });
+    assert_eq!(
+        session.handle_frame(2, &malformed_fields),
+        Err(ProtocolError::IncompatiblePayload)
+    );
+}
+
+#[test]
+fn self_channel_switch_clears_stale_talk_state_of_other_members() {
+    let (store, _recorded) = new_store();
+    let mut session = Ts6Session::new();
+    apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "auth",
+            "status": {"code": 0},
+            "payload": {
+                "currentConnectionId": 1,
+                "connections": [{
+                    "id": 1,
+                    "clientId": 1,
+                    "status": 4,
+                    "properties": {"name": "Srv"},
+                    "channelInfos": {
+                        "rootChannels": [
+                            {"id": "10", "parentId": "0", "properties": {"name": "A"}},
+                            {"id": "20", "parentId": "0", "properties": {"name": "B"}}
+                        ]
+                    },
+                    "clientInfos": [
+                        {
+                            "id": 1,
+                            "channelId": "10",
+                            "properties": {
+                                "nickname": "Self",
+                                "inputHardware": true,
+                                "inputDeactivated": false
+                            }
+                        },
+                        {
+                            "id": 2,
+                            "channelId": "10",
+                            "properties": {
+                                "nickname": "Alice",
+                                "flagTalking": true,
+                                "inputHardware": true,
+                                "inputDeactivated": false
+                            }
+                        }
+                    ]
+                }]
+            }
+        }),
+        1,
+    );
+    assert_eq!(
+        member_by_id(&snapshot(&store), "ts6:1:2").talk_status,
+        TalkStatus::Talking
+    );
+
+    apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "clientMoved",
+            "payload": {
+                "connectionId": 1,
+                "clientId": 1,
+                "newChannelId": "20",
+                "oldChannelId": "10"
+            }
+        }),
+        2,
+    );
+    assert_eq!(member_ids(&snapshot(&store)), vec!["ts6:1:1"]);
+
+    let outputs = apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "talkStatusChanged",
+            "payload": {
+                "connectionId": 1,
+                "clientId": 2,
+                "status": 0,
+                "isWhisper": false
+            }
+        }),
+        3,
+    );
+    assert!(outputs.is_empty());
+
+    apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "clientMoved",
+            "payload": {
+                "connectionId": 1,
+                "clientId": 1,
+                "newChannelId": "10",
+                "oldChannelId": "20"
+            }
+        }),
+        4,
+    );
+    let current = snapshot(&store);
+    let alice = member_by_id(&current, "ts6:1:2");
+    assert_eq!(alice.talk_status, TalkStatus::Silent);
+    assert_eq!(alice.talk_started_at_ms, None);
+    assert_eq!(alice.last_talk_ended_at_ms, None);
+}
+
+#[test]
+fn client_moved_to_zero_removes_cached_identity_before_client_id_reuse() {
+    let (store, _recorded) = new_store();
+    let mut session = Ts6Session::new();
+    apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "auth",
+            "status": {"code": 0},
+            "payload": {
+                "currentConnectionId": 1,
+                "connections": [{
+                    "id": 1,
+                    "clientId": 1,
+                    "status": 4,
+                    "properties": {"name": "Srv"},
+                    "channelInfos": {
+                        "rootChannels": [
+                            {"id": "10", "parentId": "0", "properties": {"name": "Room"}}
+                        ]
+                    },
+                    "clientInfos": [
+                        {
+                            "id": 1,
+                            "channelId": "10",
+                            "properties": {
+                                "nickname": "Self",
+                                "inputHardware": true,
+                                "inputDeactivated": false
+                            }
+                        },
+                        {
+                            "id": 2,
+                            "channelId": "10",
+                            "properties": {
+                                "nickname": "OldAlice",
+                                "away": true,
+                                "flagTalking": true,
+                                "inputMuted": true,
+                                "outputMuted": true,
+                                "isRecording": true,
+                                "isPrioritySpeaker": true,
+                                "inputHardware": true,
+                                "inputDeactivated": false
+                            }
+                        }
+                    ]
+                }]
+            }
+        }),
+        1,
+    );
+    let current = snapshot(&store);
+    let alice = member_by_id(&current, "ts6:1:2");
+    assert_eq!(alice.nickname, "OldAlice");
+    assert!(alice.away);
+    assert!(alice.input_muted);
+    assert!(alice.is_recording);
+    assert_eq!(alice.talk_status, TalkStatus::Talking);
+
+    let outputs = apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "clientMoved",
+            "payload": {
+                "connectionId": 1,
+                "clientId": 2,
+                "newChannelId": "0",
+                "oldChannelId": "10"
+            }
+        }),
+        2,
+    );
+    assert!(matches!(
+        outputs.as_slice(),
+        [SessionOutput::MemberLeft { member_id, .. }] if member_id == "ts6:1:2"
+    ));
+    assert_eq!(member_ids(&snapshot(&store)), vec!["ts6:1:1"]);
+
+    let outputs = apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "clientMoved",
+            "payload": {
+                "connectionId": 1,
+                "clientId": 2,
+                "newChannelId": "10",
+                "oldChannelId": "0",
+                "properties": {"nickname": "NewAlice"}
+            }
+        }),
+        3,
+    );
+    assert!(matches!(
+        outputs.as_slice(),
+        [SessionOutput::MemberJoined { member, .. }] if member.nickname == "NewAlice"
+    ));
+    let current = snapshot(&store);
+    let alice = member_by_id(&current, "ts6:1:2");
+    assert_eq!(alice.nickname, "NewAlice");
+    assert!(!alice.away);
+    assert!(!alice.input_muted);
+    assert!(!alice.output_muted);
+    assert!(!alice.is_recording);
+    assert!(!alice.priority_speaker);
+    assert_eq!(alice.talk_status, TalkStatus::Silent);
+    assert_eq!(alice.talk_started_at_ms, None);
+    assert_eq!(alice.last_talk_ended_at_ms, None);
 }
 
 #[test]

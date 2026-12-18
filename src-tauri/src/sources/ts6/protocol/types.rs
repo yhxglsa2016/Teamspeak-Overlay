@@ -35,6 +35,30 @@ impl ConnectionStatus {
     }
 }
 
+/// Raw `auth.connections[].status` field as received from the wire. Archive
+/// sanitization redacts this field to `[REDACTED]`; missing, redacted and
+/// unknown values must never be confused with a real lifecycle state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthConnectionStatusField {
+    Known(ConnectionStatus),
+    Redacted,
+    Missing,
+    Unknown,
+}
+
+impl AuthConnectionStatusField {
+    pub fn known(self) -> Option<ConnectionStatus> {
+        match self {
+            Self::Known(status) => Some(status),
+            Self::Redacted | Self::Missing | Self::Unknown => None,
+        }
+    }
+
+    pub fn is_ready(self) -> bool {
+        matches!(self, Self::Known(ConnectionStatus::Ready))
+    }
+}
+
 /// Snapshot returned by a successful `auth` response. `apiKey` is deliberately
 /// not represented so credentials can never leak through this module.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,23 +72,31 @@ pub struct AuthResponse {
 pub struct ConnectionSnapshot {
     pub id: u64,
     pub client_id: Option<u64>,
-    pub status: Option<ConnectionStatus>,
+    pub status: AuthConnectionStatusField,
     pub server_name: Option<String>,
     pub channels: Vec<ChannelInfo>,
     pub clients: Vec<ClientSnapshot>,
 }
 
 impl ConnectionSnapshot {
-    /// TS6 archive sanitization redacts `connections[].status` to a string in
-    /// some M0 capture fixtures. A connection that carries a snapshot payload
-    /// is still treated as an active candidate when its status is unavailable.
+    /// A connection that carries a snapshot payload may be treated as an
+    /// active candidate during offline archive fixture replay when its status
+    /// was sanitized to `[REDACTED]`. Real runtime sessions must pass
+    /// `allow_redacted_status_fallback = false`.
     pub fn has_snapshot_payload(&self) -> bool {
         self.client_id.is_some() || !self.clients.is_empty() || !self.channels.is_empty()
     }
 
-    pub fn is_active_snapshot(&self) -> bool {
-        self.status == Some(ConnectionStatus::Ready)
-            || (self.status.is_none() && self.has_snapshot_payload())
+    pub fn is_active_snapshot(&self, allow_redacted_status_fallback: bool) -> bool {
+        match self.status {
+            AuthConnectionStatusField::Known(ConnectionStatus::Ready) => true,
+            AuthConnectionStatusField::Redacted => {
+                allow_redacted_status_fallback && self.has_snapshot_payload()
+            }
+            AuthConnectionStatusField::Known(_)
+            | AuthConnectionStatusField::Missing
+            | AuthConnectionStatusField::Unknown => false,
+        }
     }
 }
 
@@ -207,4 +239,6 @@ pub enum ProtocolError {
     InvalidField(&'static str),
     #[error("协议帧枚举值非法: {0}")]
     InvalidEnum(&'static str),
+    #[error("协议帧关键结构不兼容")]
+    IncompatiblePayload,
 }
