@@ -1,0 +1,920 @@
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde_json::json;
+
+use crate::{
+    domain::{
+        ActivityKind, ChannelActivityEvent, ChannelMember, DataSourceKind, DecimalId, SourceStatus,
+        SyncState, TalkStatus, VoiceDeltaEvent, VoiceDeltaKind, VoiceSnapshot,
+    },
+    voice::{VoiceEvent, VoiceStateStore},
+};
+
+use super::*;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RecordedEvent {
+    Snapshot(VoiceSnapshot),
+    Delta(VoiceDeltaEvent),
+    Activity(ChannelActivityEvent),
+    Status(SourceStatus),
+}
+
+fn recorded_store() -> (Arc<VoiceStateStore>, Arc<Mutex<Vec<RecordedEvent>>>) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    let store = VoiceStateStore::new(move |event| {
+        let recorded = match event {
+            VoiceEvent::Snapshot(snapshot) => RecordedEvent::Snapshot(snapshot.clone()),
+            VoiceEvent::Delta(delta) => RecordedEvent::Delta(delta.clone()),
+            VoiceEvent::Activity(activity) => RecordedEvent::Activity(activity.clone()),
+            VoiceEvent::SourceStatus(status) => RecordedEvent::Status(status.clone()),
+        };
+        if let Ok(mut guard) = sink.lock() {
+            guard.push(recorded);
+        }
+    });
+    (Arc::new(store), events)
+}
+
+fn event_session(event: &RecordedEvent) -> Option<DecimalId> {
+    match event {
+        RecordedEvent::Snapshot(snapshot) => Some(snapshot.session_id),
+        RecordedEvent::Delta(delta) => Some(delta.session_id),
+        RecordedEvent::Activity(activity) => Some(activity.session_id),
+        RecordedEvent::Status(_) => None,
+    }
+}
+
+fn expected_hidden_counts(snapshot: &VoiceSnapshot) -> (usize, usize) {
+    const N: usize = 8;
+    let mut talkers: Vec<&ChannelMember> = snapshot
+        .members
+        .iter()
+        .filter(|member| member.talk_status != TalkStatus::Silent)
+        .collect();
+    talkers.sort_by(|left, right| {
+        right
+            .priority_speaker
+            .cmp(&left.priority_speaker)
+            .then_with(|| left.talk_started_at_ms.cmp(&right.talk_started_at_ms))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    let visible_talkers = talkers.len().min(N);
+    let hidden_talking = talkers.len().saturating_sub(visible_talkers);
+    let hidden_total = snapshot.members.len().saturating_sub(N);
+    (hidden_total, hidden_talking)
+}
+
+fn assert_toggle_action(
+    engine: &MockEngine,
+    store: &VoiceStateStore,
+    member_id: &str,
+    action: MockAction,
+    expected_on: impl Fn(&ChannelMember) -> bool,
+) {
+    let before_session = engine.state().unwrap().session_id;
+    let next = engine.trigger_action(action.clone()).unwrap();
+    assert_eq!(next.session_id, before_session);
+    let snapshot = store.snapshot().unwrap();
+    let member = snapshot
+        .members
+        .iter()
+        .find(|member| member.id == member_id)
+        .unwrap();
+    assert!(expected_on(member));
+    let toggled_back = engine.trigger_action(action).unwrap();
+    assert_eq!(toggled_back.session_id, before_session);
+    let snapshot = store.snapshot().unwrap();
+    let member = snapshot
+        .members
+        .iter()
+        .find(|member| member.id == member_id)
+        .unwrap();
+    assert!(!expected_on(member));
+}
+
+#[test]
+fn fixed_scripts_are_deterministic_and_repeatable() {
+    for script in MockScriptId::ALL {
+        let first = run_script_deterministically(script, 10_000).unwrap();
+        let second = run_script_deterministically(script, 10_000).unwrap();
+        assert_eq!(first, second, "{}", script.as_str());
+        assert_eq!(first.snapshots.len(), 2);
+        assert_eq!(first.snapshots[0].sync_state, SyncState::Syncing);
+        assert_eq!(first.snapshots[0].source, DataSourceKind::Mock);
+        assert_eq!(first.snapshots[1].sync_state, SyncState::Ready);
+        assert_eq!(first.snapshots[1].source, DataSourceKind::Mock);
+        assert!(!first.deltas.is_empty());
+        assert_eq!(first.source_statuses.len(), 1);
+        assert!(first.source_statuses[0].mock_enabled);
+        assert_eq!(first.source_statuses[0].active_source, DataSourceKind::Mock);
+
+        let session = first.snapshots[1].session_id;
+        let mut last_timestamp = 10_000;
+        for delta in &first.deltas {
+            assert_eq!(delta.session_id, session);
+            assert!(delta.timestamp_ms >= last_timestamp);
+            last_timestamp = delta.timestamp_ms;
+        }
+        for activity in &first.activities {
+            assert_eq!(activity.session_id, session);
+            assert_eq!(activity.source, DataSourceKind::Mock);
+        }
+    }
+}
+
+#[test]
+fn s01_cycles_offscreen_members_quickly_in_twelve_person_channel() {
+    let trace = run_script_deterministically(MockScriptId::S01RapidInterrupt, 5_000).unwrap();
+    let ready = &trace.snapshots[1];
+    assert_eq!(ready.members.len(), 12);
+    assert!(ready
+        .members
+        .iter()
+        .all(|member| member.talk_status == TalkStatus::Silent));
+
+    let talk_changes: Vec<&VoiceDeltaEvent> = trace
+        .deltas
+        .iter()
+        .filter(|delta| delta.kind == VoiceDeltaKind::TalkChanged)
+        .collect();
+    let expected_ids: Vec<String> = (8..=11)
+        .flat_map(|index| [member_id_at(index), member_id_at(index)])
+        .collect();
+    let actual_ids: Vec<String> = talk_changes
+        .iter()
+        .map(|delta| delta.member_id.clone())
+        .collect();
+    assert_eq!(actual_ids, expected_ids);
+    for (index, delta) in talk_changes.iter().enumerate() {
+        assert_eq!(delta.sequence, (index as u64) + 1);
+        let patch = delta.patch.as_ref().unwrap();
+        assert_eq!(
+            patch.talk_status,
+            Some(if index % 2 == 0 {
+                TalkStatus::Talking
+            } else {
+                TalkStatus::Silent
+            })
+        );
+    }
+    assert_eq!(trace.deltas[0].timestamp_ms, 5_300);
+    assert_eq!(trace.deltas[1].timestamp_ms, 5_500);
+    assert!(trace.activities.is_empty());
+    assert_eq!(trace.final_snapshot.members.len(), 12);
+    assert!(trace
+        .final_snapshot
+        .members
+        .iter()
+        .all(|member| member.talk_status == TalkStatus::Silent));
+}
+
+#[test]
+fn s02_has_ten_simultaneous_talkers_and_full_seat_priority_interruption() {
+    let trace = run_script_deterministically(MockScriptId::S02FullTalkingPriority, 20_000).unwrap();
+    let ready = &trace.snapshots[1];
+    assert_eq!(ready.members.len(), 12);
+
+    let final_snapshot = &trace.final_snapshot;
+    assert_eq!(final_snapshot.members.len(), 12);
+    let talkers: Vec<&ChannelMember> = final_snapshot
+        .members
+        .iter()
+        .filter(|member| member.talk_status != TalkStatus::Silent)
+        .collect();
+    assert_eq!(talkers.len(), 10);
+    let priority_id = member_id_at(11);
+    let priority = final_snapshot
+        .members
+        .iter()
+        .find(|member| member.id == priority_id)
+        .unwrap();
+    assert!(priority.priority_speaker);
+    assert_eq!(priority.talk_status, TalkStatus::Talking);
+    assert_eq!(
+        final_snapshot
+            .members
+            .iter()
+            .filter(|member| member.priority_speaker)
+            .count(),
+        1
+    );
+    assert_eq!(expected_hidden_counts(final_snapshot), (4, 2));
+
+    let priority_start = trace
+        .deltas
+        .iter()
+        .rposition(|delta| {
+            delta.member_id == priority_id && delta.kind == VoiceDeltaKind::TalkChanged
+        })
+        .unwrap();
+    for index in 2..=9 {
+        let talker_id = member_id_at(index);
+        let start = trace
+            .deltas
+            .iter()
+            .position(|delta| {
+                delta.member_id == talker_id && delta.kind == VoiceDeltaKind::TalkChanged
+            })
+            .unwrap();
+        assert!(start < priority_start);
+    }
+    assert!(trace.deltas[priority_start..]
+        .iter()
+        .all(|delta| delta.member_id == priority_id));
+}
+
+#[test]
+fn s03_crosses_threshold_with_real_join_and_leave_activity_events() {
+    let trace = run_script_deterministically(MockScriptId::S03ThresholdCrossing, 30_000).unwrap();
+    assert_eq!(trace.snapshots[1].members.len(), 8);
+
+    let expected_kinds = vec![
+        ActivityKind::Join,
+        ActivityKind::Leave,
+        ActivityKind::Join,
+        ActivityKind::Leave,
+        ActivityKind::Join,
+        ActivityKind::Leave,
+    ];
+    let actual_kinds: Vec<ActivityKind> = trace.activities.iter().map(|item| item.kind).collect();
+    assert_eq!(actual_kinds, expected_kinds);
+    let actual_members: Vec<String> = trace
+        .activities
+        .iter()
+        .map(|item| item.member_id.clone())
+        .collect();
+    assert_eq!(
+        actual_members,
+        vec![
+            member_id_at(8),
+            member_id_at(8),
+            member_id_at(8),
+            member_id_at(8),
+            member_id_at(9),
+            member_id_at(9),
+        ]
+    );
+    let delta_kinds: Vec<VoiceDeltaKind> = trace.deltas.iter().map(|delta| delta.kind).collect();
+    assert_eq!(
+        delta_kinds,
+        vec![
+            VoiceDeltaKind::MemberJoined,
+            VoiceDeltaKind::MemberLeft,
+            VoiceDeltaKind::MemberJoined,
+            VoiceDeltaKind::MemberLeft,
+            VoiceDeltaKind::MemberJoined,
+            VoiceDeltaKind::MemberLeft,
+        ]
+    );
+    assert_eq!(trace.activities[0].timestamp_ms, 30_400);
+    assert_eq!(trace.activities[5].timestamp_ms, 32_400);
+    assert_eq!(trace.final_snapshot.members.len(), 8);
+    let event_ids: HashSet<&str> = trace
+        .activities
+        .iter()
+        .map(|item| item.event_id.as_str())
+        .collect();
+    assert_eq!(event_ids.len(), trace.activities.len());
+}
+
+#[test]
+fn showcase_covers_talking_whisper_membership_flags_and_priority_speaker() {
+    let trace = run_script_deterministically(MockScriptId::Showcase, 40_000).unwrap();
+    let final_snapshot = &trace.final_snapshot;
+    assert_eq!(final_snapshot.members.len(), 12);
+    assert!(final_snapshot
+        .members
+        .iter()
+        .any(|member| member.id == "mock:1:2001" && member.nickname == "Mimosa"));
+    assert!(final_snapshot
+        .members
+        .iter()
+        .all(|member| member.id != member_id_at(8)));
+
+    let member = |index: usize| {
+        final_snapshot
+            .members
+            .iter()
+            .find(|member| member.id == member_id_at(index))
+            .unwrap()
+    };
+    assert_eq!(member(1).talk_status, TalkStatus::Silent);
+    assert!(member(1).last_talk_ended_at_ms.is_some());
+    assert_eq!(member(2).talk_status, TalkStatus::Whispering);
+    assert!(member(3).input_muted);
+    assert!(member(4).output_muted);
+    assert!(member(5).input_hardware_disabled);
+    assert!(member(6).away);
+    assert!(member(7).is_recording);
+    assert!(member(11).priority_speaker);
+    assert_eq!(member(11).talk_status, TalkStatus::Talking);
+
+    assert!(trace.deltas.iter().any(|delta| {
+        delta.member_id == member_id_at(1)
+            && delta
+                .patch
+                .as_ref()
+                .is_some_and(|patch| patch.talk_status == Some(TalkStatus::Talking))
+    }));
+    assert!(trace
+        .activities
+        .iter()
+        .any(|item| item.kind == ActivityKind::Join && item.nickname == "Mimosa"));
+    assert!(trace
+        .activities
+        .iter()
+        .any(|item| { item.kind == ActivityKind::Leave && item.member_id == member_id_at(8) }));
+}
+
+#[test]
+fn start_preset_and_load_preset_actions_reset_sessions_and_status() {
+    let (store, events) = recorded_store();
+    let engine = MockEngine::new(Arc::clone(&store));
+    let initial = engine.state().unwrap();
+    assert!(!initial.enabled);
+    assert!(initial.session_id.is_none());
+    assert_eq!(
+        initial
+            .scripts
+            .iter()
+            .map(|script| script.id)
+            .collect::<Vec<_>>(),
+        MockScriptId::ALL.to_vec()
+    );
+
+    let state5 = engine.start_preset(MockPreset::Preset5).unwrap();
+    assert!(state5.enabled);
+    assert!(!state5.script_running);
+    assert!(!state5.random_running);
+    assert_eq!(state5.active_preset, Some(MockPreset::Preset5));
+    let session5 = state5.session_id.unwrap();
+    let snapshot5 = store.snapshot().unwrap();
+    assert_eq!(snapshot5.session_id, session5);
+    assert_eq!(snapshot5.source, DataSourceKind::Mock);
+    assert_eq!(snapshot5.sync_state, SyncState::Ready);
+    assert_eq!(snapshot5.members.len(), 5);
+    let status5 = store.source_status().unwrap();
+    assert!(status5.mock_enabled);
+    assert_eq!(status5.active_source, DataSourceKind::Mock);
+
+    {
+        let recorded = events.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert!(matches!(
+            &recorded[0],
+            RecordedEvent::Snapshot(snapshot)
+                if snapshot.sync_state == SyncState::Syncing
+                    && snapshot.source == DataSourceKind::Mock
+        ));
+        assert!(matches!(
+            &recorded[1],
+            RecordedEvent::Snapshot(snapshot)
+                if snapshot.sync_state == SyncState::Ready && snapshot.members.len() == 5
+        ));
+        assert!(matches!(
+            &recorded[2],
+            RecordedEvent::Status(status)
+                if status.mock_enabled && status.active_source == DataSourceKind::Mock
+        ));
+    }
+
+    let state12 = engine.trigger_action(MockAction::LoadPreset12).unwrap();
+    assert_eq!(state12.active_preset, Some(MockPreset::Preset12));
+    let session12 = state12.session_id.unwrap();
+    assert!(session12.0 > session5.0);
+    assert_eq!(store.snapshot().unwrap().members.len(), 12);
+    assert_eq!(
+        store.source_status().unwrap().active_source,
+        DataSourceKind::Mock
+    );
+}
+
+#[test]
+fn interrupt_and_ten_talking_actions_control_twelve_person_channel() {
+    let (store, _events) = recorded_store();
+    let engine = MockEngine::new(Arc::clone(&store));
+
+    let interrupted = engine
+        .trigger_action(MockAction::Member11Interrupt)
+        .unwrap();
+    assert!(interrupted.enabled);
+    assert_eq!(interrupted.active_preset, Some(MockPreset::Preset12));
+    let session = interrupted.session_id.unwrap();
+    assert_eq!(store.snapshot().unwrap().members.len(), 12);
+    let target_id = member_id_at(10);
+    let target = store
+        .snapshot()
+        .unwrap()
+        .members
+        .into_iter()
+        .find(|member| member.id == target_id)
+        .unwrap();
+    assert_eq!(target.talk_status, TalkStatus::Talking);
+    assert!(target.talk_started_at_ms.is_some());
+
+    let stopped = engine
+        .trigger_action(MockAction::Member11Interrupt)
+        .unwrap();
+    assert_eq!(stopped.session_id, Some(session));
+    let target = store
+        .snapshot()
+        .unwrap()
+        .members
+        .into_iter()
+        .find(|member| member.id == target_id)
+        .unwrap();
+    assert_eq!(target.talk_status, TalkStatus::Silent);
+    assert!(target.talk_started_at_ms.is_none());
+    assert!(target.last_talk_ended_at_ms.is_some());
+
+    let ten = engine
+        .trigger_action(MockAction::TenTalkingWithPriority)
+        .unwrap();
+    assert_eq!(ten.session_id, Some(session));
+    let snapshot = store.snapshot().unwrap();
+    assert_eq!(snapshot.members.len(), 12);
+    let talkers: Vec<&ChannelMember> = snapshot
+        .members
+        .iter()
+        .filter(|member| member.talk_status != TalkStatus::Silent)
+        .collect();
+    assert_eq!(talkers.len(), 10);
+    let priority = snapshot
+        .members
+        .iter()
+        .find(|member| member.id == member_id_at(11))
+        .unwrap();
+    assert!(priority.priority_speaker);
+    assert_eq!(priority.talk_status, TalkStatus::Talking);
+    assert_eq!(expected_hidden_counts(&snapshot), (4, 2));
+}
+
+#[test]
+fn manual_toggles_and_membership_actions_cover_all_states() {
+    let (store, events) = recorded_store();
+    let engine = MockEngine::new(Arc::clone(&store));
+    let started = engine.start_preset(MockPreset::Preset12).unwrap();
+    let session = started.session_id.unwrap();
+
+    engine
+        .trigger_action(MockAction::ToggleWhisper { member_id: None })
+        .unwrap();
+    let snapshot = store.snapshot().unwrap();
+    let default_member = snapshot
+        .members
+        .iter()
+        .find(|member| member.id == member_id_at(1))
+        .unwrap();
+    assert_eq!(default_member.talk_status, TalkStatus::Whispering);
+    assert!(default_member.talk_started_at_ms.is_some());
+    engine
+        .trigger_action(MockAction::ToggleWhisper {
+            member_id: Some(member_id_at(1)),
+        })
+        .unwrap();
+    let snapshot = store.snapshot().unwrap();
+    let default_member = snapshot
+        .members
+        .iter()
+        .find(|member| member.id == member_id_at(1))
+        .unwrap();
+    assert_eq!(default_member.talk_status, TalkStatus::Silent);
+    assert!(default_member.talk_started_at_ms.is_none());
+    assert!(default_member.last_talk_ended_at_ms.is_some());
+
+    assert_toggle_action(
+        &engine,
+        &store,
+        &member_id_at(3),
+        MockAction::ToggleInputMuted {
+            member_id: Some(member_id_at(3)),
+        },
+        |member| member.input_muted,
+    );
+    assert_toggle_action(
+        &engine,
+        &store,
+        &member_id_at(4),
+        MockAction::ToggleOutputMuted {
+            member_id: Some(member_id_at(4)),
+        },
+        |member| member.output_muted,
+    );
+    assert_toggle_action(
+        &engine,
+        &store,
+        &member_id_at(5),
+        MockAction::ToggleHardwareDisabled {
+            member_id: Some(member_id_at(5)),
+        },
+        |member| member.input_hardware_disabled,
+    );
+    assert_toggle_action(
+        &engine,
+        &store,
+        &member_id_at(6),
+        MockAction::ToggleAway {
+            member_id: Some(member_id_at(6)),
+        },
+        |member| member.away,
+    );
+    assert_toggle_action(
+        &engine,
+        &store,
+        &member_id_at(7),
+        MockAction::ToggleRecording {
+            member_id: Some(member_id_at(7)),
+        },
+        |member| member.is_recording,
+    );
+    assert_toggle_action(
+        &engine,
+        &store,
+        &member_id_at(8),
+        MockAction::TogglePrioritySpeaker {
+            member_id: Some(member_id_at(8)),
+        },
+        |member| member.priority_speaker,
+    );
+
+    let before_count = store.snapshot().unwrap().members.len();
+    let joined = engine
+        .trigger_action(MockAction::MemberJoin {
+            member_id: None,
+            nickname: None,
+        })
+        .unwrap();
+    assert_eq!(joined.session_id, Some(session));
+    assert_eq!(joined.active_preset, Some(MockPreset::Preset12));
+    let snapshot = store.snapshot().unwrap();
+    assert_eq!(snapshot.members.len(), before_count + 1);
+    let guest = snapshot
+        .members
+        .iter()
+        .find(|member| member.id == "mock:1:2001")
+        .unwrap();
+    assert_eq!(guest.nickname, "Guest1");
+    assert!(!guest.is_self);
+    assert!(events.lock().unwrap().iter().any(|event| matches!(
+        event,
+        RecordedEvent::Activity(activity)
+            if activity.kind == ActivityKind::Join
+                && activity.member_id == "mock:1:2001"
+                && activity.nickname == "Guest1"
+                && activity.session_id == session
+    )));
+
+    let left = engine
+        .trigger_action(MockAction::MemberLeave {
+            member_id: Some("mock:1:2001".to_string()),
+        })
+        .unwrap();
+    assert_eq!(left.session_id, Some(session));
+    assert_eq!(store.snapshot().unwrap().members.len(), before_count);
+    assert!(events.lock().unwrap().iter().any(|event| matches!(
+        event,
+        RecordedEvent::Activity(activity)
+            if activity.kind == ActivityKind::Leave
+                && activity.member_id == "mock:1:2001"
+                && activity.session_id == session
+    )));
+
+    engine
+        .trigger_action(MockAction::MemberJoin {
+            member_id: None,
+            nickname: None,
+        })
+        .unwrap();
+    let default_left = engine
+        .trigger_action(MockAction::MemberLeave { member_id: None })
+        .unwrap();
+    assert_eq!(default_left.session_id, Some(session));
+    let snapshot = store.snapshot().unwrap();
+    assert_eq!(snapshot.members.len(), before_count);
+    assert!(snapshot
+        .members
+        .iter()
+        .all(|member| member.id != "mock:1:2002"));
+
+    assert!(matches!(
+        engine.trigger_action(MockAction::ToggleAway {
+            member_id: Some("mock:1:9999".to_string()),
+        }),
+        Err(MockError::UnknownMember)
+    ));
+}
+
+#[test]
+fn switching_scripts_and_stopping_cancel_old_tasks_without_leaks() {
+    let (store, events) = recorded_store();
+    let engine = MockEngine::new(Arc::clone(&store));
+
+    let first = engine.run_script(MockScriptId::S01RapidInterrupt).unwrap();
+    assert!(first.enabled);
+    assert!(first.script_running);
+    assert_eq!(first.active_script, Some(MockScriptId::S01RapidInterrupt));
+    let first_session = first.session_id.unwrap();
+
+    let second = engine
+        .run_script(MockScriptId::S02FullTalkingPriority)
+        .unwrap();
+    assert!(second.script_running);
+    assert_eq!(
+        second.active_script,
+        Some(MockScriptId::S02FullTalkingPriority)
+    );
+    let second_session = second.session_id.unwrap();
+    assert!(second_session.0 > first_session.0);
+    let snapshot = store.snapshot().unwrap();
+    assert_eq!(snapshot.session_id, second_session);
+    assert_eq!(snapshot.sync_state, SyncState::Ready);
+    assert_eq!(snapshot.members.len(), 12);
+
+    let old_count = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| event_session(event) == Some(first_session))
+        .count();
+    let marker = events.lock().unwrap().len();
+    thread::sleep(Duration::from_millis(450));
+    {
+        let recorded = events.lock().unwrap();
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|event| event_session(event) == Some(first_session))
+                .count(),
+            old_count
+        );
+        for event in &recorded[marker..] {
+            if let Some(session) = event_session(event) {
+                assert_eq!(session, second_session);
+            }
+        }
+    }
+
+    let stop_started = Instant::now();
+    let stopped = engine.stop().unwrap();
+    assert!(stop_started.elapsed() < Duration::from_secs(1));
+    assert!(!stopped.enabled);
+    assert!(!stopped.script_running);
+    assert!(!stopped.random_running);
+    assert!(stopped.active_script.is_none());
+    assert!(stopped.active_preset.is_none());
+    assert!(stopped.session_id.is_none());
+    let snapshot = store.snapshot().unwrap();
+    assert_eq!(snapshot.sync_state, SyncState::Invalidated);
+    assert_eq!(snapshot.source, DataSourceKind::None);
+    assert!(snapshot.members.is_empty());
+    let status = store.source_status().unwrap();
+    assert!(!status.mock_enabled);
+    assert_eq!(status.active_source, DataSourceKind::None);
+
+    let count_after_stop = events.lock().unwrap().len();
+    thread::sleep(Duration::from_millis(450));
+    {
+        let recorded = events.lock().unwrap();
+        assert_eq!(recorded.len(), count_after_stop);
+        assert!(matches!(
+            &recorded[recorded.len() - 2],
+            RecordedEvent::Snapshot(snapshot)
+                if snapshot.sync_state == SyncState::Invalidated
+                    && snapshot.source == DataSourceKind::None
+        ));
+        assert!(matches!(
+            &recorded[recorded.len() - 1],
+            RecordedEvent::Status(status)
+                if !status.mock_enabled && status.active_source == DataSourceKind::None
+        ));
+    }
+}
+
+#[test]
+fn reset_action_clears_running_script_and_disables_mock() {
+    let (store, events) = recorded_store();
+    let engine = MockEngine::new(Arc::clone(&store));
+    let started = engine.run_script(MockScriptId::S01RapidInterrupt).unwrap();
+    let old_session = started.session_id.unwrap();
+
+    let reset_started = Instant::now();
+    let state = engine.trigger_action(MockAction::Reset).unwrap();
+    assert!(reset_started.elapsed() < Duration::from_secs(1));
+    assert!(!state.enabled);
+    assert!(state.active_preset.is_none());
+    assert!(state.active_script.is_none());
+    assert!(!state.script_running);
+    assert!(!state.random_running);
+    assert!(state.session_id.is_none());
+    let snapshot = store.snapshot().unwrap();
+    assert_eq!(snapshot.sync_state, SyncState::Invalidated);
+    assert!(snapshot.session_id.0 > old_session.0);
+    assert!(snapshot.members.is_empty());
+    let status = store.source_status().unwrap();
+    assert!(!status.mock_enabled);
+    assert_eq!(status.active_source, DataSourceKind::None);
+
+    let marker = events.lock().unwrap().len();
+    thread::sleep(Duration::from_millis(450));
+    assert_eq!(events.lock().unwrap().len(), marker);
+}
+
+#[test]
+fn random_simulation_is_seed_deterministic_emits_events_and_cancels_cleanly() {
+    let mut first = XorShift64::new(123_456_789);
+    let mut second = XorShift64::new(123_456_789);
+    let sequence_a: Vec<u64> = (0..16).map(|_| first.next_u64()).collect();
+    let sequence_b: Vec<u64> = (0..16).map(|_| second.next_u64()).collect();
+    assert_eq!(sequence_a, sequence_b);
+    assert!(sequence_a.iter().all(|value| *value != 0));
+    let mut zero_a = XorShift64::new(0);
+    let mut zero_b = XorShift64::new(0);
+    assert_eq!(zero_a.next_u64(), zero_b.next_u64());
+    assert_ne!(zero_a.next_u64(), 0);
+
+    let snapshot = VoiceSnapshot {
+        source: DataSourceKind::Mock,
+        sync_state: SyncState::Ready,
+        members: preset_members(MockPreset::Preset12),
+        ..VoiceSnapshot::default()
+    };
+    let mut sim_a = RandomSimulator::new(42);
+    let mut sim_b = RandomSimulator::new(42);
+    let mut ops_a = Vec::new();
+    let mut ops_b = Vec::new();
+    for _ in 0..24 {
+        ops_a.push((sim_a.next_delay_ms(), sim_a.next_op(&snapshot)));
+        ops_b.push((sim_b.next_delay_ms(), sim_b.next_op(&snapshot)));
+    }
+    assert_eq!(ops_a, ops_b);
+    let mut sim_c = RandomSimulator::new(43);
+    let ops_c: Vec<_> = (0..24)
+        .map(|_| (sim_c.next_delay_ms(), sim_c.next_op(&snapshot)))
+        .collect();
+    assert_ne!(ops_a, ops_c);
+
+    let (store, events) = recorded_store();
+    let engine = MockEngine::new(Arc::clone(&store));
+    let started = engine.start_random(Some(42)).unwrap();
+    assert!(started.enabled);
+    assert!(started.random_running);
+    assert!(!started.script_running);
+    assert_eq!(started.random_seed, Some(42));
+    assert_eq!(started.active_preset, Some(MockPreset::Preset12));
+    let session = started.session_id.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_event = false;
+    loop {
+        let found = events.lock().unwrap().iter().any(|event| match event {
+            RecordedEvent::Delta(delta) => delta.session_id == session,
+            RecordedEvent::Activity(activity) => activity.session_id == session,
+            _ => false,
+        });
+        if found {
+            saw_event = true;
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saw_event, "随机模拟应在超时前产生状态事件");
+
+    let switched = engine.run_script(MockScriptId::S01RapidInterrupt).unwrap();
+    assert!(!switched.random_running);
+    assert!(switched.script_running);
+    assert_eq!(
+        switched.active_script,
+        Some(MockScriptId::S01RapidInterrupt)
+    );
+    assert!(switched.random_seed.is_none());
+
+    let random_again = engine.start_random(Some(7)).unwrap();
+    assert!(!random_again.script_running);
+    assert!(random_again.random_running);
+    assert_eq!(random_again.random_seed, Some(7));
+
+    let stopped = engine.stop().unwrap();
+    assert!(!stopped.enabled);
+    assert!(!stopped.random_running);
+    assert!(!stopped.script_running);
+    let marker = events.lock().unwrap().len();
+    thread::sleep(Duration::from_millis(450));
+    assert_eq!(events.lock().unwrap().len(), marker);
+}
+
+#[test]
+fn wire_contract_uses_camel_case_tags_and_ids() {
+    for script in MockScriptId::ALL {
+        let wire = serde_json::to_value(script).unwrap();
+        assert_eq!(wire, json!(script.as_str()));
+        assert_eq!(
+            serde_json::from_value::<MockScriptId>(wire).unwrap(),
+            script
+        );
+    }
+    assert_eq!(
+        serde_json::to_value(MockPreset::Preset5).unwrap(),
+        json!("preset5")
+    );
+    assert_eq!(
+        serde_json::to_value(MockPreset::Preset12).unwrap(),
+        json!("preset12")
+    );
+
+    let state = MockRuntimeState {
+        enabled: true,
+        active_preset: Some(MockPreset::Preset12),
+        active_script: None,
+        script_running: false,
+        random_running: false,
+        random_seed: Some(42),
+        session_id: Some(DecimalId(7)),
+        scripts: script_infos(),
+    };
+    let wire = serde_json::to_value(&state).unwrap();
+    assert_eq!(wire["activePreset"], json!("preset12"));
+    assert_eq!(wire["activeScript"], json!(null));
+    assert_eq!(wire["sessionId"], json!("7"));
+    assert_eq!(wire["scripts"][0]["id"], json!("s01"));
+    assert_eq!(wire["scripts"][0]["stepCount"], json!(8));
+    assert_eq!(
+        serde_json::from_value::<MockRuntimeState>(wire).unwrap(),
+        state
+    );
+
+    let actions = [
+        (MockAction::LoadPreset5, json!({"type": "loadPreset5"})),
+        (MockAction::LoadPreset12, json!({"type": "loadPreset12"})),
+        (
+            MockAction::Member11Interrupt,
+            json!({"type": "member11Interrupt"}),
+        ),
+        (
+            MockAction::TenTalkingWithPriority,
+            json!({"type": "tenTalkingWithPriority"}),
+        ),
+        (
+            MockAction::ToggleWhisper {
+                member_id: Some("mock:1:1002".to_string()),
+            },
+            json!({"type": "toggleWhisper", "memberId": "mock:1:1002"}),
+        ),
+        (
+            MockAction::ToggleWhisper { member_id: None },
+            json!({"type": "toggleWhisper"}),
+        ),
+        (
+            MockAction::MemberJoin {
+                member_id: None,
+                nickname: None,
+            },
+            json!({"type": "memberJoin"}),
+        ),
+        (
+            MockAction::MemberLeave {
+                member_id: Some("mock:1:1002".to_string()),
+            },
+            json!({"type": "memberLeave", "memberId": "mock:1:1002"}),
+        ),
+        (
+            MockAction::ToggleInputMuted { member_id: None },
+            json!({"type": "toggleInputMuted"}),
+        ),
+        (
+            MockAction::ToggleOutputMuted { member_id: None },
+            json!({"type": "toggleOutputMuted"}),
+        ),
+        (
+            MockAction::ToggleHardwareDisabled { member_id: None },
+            json!({"type": "toggleHardwareDisabled"}),
+        ),
+        (
+            MockAction::ToggleAway { member_id: None },
+            json!({"type": "toggleAway"}),
+        ),
+        (
+            MockAction::ToggleRecording { member_id: None },
+            json!({"type": "toggleRecording"}),
+        ),
+        (
+            MockAction::TogglePrioritySpeaker { member_id: None },
+            json!({"type": "togglePrioritySpeaker"}),
+        ),
+        (MockAction::Reset, json!({"type": "reset"})),
+    ];
+    for (action, expected) in actions {
+        let wire = serde_json::to_value(&action).unwrap();
+        assert_eq!(wire, expected);
+        assert_eq!(serde_json::from_value::<MockAction>(wire).unwrap(), action);
+    }
+}

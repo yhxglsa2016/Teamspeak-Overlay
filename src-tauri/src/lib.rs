@@ -2,12 +2,15 @@ pub mod domain;
 pub mod logging;
 pub mod overlay;
 pub mod platform;
+pub mod sources;
 pub mod voice;
 
 mod commands;
 mod config;
 mod instance;
 mod window_auth;
+
+use std::sync::Arc;
 
 use tauri::{Manager, WindowEvent};
 use thiserror::Error;
@@ -45,7 +48,7 @@ pub fn run() -> Result<(), StartupError> {
             app.manage(overlay_manager);
 
             let handle = app.handle().clone();
-            app.manage(voice::VoiceStateStore::new(move |event| {
+            let voice_store = Arc::new(voice::VoiceStateStore::new(move |event| {
                 voice::events::emit(&handle, event);
                 match event {
                     voice::VoiceEvent::Snapshot(snapshot) => {
@@ -64,7 +67,7 @@ pub fn run() -> Result<(), StartupError> {
                             let app = handle.clone();
                             let _ = handle.run_on_main_thread(move || {
                                 if let Ok(snapshot) =
-                                    app.state::<voice::VoiceStateStore>().snapshot()
+                                    app.state::<Arc<voice::VoiceStateStore>>().snapshot()
                                 {
                                     let valid = snapshot.sync_state == domain::SyncState::Ready
                                         && !snapshot.members.is_empty();
@@ -77,6 +80,8 @@ pub fn run() -> Result<(), StartupError> {
                     voice::VoiceEvent::Activity(_) | voice::VoiceEvent::SourceStatus(_) => {}
                 }
             }));
+            app.manage(Arc::clone(&voice_store));
+            app.manage(sources::mock::MockEngine::new(voice_store));
 
             let window = app
                 .get_webview_window(OVERLAY_VOICE)
@@ -106,6 +111,12 @@ pub fn run() -> Result<(), StartupError> {
             commands::config::save_voice_overlay_position,
             commands::voice::get_voice_snapshot,
             commands::voice::get_source_status,
+            commands::mock::get_mock_state,
+            commands::mock::start_mock_preset,
+            commands::mock::run_mock_script,
+            commands::mock::start_mock_random,
+            commands::mock::trigger_mock_action,
+            commands::mock::stop_mock,
         ])
         .run(tauri::generate_context!())
         .map_err(StartupError::Runtime)
@@ -155,7 +166,13 @@ mod tests {
                 "allow-update-config",
                 "allow-save-voice-overlay-position",
                 "allow-get-voice-snapshot",
-                "allow-get-source-status"
+                "allow-get-source-status",
+                "allow-get-mock-state",
+                "allow-start-mock-preset",
+                "allow-run-mock-script",
+                "allow-start-mock-random",
+                "allow-trigger-mock-action",
+                "allow-stop-mock"
             ])
         );
         assert_eq!(

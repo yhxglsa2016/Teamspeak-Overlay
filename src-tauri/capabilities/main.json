@@ -15,6 +15,12 @@
     "allow-update-config",
     "allow-save-voice-overlay-position",
     "allow-get-voice-snapshot",
-    "allow-get-source-status"
+    "allow-get-source-status",
+    "allow-get-mock-state",
+    "allow-start-mock-preset",
+    "allow-run-mock-script",
+    "allow-start-mock-random",
+    "allow-trigger-mock-action",
+    "allow-stop-mock"
   ]
 }
