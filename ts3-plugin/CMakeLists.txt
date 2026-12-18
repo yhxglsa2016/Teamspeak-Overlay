@@ -65,6 +65,40 @@ target_compile_options(ts_overlay_bridge PRIVATE /W4 /EHsc /utf-8)
 target_compile_definitions(ts_overlay_bridge PRIVATE WIN32_LEAN_AND_MEAN)
 target_include_directories(ts_overlay_bridge SYSTEM PRIVATE "${ts3_sdk_root}/include")
 
+enable_testing()
+
+add_library(ts_overlay_bridge_protocol STATIC
+    src/protocol/sha256.cpp
+    src/protocol/json.cpp
+    src/protocol/messages.cpp
+    src/protocol/stream.cpp
+)
+set_target_properties(ts_overlay_bridge_protocol PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED YES
+    CXX_EXTENSIONS NO
+    MSVC_RUNTIME_LIBRARY MultiThreaded
+)
+target_compile_options(ts_overlay_bridge_protocol PRIVATE /W4 /EHsc /utf-8)
+target_include_directories(ts_overlay_bridge_protocol PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+
+add_executable(ts_overlay_bridge_protocol_tests tests/protocol_tests.cpp)
+set_target_properties(ts_overlay_bridge_protocol_tests PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED YES
+    CXX_EXTENSIONS NO
+    MSVC_RUNTIME_LIBRARY MultiThreaded
+)
+target_compile_options(ts_overlay_bridge_protocol_tests PRIVATE /W4 /EHsc /utf-8)
+target_link_libraries(ts_overlay_bridge_protocol_tests PRIVATE ts_overlay_bridge_protocol)
+get_filename_component(repo_root "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+file(TO_CMAKE_PATH "${repo_root}/docs/fixtures/bridge" bridge_fixture_dir)
+target_compile_definitions(ts_overlay_bridge_protocol_tests PRIVATE
+    WIN32_LEAN_AND_MEAN
+    TS_OVERLAY_BRIDGE_FIXTURE_DIR="${bridge_fixture_dir}"
+)
+add_test(NAME bridge_protocol COMMAND ts_overlay_bridge_protocol_tests)
+
 # The packer inspects the DLL with DUMPBIN from this build's MSVC toolchain.
 get_filename_component(msvc_bin_dir "${CMAKE_LINKER}" DIRECTORY)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/dumpbin-path.txt" "${msvc_bin_dir}/dumpbin.exe\n")

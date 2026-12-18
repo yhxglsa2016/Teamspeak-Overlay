@@ -1,0 +1,246 @@
+{
+  "schemaVersion": 1,
+  "messages": [
+    {
+      "name": "hello",
+      "line": "{\"v\":1,\"type\":\"hello\",\"pluginVersion\":\"1.0.0\",\"ts3ApiVersion\":26,\"clientNonce\":\"00112233445566778899aabbccddeeff\",\"tsMs\":1766000000000}"
+    },
+    {
+      "name": "challenge",
+      "line": "{\"v\":1,\"type\":\"challenge\",\"serverNonce\":\"ffeeddccbbaa99887766554433221100\",\"serverProof\":\"7806d77c5f09409ea050595ad72ea0b477ac936a795681ec2f58fed331e12151\"}"
+    },
+    {
+      "name": "auth",
+      "line": "{\"v\":1,\"type\":\"auth\",\"clientProof\":\"7e1bbff4fe37abee9ead3544f163fb72fa714d5a4626c41cac65684c1fc1de0b\"}"
+    },
+    {
+      "name": "auth_ok",
+      "line": "{\"v\":1,\"type\":\"auth_ok\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\"}"
+    },
+    {
+      "name": "auth_err",
+      "line": "{\"v\":1,\"type\":\"auth_err\",\"code\":\"proof_mismatch\",\"message\":\"签名校验失败\"}"
+    },
+    {
+      "name": "auth_err_minimal",
+      "line": "{\"v\":1,\"type\":\"auth_err\",\"code\":\"timeout\"}"
+    },
+    {
+      "name": "ping",
+      "line": "{\"v\":1,\"type\":\"ping\",\"tsMs\":1766000000123}"
+    },
+    {
+      "name": "pong",
+      "line": "{\"v\":1,\"type\":\"pong\",\"tsMs\":1766000000123}"
+    },
+    {
+      "name": "snapshot",
+      "line": "{\"v\":1,\"type\":\"snapshot\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"voiceSessionId\":\"2\",\"seq\":10,\"payload\":{\"connectionId\":\"1\",\"selfClientId\":\"42\",\"syncState\":\"ready\",\"revision\":3,\"serverName\":\"测试服务器 \\\"A\\\"\\n第二行\",\"channelId\":\"7\",\"channelName\":\"主频道\\t\\u0001\",\"updatedAtMs\":1766000000000,\"members\":[{\"clientId\":\"42\",\"nickname\":\"玩家一号\\n\\\"Alpha\\\"\\\\\",\"isSelf\":true,\"talkStatus\":\"talking\",\"inputMuted\":false,\"outputMuted\":false,\"inputHardwareDisabled\":false,\"away\":false,\"isRecording\":false,\"prioritySpeaker\":true,\"talkStartedAtMs\":1765999999000,\"lastTalkEndedAtMs\":null},{\"clientId\":\"18446744073709551615\",\"nickname\":\"Ünïcode 😀\",\"isSelf\":false,\"talkStatus\":\"whispering\",\"inputMuted\":true,\"outputMuted\":false,\"inputHardwareDisabled\":true,\"away\":true,\"isRecording\":true,\"prioritySpeaker\":false,\"talkStartedAtMs\":null,\"lastTalkEndedAtMs\":1765999998000}]}}"
+    },
+    {
+      "name": "snapshot_null_strings",
+      "line": "{\"v\":1,\"type\":\"snapshot\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"voiceSessionId\":\"3\",\"seq\":1,\"payload\":{\"connectionId\":\"1\",\"selfClientId\":\"42\",\"syncState\":\"ready\",\"revision\":3,\"serverName\":null,\"channelId\":\"7\",\"channelName\":null,\"updatedAtMs\":1766000000000,\"members\":[]}}"
+    },
+    {
+      "name": "delta_talk",
+      "line": "{\"v\":1,\"type\":\"delta\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"voiceSessionId\":\"2\",\"seq\":11,\"payload\":{\"kind\":\"talk\",\"clientId\":\"42\",\"timestampMs\":1766000000200,\"talkStatus\":\"talking\"}}"
+    },
+    {
+      "name": "delta_member_update",
+      "line": "{\"v\":1,\"type\":\"delta\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"voiceSessionId\":\"2\",\"seq\":12,\"payload\":{\"kind\":\"member_update\",\"clientId\":\"18446744073709551615\",\"timestampMs\":1766000000300,\"properties\":{\"nickname\":\"新昵称\\u0001\",\"inputMuted\":false,\"talkStartedAtMs\":null,\"lastTalkEndedAtMs\":1766000000250}}}"
+    },
+    {
+      "name": "delta_member_joined",
+      "line": "{\"v\":1,\"type\":\"delta\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"voiceSessionId\":\"2\",\"seq\":13,\"payload\":{\"kind\":\"member_joined\",\"clientId\":\"9007199254740993\",\"timestampMs\":1766000000400,\"member\":{\"clientId\":\"9007199254740993\",\"nickname\":\"新成员\",\"isSelf\":false,\"talkStatus\":\"silent\",\"inputMuted\":false,\"outputMuted\":false,\"inputHardwareDisabled\":false,\"away\":false,\"isRecording\":false,\"prioritySpeaker\":false,\"talkStartedAtMs\":null,\"lastTalkEndedAtMs\":null}}}"
+    },
+    {
+      "name": "delta_member_left",
+      "line": "{\"v\":1,\"type\":\"delta\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"voiceSessionId\":\"2\",\"seq\":14,\"payload\":{\"kind\":\"member_left\",\"clientId\":\"9007199254740993\",\"timestampMs\":1766000000500,\"reason\":\"left_channel\"}}"
+    },
+    {
+      "name": "snapshot_chunk",
+      "line": "{\"v\":1,\"type\":\"snapshot_chunk\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"voiceSessionId\":\"2\",\"seq\":20,\"chunkIndex\":0,\"totalChunks\":3,\"data\":\"{\\\"connectionId\\\":\\\"1\\\",\\\"selfClientId\\\":\\\"42\\\",\\\"syncState\\\":\\\"ready\\\",\\\"revision\\\":3,\\\"serverName\\\":\\\"测试服务器 \\\\\\\"A\\\\\\\"\\\\n第二行\\\",\\\"channelId\\\":\\\"7\\\",\\\"channelName\\\":\\\"主频道\\\\t\\\\u0001\\\",\\\"updatedAtMs\\\":1766000000000,\\\"members\\\":[{\\\"clientId\\\":\\\"42\\\",\\\"nickname\\\":\\\"玩家一号\\\\n\\\\\"}"
+    },
+    {
+      "name": "resync_req",
+      "line": "{\"v\":1,\"type\":\"resync_req\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"reason\":\"seq_gap\"}"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "malformed_json",
+      "line": "{\"v\":1,",
+      "expectedError": "malformed_json"
+    },
+    {
+      "name": "not_object",
+      "line": "[]",
+      "expectedError": "not_object"
+    },
+    {
+      "name": "missing_version",
+      "line": "{\"type\":\"ping\",\"tsMs\":1}",
+      "expectedError": "missing_field"
+    },
+    {
+      "name": "unsupported_version",
+      "line": "{\"v\":2,\"type\":\"ping\",\"tsMs\":1}",
+      "expectedError": "unsupported_version"
+    },
+    {
+      "name": "version_wrong_type",
+      "line": "{\"v\":\"1\",\"type\":\"ping\",\"tsMs\":1}",
+      "expectedError": "invalid_field"
+    },
+    {
+      "name": "missing_type",
+      "line": "{\"v\":1,\"tsMs\":1}",
+      "expectedError": "missing_field"
+    },
+    {
+      "name": "unknown_type",
+      "line": "{\"v\":1,\"type\":\"hello!\"}",
+      "expectedError": "unknown_type"
+    },
+    {
+      "name": "hello_missing_nonce",
+      "line": "{\"v\":1,\"type\":\"hello\",\"pluginVersion\":\"1.0.0\",\"ts3ApiVersion\":26,\"tsMs\":1}",
+      "expectedError": "missing_field"
+    },
+    {
+      "name": "hello_uppercase_nonce",
+      "line": "{\"v\":1,\"type\":\"hello\",\"pluginVersion\":\"1.0.0\",\"ts3ApiVersion\":26,\"clientNonce\":\"00112233445566778899AABBCCDDEEFF\",\"tsMs\":1766000000000}",
+      "expectedError": "invalid_field"
+    },
+    {
+      "name": "hello_short_nonce",
+      "line": "{\"v\":1,\"type\":\"hello\",\"pluginVersion\":\"1.0.0\",\"ts3ApiVersion\":26,\"clientNonce\":\"00112233\",\"tsMs\":1766000000000}",
+      "expectedError": "invalid_field"
+    },
+    {
+      "name": "hello_empty_plugin_version",
+      "line": "{\"v\":1,\"type\":\"hello\",\"pluginVersion\":\"\",\"ts3ApiVersion\":26,\"clientNonce\":\"00112233445566778899aabbccddeeff\",\"tsMs\":1766000000000}",
+      "expectedError": "invalid_field"
+    },
+    {
+      "name": "hello_plugin_version_space",
+      "line": "{\"v\":1,\"type\":\"hello\",\"pluginVersion\":\"1.0 0\",\"ts3ApiVersion\":26,\"clientNonce\":\"00112233445566778899aabbccddeeff\",\"tsMs\":1766000000000}",
+      "expectedError": "invalid_field"
+    },
+    {
+      "name": "hello_api_version_wrong_type",
+      "line": "{\"v\":1,\"type\":\"hello\",\"pluginVersion\":\"1.0.0\",\"ts3ApiVersion\":\"26\",\"clientNonce\":\"00112233445566778899aabbccddeeff\",\"tsMs\":1766000000000}",
+      "expectedError": "invalid_field"
+    },
+    {
+      "name": "auth_uppercase_proof",
+      "line": "{\"v\":1,\"type\":\"auth\",\"clientProof\":\"7E1BBFF4FE37ABEE9EAD3544F163FB72FA714D5A4626C41CAC65684C1FC1DE0B\"}",
+      "expectedError": "invalid_field"
+    },
+    {
+      "name": "auth_short_proof",
+      "line": "{\"v\":1,\"type\":\"auth\",\"clientProof\":\"7e1bbff4fe37abee9ead3544f163fb72fa714d5a4626c41cac65684c1fc1de\"}",
+      "expectedError": "invalid_field"
+    },
+    {
+      "name": "auth_ok_empty_session",
+      "line": "{\"v\":1,\"type\":\"auth_ok\",\"bridgeSessionId\":\"\"}",
+      "expectedError": "invalid_field"
+    },
+    {
+      "name": "auth_ok_invalid_session_chars",
+      "line": "{\"v\":1,\"type\":\"auth_ok\",\"bridgeSessionId\":\"bad session id\"}",
+      "expectedError": "invalid_field"
+    },
+    {
+      "name": "auth_err_unknown_code",
+      "line": "{\"v\":1,\"type\":\"auth_err\",\"code\":\"nope\"}",
+      "expectedError": "invalid_field"
+    },
+    {
+      "name": "ping_float_ts",
+      "line": "{\"v\":1,\"type\":\"ping\",\"tsMs\":1.5}",
+      "expectedError": "invalid_field"
+    },
+    {
+      "name": "ping_negative_ts",
+      "line": "{\"v\":1,\"type\":\"ping\",\"tsMs\":-1}",
+      "expectedError": "invalid_field"
+    },
+    {
+      "name": "snapshot_missing_payload",
+      "line": "{\"v\":1,\"type\":\"snapshot\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"voiceSessionId\":\"2\",\"seq\":1}",
+      "expectedError": "missing_field"
+    },
+    {
+      "name": "snapshot_bad_voice_session",
+      "line": "{\"v\":1,\"type\":\"snapshot\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"voiceSessionId\":\"abc\",\"seq\":10,\"payload\":{\"connectionId\":\"1\",\"selfClientId\":\"42\",\"syncState\":\"ready\",\"revision\":3,\"serverName\":\"测试服务器 \\\"A\\\"\\n第二行\",\"channelId\":\"7\",\"channelName\":\"主频道\\t\\u0001\",\"updatedAtMs\":1766000000000,\"members\":[{\"clientId\":\"42\",\"nickname\":\"玩家一号\\n\\\"Alpha\\\"\\\\\",\"isSelf\":true,\"talkStatus\":\"talking\",\"inputMuted\":false,\"outputMuted\":false,\"inputHardwareDisabled\":false,\"away\":false,\"isRecording\":false,\"prioritySpeaker\":true,\"talkStartedAtMs\":1765999999000,\"lastTalkEndedAtMs\":null},{\"clientId\":\"18446744073709551615\",\"nickname\":\"Ünïcode 😀\",\"isSelf\":false,\"talkStatus\":\"whispering\",\"inputMuted\":true,\"outputMuted\":false,\"inputHardwareDisabled\":true,\"away\":true,\"isRecording\":true,\"prioritySpeaker\":false,\"talkStartedAtMs\":null,\"lastTalkEndedAtMs\":1765999998000}]}}",
+      "expectedError": "invalid_field"
+    },
+    {
+      "name": "snapshot_seq_zero",
+      "line": "{\"v\":1,\"type\":\"snapshot\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"voiceSessionId\":\"2\",\"seq\":0,\"payload\":{\"connectionId\":\"1\",\"selfClientId\":\"42\",\"syncState\":\"ready\",\"revision\":3,\"serverName\":\"测试服务器 \\\"A\\\"\\n第二行\",\"channelId\":\"7\",\"channelName\":\"主频道\\t\\u0001\",\"updatedAtMs\":1766000000000,\"members\":[{\"clientId\":\"42\",\"nickname\":\"玩家一号\\n\\\"Alpha\\\"\\\\\",\"isSelf\":true,\"talkStatus\":\"talking\",\"inputMuted\":false,\"outputMuted\":false,\"inputHardwareDisabled\":false,\"away\":false,\"isRecording\":false,\"prioritySpeaker\":true,\"talkStartedAtMs\":1765999999000,\"lastTalkEndedAtMs\":null},{\"clientId\":\"18446744073709551615\",\"nickname\":\"Ünïcode 😀\",\"isSelf\":false,\"talkStatus\":\"whispering\",\"inputMuted\":true,\"outputMuted\":false,\"inputHardwareDisabled\":true,\"away\":true,\"isRecording\":true,\"prioritySpeaker\":false,\"talkStartedAtMs\":null,\"lastTalkEndedAtMs\":1765999998000}]}}",
+      "expectedError": "invalid_field"
+    },
+    {
+      "name": "snapshot_payload_missing_members",
+      "line": "{\"v\":1,\"type\":\"snapshot\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"voiceSessionId\":\"2\",\"seq\":10,\"payload\":{\"connectionId\":\"1\",\"selfClientId\":\"42\",\"syncState\":\"ready\",\"revision\":3,\"serverName\":\"测试服务器 \\\"A\\\"\\n第二行\",\"channelId\":\"7\",\"channelName\":\"主频道\\t\\u0001\",\"updatedAtMs\":1766000000000}}",
+      "expectedError": "missing_field"
+    },
+    {
+      "name": "snapshot_payload_missing_server_name",
+      "line": "{\"v\":1,\"type\":\"snapshot\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"voiceSessionId\":\"2\",\"seq\":10,\"payload\":{\"connectionId\":\"1\",\"selfClientId\":\"42\",\"syncState\":\"ready\",\"revision\":3,\"channelId\":\"7\",\"channelName\":\"主频道\\t\\u0001\",\"updatedAtMs\":1766000000000,\"members\":[]}}",
+      "expectedError": "missing_field"
+    },
+    {
+      "name": "snapshot_payload_bad_talk_status",
+      "line": "{\"v\":1,\"type\":\"snapshot\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"voiceSessionId\":\"2\",\"seq\":10,\"payload\":{\"connectionId\":\"1\",\"selfClientId\":\"42\",\"syncState\":\"ready\",\"revision\":3,\"serverName\":\"测试服务器 \\\"A\\\"\\n第二行\",\"channelId\":\"7\",\"channelName\":\"主频道\\t\\u0001\",\"updatedAtMs\":1766000000000,\"members\":[{\"clientId\":\"42\",\"nickname\":\"玩家一号\\n\\\"Alpha\\\"\\\\\",\"isSelf\":true,\"talkStatus\":\"loud\",\"inputMuted\":false,\"outputMuted\":false,\"inputHardwareDisabled\":false,\"away\":false,\"isRecording\":false,\"prioritySpeaker\":true,\"talkStartedAtMs\":1765999999000,\"lastTalkEndedAtMs\":null}]}}",
+      "expectedError": "invalid_field"
+    },
+    {
+      "name": "delta_unknown_kind",
+      "line": "{\"v\":1,\"type\":\"delta\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"voiceSessionId\":\"2\",\"seq\":11,\"payload\":{\"kind\":\"shout\",\"clientId\":\"42\",\"timestampMs\":1766000000200,\"talkStatus\":\"talking\"}}",
+      "expectedError": "invalid_field"
+    },
+    {
+      "name": "delta_talk_missing_talk_status",
+      "line": "{\"v\":1,\"type\":\"delta\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"voiceSessionId\":\"2\",\"seq\":11,\"payload\":{\"kind\":\"talk\",\"clientId\":\"42\",\"timestampMs\":1}}",
+      "expectedError": "missing_field"
+    },
+    {
+      "name": "delta_member_update_missing_properties",
+      "line": "{\"v\":1,\"type\":\"delta\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"voiceSessionId\":\"2\",\"seq\":11,\"payload\":{\"kind\":\"member_update\",\"clientId\":\"42\",\"timestampMs\":1}}",
+      "expectedError": "missing_field"
+    },
+    {
+      "name": "delta_member_joined_missing_member",
+      "line": "{\"v\":1,\"type\":\"delta\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"voiceSessionId\":\"2\",\"seq\":11,\"payload\":{\"kind\":\"member_joined\",\"clientId\":\"42\",\"timestampMs\":1}}",
+      "expectedError": "missing_field"
+    },
+    {
+      "name": "delta_bad_client_id",
+      "line": "{\"v\":1,\"type\":\"delta\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"voiceSessionId\":\"2\",\"seq\":11,\"payload\":{\"kind\":\"talk\",\"clientId\":\"+42\",\"timestampMs\":1766000000200,\"talkStatus\":\"talking\"}}",
+      "expectedError": "invalid_field"
+    },
+    {
+      "name": "chunk_total_chunks_zero",
+      "line": "{\"v\":1,\"type\":\"snapshot_chunk\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"voiceSessionId\":\"2\",\"seq\":20,\"chunkIndex\":0,\"totalChunks\":0,\"data\":\"{\\\"connectionId\\\":\\\"1\\\",\\\"selfClientId\\\":\\\"42\\\",\\\"syncState\\\":\\\"ready\\\",\\\"revision\\\":3,\\\"serverName\\\":\\\"测试服务器 \\\\\\\"A\\\\\\\"\\\\n第二行\\\",\\\"channelId\\\":\\\"7\\\",\\\"channelName\\\":\\\"主频道\\\\t\\\\u0001\\\",\\\"updatedAtMs\\\":1766000000000,\\\"members\\\":[{\\\"clientId\\\":\\\"42\\\",\\\"nickname\\\":\\\"玩家一号\\\\n\\\\\"}",
+      "expectedError": "invalid_field"
+    },
+    {
+      "name": "chunk_total_chunks_too_many",
+      "line": "{\"v\":1,\"type\":\"snapshot_chunk\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"voiceSessionId\":\"2\",\"seq\":20,\"chunkIndex\":0,\"totalChunks\":1025,\"data\":\"{\\\"connectionId\\\":\\\"1\\\",\\\"selfClientId\\\":\\\"42\\\",\\\"syncState\\\":\\\"ready\\\",\\\"revision\\\":3,\\\"serverName\\\":\\\"测试服务器 \\\\\\\"A\\\\\\\"\\\\n第二行\\\",\\\"channelId\\\":\\\"7\\\",\\\"channelName\\\":\\\"主频道\\\\t\\\\u0001\\\",\\\"updatedAtMs\\\":1766000000000,\\\"members\\\":[{\\\"clientId\\\":\\\"42\\\",\\\"nickname\\\":\\\"玩家一号\\\\n\\\\\"}",
+      "expectedError": "invalid_field"
+    },
+    {
+      "name": "chunk_index_out_of_range",
+      "line": "{\"v\":1,\"type\":\"snapshot_chunk\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"voiceSessionId\":\"2\",\"seq\":20,\"chunkIndex\":2,\"totalChunks\":2,\"data\":\"{\\\"connectionId\\\":\\\"1\\\",\\\"selfClientId\\\":\\\"42\\\",\\\"syncState\\\":\\\"ready\\\",\\\"revision\\\":3,\\\"serverName\\\":\\\"测试服务器 \\\\\\\"A\\\\\\\"\\\\n第二行\\\",\\\"channelId\\\":\\\"7\\\",\\\"channelName\\\":\\\"主频道\\\\t\\\\u0001\\\",\\\"updatedAtMs\\\":1766000000000,\\\"members\\\":[{\\\"clientId\\\":\\\"42\\\",\\\"nickname\\\":\\\"玩家一号\\\\n\\\\\"}",
+      "expectedError": "invalid_field"
+    },
+    {
+      "name": "resync_unknown_reason",
+      "line": "{\"v\":1,\"type\":\"resync_req\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"reason\":\"because\"}",
+      "expectedError": "invalid_field"
+    }
+  ]
+}

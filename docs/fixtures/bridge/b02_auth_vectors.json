@@ -1,0 +1,73 @@
+{
+  "schemaVersion": 1,
+  "note": "All keys and nonces are synthetic public test data, never real secrets.",
+  "sha256": [
+    {
+      "name": "empty",
+      "inputHex": "",
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "abc",
+      "inputHex": "616263",
+      "digest": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    },
+    {
+      "name": "utf8_chinese",
+      "inputHex": "e78ea9e5aeb6e4b880e58fb7",
+      "digest": "e893d087028b377e080ac57e028f96e9b952265930e3092fca5b362ce0a45dc5"
+    }
+  ],
+  "hmacSha256": [
+    {
+      "name": "rfc4231_case2",
+      "keyHex": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+      "messageHex": "4869205468657265",
+      "mac": "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    },
+    {
+      "name": "empty_message",
+      "keyHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "messageHex": "",
+      "mac": "d38b42096d80f45f826b44a9d5607de72496a415d3f4a1a8c88e3bb9da8dc1cb"
+    },
+    {
+      "name": "utf8_message",
+      "keyHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "messageHex": "5465616d537065616b20e78ea9e5aeb6",
+      "mac": "7d9090fc0e43b6707a58ffb2ab89acaa81898810a4647b8ac0bf2007b88bb3dc"
+    }
+  ],
+  "handshakeVectors": [
+    {
+      "name": "synthetic_vector_1",
+      "tokenHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "clientNonce": "00112233445566778899aabbccddeeff",
+      "serverNonce": "ffeeddccbbaa99887766554433221100",
+      "serverCanonical": "00112233445566778899aabbccddeeff:ffeeddccbbaa99887766554433221100",
+      "clientCanonical": "ffeeddccbbaa99887766554433221100:00112233445566778899aabbccddeeff",
+      "serverProof": "7806d77c5f09409ea050595ad72ea0b477ac936a795681ec2f58fed331e12151",
+      "clientProof": "7e1bbff4fe37abee9ead3544f163fb72fa714d5a4626c41cac65684c1fc1de0b"
+    },
+    {
+      "name": "synthetic_vector_2",
+      "tokenHex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "clientNonce": "0102030405060708090a0b0c0d0e0f10",
+      "serverNonce": "100f0e0d0c0b0a090807060504030201",
+      "serverCanonical": "0102030405060708090a0b0c0d0e0f10:100f0e0d0c0b0a090807060504030201",
+      "clientCanonical": "100f0e0d0c0b0a090807060504030201:0102030405060708090a0b0c0d0e0f10",
+      "serverProof": "87de6ce099132b4ea5468ee239a68fa068e762bc9aad6a096508c1391bba8f7c",
+      "clientProof": "b0ef938ac54a1ac9873557b61c04e223b36cf12d846e4b30756d6e7061062848"
+    },
+    {
+      "name": "synthetic_vector_3",
+      "tokenHex": "f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f",
+      "clientNonce": "aa55aa55aa55aa55aa55aa55aa55aa55",
+      "serverNonce": "55aa55aa55aa55aa55aa55aa55aa55aa",
+      "serverCanonical": "aa55aa55aa55aa55aa55aa55aa55aa55:55aa55aa55aa55aa55aa55aa55aa55aa",
+      "clientCanonical": "55aa55aa55aa55aa55aa55aa55aa55aa:aa55aa55aa55aa55aa55aa55aa55aa55",
+      "serverProof": "be355e6181bf35dc73c497c84677ad5fb4c43edd59deeba74f25cea4a6c0a6da",
+      "clientProof": "06d9b44d229d9e8ec2721efff537f6cf15bb4161d8635fe2152065ad8128d88e"
+    }
+  ]
+}
