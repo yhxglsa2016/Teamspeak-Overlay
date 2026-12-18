@@ -1,5 +1,5 @@
 use crate::{
-    domain::{ActivityKind, DataSourceKind, DataSourceMode, TalkStatus as VoiceTalk},
+    domain::{ActivityKind, DataSourceKind, DataSourceMode, TalkStatus as VoiceTalk, Ts6Status},
     security::Ts6ApiKeyStore,
     sources::{
         coordinator::SourceCoordinator,
@@ -80,9 +80,13 @@ impl PluginPeer {
     }
 
     async fn snapshot(&mut self, voice: u64, connection: u64) {
+        self.send_snapshot(voice, sample_snapshot(connection)).await;
+    }
+
+    async fn send_snapshot(&mut self, voice: u64, payload: wire::SnapshotPayload) {
         let frame = Message::Snapshot(wire::SnapshotFrame {
             header: self.header(voice),
-            payload: sample_snapshot(connection),
+            payload,
         });
         write_message(&mut self.stream, &frame).await;
     }
@@ -137,6 +141,141 @@ fn start_bridge(
         driver.lock().unwrap().consume(event);
     })
     .unwrap()
+}
+
+fn timed_dual_source() -> (Arc<SourceCoordinator>, Arc<AtomicU64>) {
+    let clock = Arc::new(AtomicU64::new(0));
+    let now = Arc::clone(&clock);
+    let coordinator = Arc::new(
+        SourceCoordinator::new(Arc::new(VoiceStateStore::new(|_| {})))
+            .with_clock(Arc::new(move || now.load(Ordering::Relaxed))),
+    );
+    coordinator
+        .update_ts6_status(Ts6Status {
+            ready: true,
+            ..Ts6Status::default()
+        })
+        .unwrap();
+    (coordinator, clock)
+}
+
+fn timed_ts3_runtime(coordinator: &Arc<SourceCoordinator>) -> Ts3Runtime {
+    use crate::sources::ts3::BridgeEvent;
+    let mut driver = Ts3Runtime::new(Arc::clone(coordinator));
+    driver.consume(BridgeEvent::Authenticated {
+        bridge_session_id: "test".into(),
+        plugin_version: "1.0.0".into(),
+    });
+    driver
+}
+
+fn apply_snapshot(driver: &mut Ts3Runtime, voice_session_id: u64, payload: wire::SnapshotPayload) {
+    driver.consume(crate::sources::ts3::BridgeEvent::Snapshot {
+        bridge_session_id: "test".into(),
+        voice_session_id,
+        payload,
+    });
+}
+
+#[test]
+fn ts3_same_voice_session_snapshot_talk_preempts_ts6() {
+    let (coordinator, clock) = timed_dual_source();
+    let mut driver = timed_ts3_runtime(&coordinator);
+    let mut payload = sample_snapshot(1);
+    apply_snapshot(&mut driver, 1, payload.clone());
+    assert_eq!(coordinator.snapshot().unwrap().source, DataSourceKind::Ts6);
+    clock.store(1_000, Ordering::Relaxed);
+    payload.members[0].talk_status = wire::TalkStatus::Talking;
+    payload.members[0].talk_started_at_ms = Some(1_000);
+    apply_snapshot(&mut driver, 1, payload);
+    assert_eq!(coordinator.snapshot().unwrap().source, DataSourceKind::Ts3);
+    assert_eq!(coordinator.next_arbitration_deadline_ms().unwrap(), Some(31_001));
+}
+
+#[tokio::test]
+async fn ts3_overflow_recovery_snapshot_with_new_talk_round_preempts_ts6() {
+    let directory = TestDirectory::new().unwrap();
+    let port = free_port_excluding(&[5899]).unwrap();
+    let (coordinator, clock) = timed_dual_source();
+    let bridge = start_bridge(directory.path(), &config_with_bridge_port(port), &coordinator);
+    let mut plugin = PluginPeer::authenticate(connect_port(port).await, &bridge).await;
+    let mut cached = sample_snapshot(1);
+    cached.members[0].talk_status = wire::TalkStatus::Talking;
+    cached.members[0].talk_started_at_ms = Some(500);
+    plugin.send_snapshot(1, cached.clone()).await;
+    plugin.flush().await;
+    assert_eq!(coordinator.snapshot().unwrap().source, DataSourceKind::Ts3);
+    clock.store(31_000, Ordering::Relaxed);
+    coordinator.arbitrate_if_due(31_000).unwrap();
+    assert_eq!(coordinator.snapshot().unwrap().source, DataSourceKind::Ts6);
+    // 插件溢出后丢弃这一轮的停止/开始增量，仅用更高版本的缓存快照恢复。
+    cached.revision += 1;
+    cached.members[0].talk_started_at_ms = Some(31_000);
+    plugin.send_snapshot(1, cached).await;
+    plugin.flush().await;
+    assert_eq!(coordinator.snapshot().unwrap().source, DataSourceKind::Ts3);
+    bridge.shutdown().await;
+}
+
+#[test]
+fn ts3_repeated_snapshots_keep_original_talk_deadline_even_after_sync() {
+    use crate::sources::ts3::BridgeEvent;
+    let (coordinator, clock) = timed_dual_source();
+    let mut driver = timed_ts3_runtime(&coordinator);
+    let mut payload = sample_snapshot(1);
+    payload.members[0].talk_status = wire::TalkStatus::Whispering;
+    payload.members[0].talk_started_at_ms = Some(1_000);
+    clock.store(1_000, Ordering::Relaxed);
+    apply_snapshot(&mut driver, 1, payload.clone());
+    for now in [15_000, 30_999, 31_000] {
+        clock.store(now, Ordering::Relaxed);
+        payload.revision += 1;
+        if now == 15_000 {
+            driver.consume(BridgeEvent::Synchronizing { bridge_session_id: "test".into() });
+        }
+        apply_snapshot(&mut driver, 1, payload.clone());
+        assert_eq!(coordinator.next_arbitration_deadline_ms().unwrap(), Some(31_001));
+    }
+    coordinator.arbitrate_if_due(31_001).unwrap();
+    assert_eq!(coordinator.snapshot().unwrap().source, DataSourceKind::Ts6);
+}
+
+#[test]
+fn ts3_silent_channel_or_tab_reset_rearbitrates_after_hold() {
+    use crate::sources::ts3::BridgeEvent;
+    for connection in [1, 2] {
+        let (coordinator, clock) = timed_dual_source();
+        let mut driver = timed_ts3_runtime(&coordinator);
+        apply_snapshot(&mut driver, 1, sample_snapshot(1));
+        assert_eq!(coordinator.snapshot().unwrap().source, DataSourceKind::Ts6);
+        clock.store(1_000, Ordering::Relaxed);
+        let talk = |status, timestamp| BridgeEvent::Delta {
+            bridge_session_id: "test".into(),
+            voice_session_id: 1,
+            payload: wire::DeltaPayload {
+                kind: wire::DeltaKind::Talk,
+                client_id: 1,
+                timestamp_ms: timestamp,
+                talk_status: Some(status),
+                properties: None,
+                member: None,
+                reason: None,
+            },
+        };
+        driver.consume(talk(wire::TalkStatus::Talking, 1_000));
+        assert_eq!(coordinator.snapshot().unwrap().source, DataSourceKind::Ts3);
+        clock.store(3_000, Ordering::Relaxed);
+        driver.consume(talk(wire::TalkStatus::Silent, 3_000));
+        clock.store(16_000, Ordering::Relaxed);
+        let mut next = sample_snapshot(connection);
+        next.channel_id = 20;
+        apply_snapshot(&mut driver, 2, next);
+        let final_snapshot = coordinator.snapshot().unwrap();
+        assert_eq!(final_snapshot.source, DataSourceKind::Ts6);
+        assert_eq!(coordinator.next_arbitration_deadline_ms().unwrap(), None);
+        coordinator.arbitrate_if_due(31_001).unwrap();
+        assert_eq!(coordinator.snapshot().unwrap(), final_snapshot);
+    }
 }
 
 #[tokio::test]
@@ -222,21 +361,24 @@ async fn bridge_to_store_snapshots_deltas_activity_disconnect_and_c02() {
     assert_eq!(snapshot().members.len(), 2);
     assert_eq!(activity.lock().unwrap().len(), 2);
 
-    // 两条通用 IPC 写入路径共用这些 ConfigStore 入口。旧值和联合补丁均不能绕过事务。
-    let mut bypass = config.get().unwrap();
+    // 完整更新允许原端口，字段级补丁即使带有原值也拒绝该字段。
+    let original = config.get().unwrap();
+    let from_wire = AppConfig::from_wire(serde_json::to_value(&original).unwrap()).unwrap();
+    assert_eq!(config.update(from_wire).unwrap().0, original);
+    let mut bypass = original;
     bypass.data_source.ts3_bridge_port = second;
     assert!(matches!(
         config.update(bypass),
         Err(ConfigError::BridgePortRequiresTransaction)
     ));
-    let patch = super::super::AppConfigPatch::from_wire(serde_json::json!({
-        "dataSource": { "ts3BridgePort": second, "mode": "ts6" }
-    }))
-    .unwrap();
-    assert!(matches!(
-        config.apply_patch(patch),
-        Err(ConfigError::BridgePortRequiresTransaction)
-    ));
+    for port in [first, second] {
+        assert!(matches!(
+            super::super::AppConfigPatch::from_wire(serde_json::json!({
+                "dataSource": { "ts3BridgePort": port, "mode": "ts6" }
+            })),
+            Err(ConfigError::InvalidStructure)
+        ));
+    }
     assert_eq!(
         config.get().unwrap().data_source,
         config_with_bridge_port(first).data_source

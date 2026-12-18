@@ -252,24 +252,26 @@ test("builds whitelisted field patches without runtime position or visibility fi
   expect(voiceFromPage.overlays?.voice).not.toHaveProperty("monitorId");
   expect(voiceFromPage.overlays?.voice).not.toHaveProperty("locked");
 
-  const dataSourcePatch = createDataSourcePatch({
-    mode: "ts6",
+  const legacyFields = {
+    mode: "ts6" as const,
     ts6Port: 6000,
     ts3BridgePort: 24000,
-  });
+  };
+  const dataSourcePatch = createDataSourcePatch(legacyFields);
   expect(dataSourcePatch).toEqual({
-    dataSource: { mode: "ts6", ts6Port: 6000, ts3BridgePort: 24000 },
+    dataSource: { mode: "ts6", ts6Port: 6000 },
   });
 
   const merged = mergeConfigPatch(voiceFromPage, dataSourcePatch);
   expect(merged).toEqual({
-    dataSource: { mode: "ts6", ts6Port: 6000, ts3BridgePort: 24000 },
+    dataSource: { mode: "ts6", ts6Port: 6000 },
     overlays: { voice: { bgOpacity: 0.42 } },
   });
 
   const applied = applyConfigPatch(base, merged);
   expect(applied.dataSource.mode).toBe("ts6");
   expect(applied.dataSource.ts6Port).toBe(6000);
+  expect(applied.dataSource.ts3BridgePort).toBe(base.dataSource.ts3BridgePort);
   expect(applied.overlays.voice.bgOpacity).toBe(0.42);
   // 未出现在补丁中的运行态字段（含托盘/拖拽最新状态）保持不变。
   expect(applied.overlays.voice.visible).toBe(base.overlays.voice.visible);

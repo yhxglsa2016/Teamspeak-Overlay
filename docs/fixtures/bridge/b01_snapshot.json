@@ -8,6 +8,15 @@
   "snapshotPayloadJson": "{\"connectionId\":\"1\",\"selfClientId\":\"42\",\"syncState\":\"ready\",\"revision\":3,\"serverName\":\"测试服务器 \\\"A\\\"\\n第二行\",\"channelId\":\"7\",\"channelName\":\"主频道\\t\\u0001\",\"updatedAtMs\":1766000000000,\"members\":[{\"clientId\":\"42\",\"nickname\":\"玩家一号\\n\\\"Alpha\\\"\\\\\",\"isSelf\":true,\"talkStatus\":\"talking\",\"inputMuted\":false,\"outputMuted\":false,\"inputHardwareDisabled\":false,\"away\":false,\"isRecording\":false,\"prioritySpeaker\":true,\"talkStartedAtMs\":1765999999000,\"lastTalkEndedAtMs\":null},{\"clientId\":\"18446744073709551615\",\"nickname\":\"Ünïcode 😀\",\"isSelf\":false,\"talkStatus\":\"whispering\",\"inputMuted\":true,\"outputMuted\":false,\"inputHardwareDisabled\":true,\"away\":true,\"isRecording\":true,\"prioritySpeaker\":false,\"talkStartedAtMs\":null,\"lastTalkEndedAtMs\":1765999998000}]}",
   "cases": [
     {
+      "name": "duplicate_member_key_crossing_snapshot_chunks",
+      "frames": [
+        "{\"v\":1,\"type\":\"snapshot_chunk\",\"bridgeSessionId\":\"fixture_1\",\"voiceSessionId\":\"2\",\"seq\":1,\"chunkIndex\":0,\"totalChunks\":2,\"data\":\"{\\\"connectionId\\\":\\\"1\\\",\\\"selfClientId\\\":\\\"42\\\",\\\"syncState\\\":\\\"ready\\\",\\\"revision\\\":3,\\\"serverName\\\":\\\"测试服务器 \\\\\\\"A\\\\\\\"\\\\n第二行\\\",\\\"channelId\\\":\\\"7\\\",\\\"channelName\\\":\\\"主频道\\\\t\\\\u0001\\\",\\\"updatedAtMs\\\":1766000000000,\\\"members\\\":[{\\\"clientId\\\":\\\"42\\\",\\\"nickname\\\":\\\"玩家一号\\\\n\\\\\\\"Alpha\\\\\\\"\\\\\\\\\\\",\\\"isSelf\\\":true,\"}",
+        "{\"v\":1,\"type\":\"snapshot_chunk\",\"bridgeSessionId\":\"fixture_1\",\"voiceSessionId\":\"2\",\"seq\":2,\"chunkIndex\":1,\"totalChunks\":2,\"data\":\"\\\"\\\\u0069sSelf\\\":true,\\\"talkStatus\\\":\\\"talking\\\",\\\"inputMuted\\\":false,\\\"outputMuted\\\":false,\\\"inputHardwareDisabled\\\":false,\\\"away\\\":false,\\\"isRecording\\\":false,\\\"prioritySpeaker\\\":true,\\\"talkStartedAtMs\\\":1765999999000,\\\"lastTalkEndedAtMs\\\":null},{\\\"clientId\\\":\\\"18446744073709551615\\\",\\\"nickname\\\":\\\"Ünïcode 😀\\\",\\\"isSelf\\\":false,\\\"talkStatus\\\":\\\"whispering\\\",\\\"inputMuted\\\":true,\\\"outputMuted\\\":false,\\\"inputHardwareDisabled\\\":true,\\\"away\\\":true,\\\"isRecording\\\":true,\\\"prioritySpeaker\\\":false,\\\"talkStartedAtMs\\\":null,\\\"lastTalkEndedAtMs\\\":1765999998000}]}\"}"
+      ],
+      "expectError": "invalid_snapshot",
+      "errorFrameIndex": 1
+    },
+    {
       "name": "reassemble_three_chunks",
       "frames": [
         "{\"v\":1,\"type\":\"snapshot_chunk\",\"bridgeSessionId\":\"b0a1c2d3e4f5061728394a5b6c7d8e9f\",\"voiceSessionId\":\"2\",\"seq\":20,\"chunkIndex\":0,\"totalChunks\":3,\"data\":\"{\\\"connectionId\\\":\\\"1\\\",\\\"selfClientId\\\":\\\"42\\\",\\\"syncState\\\":\\\"ready\\\",\\\"revision\\\":3,\\\"serverName\\\":\\\"测试服务器 \\\\\\\"A\\\\\\\"\\\\n第二行\\\",\\\"channelId\\\":\\\"7\\\",\\\"channelName\\\":\\\"主频道\\\\t\\\\u0001\\\",\\\"updatedAtMs\\\":1766000000000,\\\"members\\\":[{\\\"clientId\\\":\\\"42\\\",\\\"nickname\\\":\\\"玩家一号\\\\n\\\\\"}",

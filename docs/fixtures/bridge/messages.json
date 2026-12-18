@@ -68,6 +68,21 @@
   ],
   "invalid": [
     {
+      "name": "duplicate_envelope_key",
+      "line": "{\"v\":1,\"v\":1,\"type\":\"ping\",\"tsMs\":1}",
+      "expectedError": "malformed_json"
+    },
+    {
+      "name": "duplicate_member_key_after_unescaping",
+      "line": "{\"v\":1,\"type\":\"snapshot\",\"bridgeSessionId\":\"fixture_1\",\"voiceSessionId\":\"2\",\"seq\":1,\"payload\":{\"connectionId\":\"1\",\"selfClientId\":\"42\",\"syncState\":\"ready\",\"revision\":3,\"serverName\":\"测试服务器 \\\"A\\\"\\n第二行\",\"channelId\":\"7\",\"channelName\":\"主频道\\t\\u0001\",\"updatedAtMs\":1766000000000,\"members\":[{\"clientId\":\"42\",\"nickname\":\"玩家一号\\n\\\"Alpha\\\"\\\\\",\"isSelf\":true,\"\\u0069sSelf\":true,\"talkStatus\":\"talking\",\"inputMuted\":false,\"outputMuted\":false,\"inputHardwareDisabled\":false,\"away\":false,\"isRecording\":false,\"prioritySpeaker\":true,\"talkStartedAtMs\":1765999999000,\"lastTalkEndedAtMs\":null},{\"clientId\":\"18446744073709551615\",\"nickname\":\"Ünïcode 😀\",\"isSelf\":false,\"talkStatus\":\"whispering\",\"inputMuted\":true,\"outputMuted\":false,\"inputHardwareDisabled\":true,\"away\":true,\"isRecording\":true,\"prioritySpeaker\":false,\"talkStartedAtMs\":null,\"lastTalkEndedAtMs\":1765999998000}]}}",
+      "expectedError": "malformed_json"
+    },
+    {
+      "name": "duplicate_key_in_unknown_nested_field",
+      "line": "{\"v\":1,\"type\":\"ping\",\"tsMs\":1,\"extension\":[{\"x\":1,\"x\":2}]}",
+      "expectedError": "malformed_json"
+    },
+    {
       "name": "malformed_json",
       "line": "{\"v\":1,",
       "expectedError": "malformed_json"

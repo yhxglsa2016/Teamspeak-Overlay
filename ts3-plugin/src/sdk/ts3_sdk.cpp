@@ -174,7 +174,12 @@ ClientAttributes SdkClient::clientAttributes(std::uint64_t handler,
                                      static_cast<std::size_t>(CLIENT_IS_PRIORITY_SPEAKER))) {
         attributes.prioritySpeaker = *value != 0;
     }
+    attributes.whispering = clientWhispering(handler, clientId);
+    return attributes;
+}
 
+std::optional<bool> SdkClient::clientWhispering(std::uint64_t handler,
+                                               std::uint32_t clientId) const {
     auto readWhisper = [this, handler, clientId](
                            decltype(TS3Functions::isWhispering) function)
         -> std::optional<bool> {
@@ -190,9 +195,9 @@ ClientAttributes SdkClient::clientAttributes(std::uint64_t handler,
     const auto ownWhisper = readWhisper(functions_.isWhispering);
     const auto receivedWhisper = readWhisper(functions_.isReceivingWhisper);
     if (ownWhisper || receivedWhisper) {
-        attributes.whispering = ownWhisper.value_or(false) || receivedWhisper.value_or(false);
+        return ownWhisper.value_or(false) || receivedWhisper.value_or(false);
     }
-    return attributes;
+    return std::nullopt;
 }
 
 void SdkClient::log(LogLevel level, const char* message, std::uint64_t handler) const {

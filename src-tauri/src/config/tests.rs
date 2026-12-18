@@ -311,8 +311,7 @@ fn apply_patch_preserves_latest_position_and_visibility_and_returns_merged_confi
         "dataSource": {
             "mode": "ts3",
             "defaultPreferred": "ts3",
-            "ts6Port": 6000,
-            "ts3BridgePort": 23579
+            "ts6Port": 6000
         }
     }))?)?;
     assert_eq!(rev2, rev1 + 1);
@@ -443,7 +442,6 @@ fn apply_patch_rejects_out_of_range_unknown_locked_and_secret_fields(
     for patch in [
         json!({"dataSource": {"ts6Port": 1023}}),
         json!({"dataSource": {"ts6Port": 23579}}),
-        json!({"dataSource": {"ts3BridgePort": 1023}}),
         json!({"overlays": {"voice": {"maxVisibleUsers": 2}}}),
         json!({"overlays": {"voice": {"maxVisibleUsers": 21}}}),
         json!({"overlays": {"voice": {"bgOpacity": -0.01}}}),
@@ -466,6 +464,7 @@ fn apply_patch_rejects_out_of_range_unknown_locked_and_secret_fields(
         json!([]),
         json!({"unknown": 1}),
         json!({"dataSource": []}),
+        json!({"dataSource": {"ts3BridgePort": 1023}}),
         json!({"dataSource": {"apiKey": "secret"}}),
         json!({"dataSource": {"locked": true}}),
         json!({"dataSource": {"token": "secret"}}),

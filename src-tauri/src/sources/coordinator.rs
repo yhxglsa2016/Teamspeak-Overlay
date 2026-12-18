@@ -17,7 +17,8 @@ use crate::domain::{
     VoiceDeltaEvent, VoiceSnapshot,
 };
 use crate::sources::arbiter::{
-    ArbiterError, ArbiterOutcome, SessionResetTrigger, SourceArbiter, SourceResyncRequest,
+    ArbiterError, ArbiterOutcome, ResyncReason, SessionResetTrigger, SourceArbiter,
+    SourceResyncRequest,
 };
 use crate::sources::status::{PreferredSource, SourceDeltaInput, SourceSnapshotInput};
 use crate::voice::{StoreError, VoiceStateStore};
@@ -365,13 +366,22 @@ impl SourceCoordinator {
         &self,
         status: Ts3Status,
         snapshot: VoiceSnapshot,
-        reset: Option<SessionResetTrigger>,
-        self_talk: Option<TalkStatus>,
+        reset: Option<ResyncReason>,
     ) -> Result<(), StoreError> {
         let mut inner = self.lock()?;
         let outcome = inner
             .arbiter
-            .accept_ts3_snapshot(status, snapshot, reset, self_talk, self.now_ms())
+            .accept_ts3_snapshot(status, snapshot, reset, self.now_ms())
+            .map_err(map_arbiter_error)?;
+        self.after_arbiter_locked(&inner, &outcome);
+        Ok(())
+    }
+
+    pub(crate) fn mark_ts3_synchronizing(&self, status: Ts3Status) -> Result<(), StoreError> {
+        let mut inner = self.lock()?;
+        let outcome = inner
+            .arbiter
+            .mark_ts3_synchronizing(status, self.now_ms())
             .map_err(map_arbiter_error)?;
         self.after_arbiter_locked(&inner, &outcome);
         Ok(())

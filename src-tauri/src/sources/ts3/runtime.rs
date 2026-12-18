@@ -7,9 +7,7 @@ use crate::{
         ChannelMember, DataSourceKind, DecimalId, PatchField, SyncState, TalkStatus, Ts3Status,
         VoiceDeltaEvent, VoiceDeltaKind, VoiceMemberPatch, VoiceSnapshot,
     },
-    sources::{
-        arbiter::SessionResetTrigger, coordinator::SourceCoordinator, status::is_actual_talk,
-    },
+    sources::{arbiter::ResyncReason, coordinator::SourceCoordinator},
     voice::StoreError,
 };
 
@@ -77,6 +75,7 @@ impl Ts3Runtime {
             {
                 self.status.syncing = true;
                 self.status.ready = false;
+                return self.coordinator.mark_ts3_synchronizing(self.status.clone());
             }
             BridgeEvent::Snapshot {
                 bridge_session_id,
@@ -147,24 +146,18 @@ impl Ts3Runtime {
             .voice_session
             .and_then(|(previous, previous_connection, _)| {
                 if previous_connection != connection {
-                    Some(SessionResetTrigger::ServerTabChanged)
+                    Some(ResyncReason::ServerTabChanged)
                 } else if previous != voice_session_id {
-                    Some(SessionResetTrigger::SelfChannelChanged)
+                    Some(ResyncReason::SelfChannelChanged)
                 } else {
                     None
                 }
             });
-        let report_self_talk = self.voice_session.is_none() || reset.is_some();
-        self.voice_session = Some((voice_session_id, connection, self_client));
-        let members: Vec<_> = payload
+        let members = payload
             .members
             .into_iter()
             .map(|member| map_member(connection, self_client, member))
             .collect();
-        let self_talk = members
-            .iter()
-            .find(|member| member.is_self && report_self_talk && is_actual_talk(member.talk_status))
-            .map(|member| member.talk_status);
 
         self.coordinator.accept_ts3_snapshot(
             self.status.clone(),
@@ -181,8 +174,9 @@ impl Ts3Runtime {
                 ..VoiceSnapshot::default()
             },
             reset,
-            self_talk,
-        )
+        )?;
+        self.voice_session = Some((voice_session_id, connection, self_client));
+        Ok(())
     }
 
     fn delta(

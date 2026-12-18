@@ -3,10 +3,17 @@
 //! 会话负责握手、未认证拦截、单会话占用、数据帧 `bridgeSessionId`/`seq` 校验、
 //! 快照分片重组、语音会话隔离与重同步请求生成，不直接触碰网络或上层语音存储。
 
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
 };
+
+use tokio::time::Instant;
+
+use crate::security::BridgeSecret;
 
 use super::auth::{auth_error, HandshakeStep, ServerHandshake};
 use super::protocol::{
@@ -75,11 +82,18 @@ pub struct BridgeSession {
     last_accepted_seq: u64,
     voice_session_id: Option<u64>,
     awaiting_snapshot: bool,
+    server_resync_requested: bool,
     reassembler: SnapshotReassembler,
+    chunk_timeout: Duration,
+    chunk_deadline: Option<Instant>,
 }
 
 impl BridgeSession {
-    pub(crate) fn new(token: Arc<[u8; 32]>, active_slot: Arc<AtomicBool>) -> Self {
+    pub(crate) fn new(
+        token: Arc<BridgeSecret>,
+        active_slot: Arc<AtomicBool>,
+        chunk_timeout: Duration,
+    ) -> Self {
         Self {
             handshake: ServerHandshake::new(token),
             active_slot,
@@ -88,7 +102,10 @@ impl BridgeSession {
             last_accepted_seq: 0,
             voice_session_id: None,
             awaiting_snapshot: false,
+            server_resync_requested: false,
             reassembler: SnapshotReassembler::new(),
+            chunk_timeout,
+            chunk_deadline: None,
         }
     }
 
@@ -98,6 +115,27 @@ impl BridgeSession {
 
     pub(crate) fn bridge_session_id(&self) -> Option<&str> {
         self.bridge_session_id.as_deref()
+    }
+
+    pub(crate) fn chunk_deadline(&self) -> Option<Instant> {
+        self.chunk_deadline
+    }
+
+    pub(crate) fn expire_chunks(&mut self) -> SessionOutcome {
+        let mut outcome = SessionOutcome::default();
+        if self
+            .chunk_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.discard_chunks();
+            self.send_resync(ResyncReason::ServerRequest, &mut outcome);
+        }
+        outcome
+    }
+
+    fn discard_chunks(&mut self) {
+        self.reassembler.reset();
+        self.chunk_deadline = None;
     }
 
     pub(crate) fn handle_message(&mut self, message: Message) -> SessionOutcome {
@@ -195,7 +233,7 @@ impl BridgeSession {
             return false;
         };
         if header.seq != expected_seq {
-            self.reassembler.reset();
+            self.discard_chunks();
             self.send_resync(ResyncReason::SeqGap, outcome);
             tracing::debug!("TS3 Bridge 数据帧序号断层，已请求插件重发快照");
             return false;
@@ -206,6 +244,12 @@ impl BridgeSession {
 
     fn send_resync(&mut self, reason: ResyncReason, outcome: &mut SessionOutcome) {
         self.begin_snapshot(outcome);
+        if reason == ResyncReason::ServerRequest {
+            if self.server_resync_requested {
+                return;
+            }
+            self.server_resync_requested = true;
+        }
         if let Some(bridge_session_id) = self.bridge_session_id.clone() {
             outcome.responses.push(Message::ResyncReq(ResyncReq {
                 bridge_session_id,
@@ -226,52 +270,59 @@ impl BridgeSession {
     }
 
     fn handle_snapshot(&mut self, frame: SnapshotFrame, outcome: &mut SessionOutcome) {
-        if !self.validate_data_header(&frame.header, outcome)
-            || self
-                .voice_session_id
-                .is_some_and(|current| frame.header.voice_session_id < current)
-        {
+        if !self.validate_data_header(&frame.header, outcome) {
             return;
         }
-        self.reassembler.reset();
-        self.voice_session_id = Some(frame.header.voice_session_id);
-        self.awaiting_snapshot = false;
-        let Some(bridge_session_id) = self.bridge_session_id.clone() else {
-            outcome.close = true;
+        let interrupted = self.reassembler.is_pending();
+        self.discard_chunks();
+        if self
+            .voice_session_id
+            .is_some_and(|current| frame.header.voice_session_id < current)
+        {
+            if interrupted {
+                self.send_resync(ResyncReason::ServerRequest, outcome);
+            }
             return;
-        };
-        outcome.events.push(BridgeEvent::Snapshot {
-            bridge_session_id,
-            voice_session_id: frame.header.voice_session_id,
-            payload: frame.payload,
-        });
+        }
+        self.publish_snapshot(
+            frame.header.bridge_session_id,
+            frame.header.voice_session_id,
+            frame.payload,
+            outcome,
+        );
     }
 
     fn handle_chunk(&mut self, chunk: SnapshotChunk, outcome: &mut SessionOutcome) {
-        if !self.validate_data_header(&chunk.header, outcome)
-            || self
-                .voice_session_id
-                .is_some_and(|current| chunk.header.voice_session_id < current)
+        if !self.validate_data_header(&chunk.header, outcome) {
+            return;
+        }
+        if self
+            .voice_session_id
+            .is_some_and(|current| chunk.header.voice_session_id < current)
         {
+            if self.reassembler.is_pending() {
+                self.discard_chunks();
+                self.send_resync(ResyncReason::ServerRequest, outcome);
+            }
             return;
         }
         match self.reassembler.push(&chunk) {
             Ok(Some(assembled)) => {
-                self.voice_session_id = Some(assembled.voice_session_id);
-                self.awaiting_snapshot = false;
-                let Some(bridge_session_id) = self.bridge_session_id.clone() else {
-                    outcome.close = true;
-                    return;
-                };
-                outcome.events.push(BridgeEvent::Snapshot {
-                    bridge_session_id,
-                    voice_session_id: assembled.voice_session_id,
-                    payload: assembled.payload,
-                });
+                self.chunk_deadline = None;
+                self.publish_snapshot(
+                    assembled.bridge_session_id,
+                    assembled.voice_session_id,
+                    assembled.payload,
+                    outcome,
+                );
             }
-            Ok(None) => self.begin_snapshot(outcome),
+            Ok(None) => {
+                self.chunk_deadline
+                    .get_or_insert_with(|| Instant::now() + self.chunk_timeout);
+                self.begin_snapshot(outcome);
+            }
             Err(error) => {
-                self.reassembler.reset();
+                self.discard_chunks();
                 tracing::warn!(
                     code = error.code(),
                     "拒绝 TS3 Bridge 快照分片并请求插件重同步"
@@ -281,8 +332,30 @@ impl BridgeSession {
         }
     }
 
+    fn publish_snapshot(
+        &mut self,
+        bridge_session_id: String,
+        voice_session_id: u64,
+        payload: SnapshotPayload,
+        outcome: &mut SessionOutcome,
+    ) {
+        self.voice_session_id = Some(voice_session_id);
+        self.awaiting_snapshot = false;
+        self.server_resync_requested = false;
+        outcome.events.push(BridgeEvent::Snapshot {
+            bridge_session_id,
+            voice_session_id,
+            payload,
+        });
+    }
+
     fn handle_delta(&mut self, frame: DeltaFrame, outcome: &mut SessionOutcome) {
         if !self.validate_data_header(&frame.header, outcome) {
+            return;
+        }
+        if self.reassembler.is_pending() {
+            self.discard_chunks();
+            self.send_resync(ResyncReason::ServerRequest, outcome);
             return;
         }
         match self.voice_session_id {

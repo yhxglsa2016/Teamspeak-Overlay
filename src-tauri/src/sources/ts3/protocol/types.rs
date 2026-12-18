@@ -1,3 +1,5 @@
+use std::fmt;
+
 use thiserror::Error;
 
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -211,15 +213,34 @@ pub struct Hello {
     pub ts_ms: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Challenge {
     pub server_nonce: String,
     pub server_proof: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl fmt::Debug for Challenge {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Challenge")
+            .field("server_nonce", &self.server_nonce)
+            .field("server_proof", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct Auth {
     pub client_proof: String,
+}
+
+impl fmt::Debug for Auth {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Auth")
+            .field("client_proof", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

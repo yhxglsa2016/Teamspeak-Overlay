@@ -310,6 +310,9 @@ void PluginState::rebuildSnapshot(bool preserveExisting) {
         publishInvalidated(currentHandler_, snapshot_.updatedAtMs);
         throw;
     }
+    if (preserveExisting && !ready() && payload.syncState != protocol::SyncState::Ready) {
+        return;
+    }
     publishSnapshot(std::move(payload));
 }
 
@@ -447,7 +450,10 @@ void PluginState::onTalkStatusChange(std::uint64_t handler, int status, int isRe
     if (member == nullptr) {
         return;
     }
-    const protocol::TalkStatus newStatus = mapTalkStatus(status, isReceivedWhisper);
+    const bool whispering = isReceivedWhisper != 0 ||
+                            (member->isSelf && status == STATUS_TALKING &&
+                             sdk_.clientWhispering(handler, clientId).value_or(false));
+    const protocol::TalkStatus newStatus = mapTalkStatus(status, whispering);
     if (newStatus == member->talkStatus) {
         return;
     }
@@ -469,20 +475,23 @@ void PluginState::handleClientMove(std::uint64_t handler, std::uint32_t clientId
                                    std::uint64_t oldChannelId, std::uint64_t newChannelId,
                                    const char* reason) {
     std::lock_guard<std::mutex> lock(stateMutex_);
-    if (!isCurrent(handler) || !ready()) {
+    if (!isCurrent(handler) || oldChannelId == newChannelId) {
         return;
     }
-    if (static_cast<std::uint64_t>(clientId) == snapshot_.selfClientId) {
-        if (oldChannelId != newChannelId) {
+    if (!ready()) {
+        if (sdk_.connectionStatus(handler) == STATUS_CONNECTION_ESTABLISHED &&
+            sdk_.selfClientId(handler) == clientId) {
             bumpVoiceSession();
             rebuildSnapshot(false);
         }
         return;
     }
-    const std::uint64_t channelId = snapshot_.channelId;
-    if (oldChannelId == newChannelId) {
+    if (static_cast<std::uint64_t>(clientId) == snapshot_.selfClientId) {
+        bumpVoiceSession();
+        rebuildSnapshot(false);
         return;
     }
+    const std::uint64_t channelId = snapshot_.channelId;
     if (oldChannelId == channelId && newChannelId != channelId) {
         removeMember(clientId, reason);
     } else if (newChannelId == channelId && oldChannelId != channelId) {
@@ -617,7 +626,7 @@ void PluginState::onChannelSubscribe(std::uint64_t handler, std::uint64_t channe
 
 void PluginState::onChannelSubscribeFinished(std::uint64_t handler) {
     std::lock_guard<std::mutex> lock(stateMutex_);
-    if (!isCurrent(handler) || !ready()) {
+    if (!isCurrent(handler)) {
         return;
     }
     rebuildSnapshot(true);
@@ -634,24 +643,14 @@ void PluginState::onChannelUnsubscribe(std::uint64_t handler, std::uint64_t chan
 
 void PluginState::onUpdateChannel(std::uint64_t handler, std::uint64_t channelId) {
     std::lock_guard<std::mutex> lock(stateMutex_);
-    if (!isCurrent(handler) || !ready()) {
-        return;
-    }
-    if (channelId != 0 && snapshot_.channelId != channelId) {
+    if (!isCurrent(handler) || (ready() && channelId != 0 && snapshot_.channelId != channelId)) {
         return;
     }
     rebuildSnapshot(true);
 }
 
 void PluginState::onUpdateChannelEdited(std::uint64_t handler, std::uint64_t channelId) {
-    std::lock_guard<std::mutex> lock(stateMutex_);
-    if (!isCurrent(handler) || !ready()) {
-        return;
-    }
-    if (channelId != 0 && snapshot_.channelId != channelId) {
-        return;
-    }
-    rebuildSnapshot(true);
+    onUpdateChannel(handler, channelId);
 }
 
 void PluginState::onUpdateClient(std::uint64_t handler, std::uint32_t clientId) {
@@ -692,9 +691,9 @@ void PluginState::onUpdateClient(std::uint64_t handler, std::uint32_t clientId) 
     if (attributes.talking) {
         protocol::TalkStatus desired = protocol::TalkStatus::Silent;
         if (*attributes.talking) {
-            const bool whisper =
-                attributes.whispering.value_or(member->talkStatus ==
-                                               protocol::TalkStatus::Whispering);
+            const bool wasWhispering = member->talkStatus == protocol::TalkStatus::Whispering;
+            const bool whisper = (member->isSelf && wasWhispering) ||
+                                 attributes.whispering.value_or(wasWhispering);
             desired = whisper ? protocol::TalkStatus::Whispering : protocol::TalkStatus::Talking;
         }
         if (applyTalkTransition(*member, desired, now, patch)) {
@@ -748,8 +747,12 @@ void PluginState::onClientSelfVariableUpdate(std::uint64_t handler, int flag, co
         if (!parseInteger(newValue, parsed)) {
             return;
         }
-        const protocol::TalkStatus desired =
-            parsed != 0 ? protocol::TalkStatus::Talking : protocol::TalkStatus::Silent;
+        const auto selfId = static_cast<std::uint32_t>(member->clientId);
+        const bool whispering = parsed != 0 &&
+                                (member->talkStatus == protocol::TalkStatus::Whispering ||
+                                 sdk_.clientWhispering(handler, selfId).value_or(false));
+        const auto desired = mapTalkStatus(parsed != 0 ? STATUS_TALKING : STATUS_NOT_TALKING,
+                                           whispering);
         if (!applyTalkTransition(*member, desired, now, patch)) {
             return;
         }

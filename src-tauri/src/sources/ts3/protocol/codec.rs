@@ -1,8 +1,77 @@
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 
+use serde::{
+    de::{self, MapAccess, SeqAccess, Visitor},
+    Deserialize, Deserializer,
+};
 use serde_json::{Map, Value};
 
 use super::types::*;
+
+/// Value 的默认反序列化会覆盖重复键。Bridge 要求在所有嵌套层级拒绝它们。
+struct UniqueJson(Value);
+
+impl<'de> Deserialize<'de> for UniqueJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(UniqueJsonVisitor)
+    }
+}
+
+struct UniqueJsonVisitor;
+
+impl<'de> Visitor<'de> for UniqueJsonVisitor {
+    type Value = UniqueJson;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("没有重复对象键的 JSON 值")
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::Bool(value)))
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::from(value)))
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::from(value)))
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::from(value)))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::from(value)))
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::String(value)))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::Null))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+        let mut values = Vec::new();
+        while let Some(UniqueJson(value)) = entries.next_element()? {
+            values.push(value);
+        }
+        Ok(UniqueJson(Value::Array(values)))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+        let mut values = Map::new();
+        while let Some((key, UniqueJson(value))) = entries.next_entry()? {
+            if values.insert(key, value).is_some() {
+                return Err(de::Error::custom("JSON 对象包含重复键"));
+            }
+        }
+        Ok(UniqueJson(Value::Object(values)))
+    }
+}
 
 fn write_json_string(out: &mut String, value: &str) {
     out.push('"');
@@ -513,7 +582,8 @@ fn decode_snapshot_payload_value(value: &Value) -> Result<SnapshotPayload, Proto
 }
 
 pub(crate) fn parse_snapshot_payload(text: &str) -> Result<SnapshotPayload, ProtocolError> {
-    let value: Value = serde_json::from_str(text).map_err(|_| ProtocolError::InvalidSnapshot)?;
+    let UniqueJson(value) =
+        serde_json::from_str(text).map_err(|_| ProtocolError::InvalidSnapshot)?;
     decode_snapshot_payload_value(&value).map_err(|_| ProtocolError::InvalidSnapshot)
 }
 
@@ -626,7 +696,7 @@ fn decode_optional_bridge_session_id(object: &Map<String, Value>) -> Result<Stri
 }
 
 pub fn decode_frame_str(line: &str) -> Result<Message, ProtocolError> {
-    let value: Value = serde_json::from_str(line).map_err(|_| ProtocolError::MalformedJson)?;
+    let UniqueJson(value) = serde_json::from_str(line).map_err(|_| ProtocolError::MalformedJson)?;
     let object = value.as_object().ok_or(ProtocolError::NotObject)?;
 
     let version = field(object, "v")?;

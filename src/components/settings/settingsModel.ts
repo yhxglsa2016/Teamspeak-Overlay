@@ -240,7 +240,6 @@ function pickDataSourcePatch(patch: DataSourceConfigPatch): DataSourceConfigPatc
     result.defaultPreferred = patch.defaultPreferred;
   }
   if (patch.ts6Port !== undefined) result.ts6Port = patch.ts6Port;
-  if (patch.ts3BridgePort !== undefined) result.ts3BridgePort = patch.ts3BridgePort;
   return result;
 }
 

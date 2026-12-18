@@ -545,32 +545,55 @@ impl SourceArbiter {
         &mut self,
         status: Ts3Status,
         snapshot: VoiceSnapshot,
-        reset: Option<SessionResetTrigger>,
-        self_talk: Option<TalkStatus>,
+        reset: Option<ResyncReason>,
         now_ms: u64,
     ) -> Result<ArbiterOutcome, ArbiterError> {
         self.ensure_initialized(now_ms)?;
-        self.ts3_snapshot = Some(snapshot);
-        self.apply_update_in_place(&SourceStatusUpdate::Ts3(status));
-        let previous_session = self.session_id;
-        if reset.is_none() && self_talk.is_some_and(is_actual_talk) {
+        if reset.is_some() {
+            self.last_self_talk_ms.clear(DataSourceKind::Ts3);
+        }
+        let previous_self = self
+            .ts3_snapshot
+            .as_ref()
+            .and_then(|previous| previous.members.iter().find(|member| member.is_self));
+        let new_self_talk = snapshot.members.iter().any(|member| {
+            member.is_self
+                && is_actual_talk(member.talk_status)
+                && (reset.is_some()
+                    || previous_self.is_none_or(|old| {
+                        old.id != member.id
+                            || !is_actual_talk(old.talk_status)
+                            || member
+                                .talk_started_at_ms
+                                .zip(old.talk_started_at_ms)
+                                .is_some_and(|(new, previous)| new > previous)
+                    }))
+        });
+        if new_self_talk {
             self.last_self_talk_ms.record(DataSourceKind::Ts3, now_ms);
         }
-        let outcome = match reset {
-            Some(trigger) => self.notify_session_reset(DataSourceKind::Ts3, trigger, now_ms)?,
-            None => self.reconcile(now_ms)?,
-        };
+        self.ts3_snapshot = Some(snapshot);
+        self.ts3 = status;
+        let previous_session = self.session_id;
+        let outcome = self.reconcile(now_ms)?;
         if self.session_id == previous_session {
+            if let Some(reason) = reset.filter(|_| self.active_source == DataSourceKind::Ts3) {
+                return self.rebuild_active_session(DataSourceKind::Ts3, reason, now_ms);
+            }
             self.restore_ts3_snapshot(now_ms)?;
         }
-        if reset.is_some() && self_talk.is_some_and(is_actual_talk) {
-            self.last_self_talk_ms.record(DataSourceKind::Ts3, now_ms);
-            let after_talk = self.reconcile(now_ms)?;
-            if after_talk.session_id != outcome.session_id {
-                return Ok(after_talk);
-            }
-        }
         Ok(outcome)
+    }
+
+    pub(crate) fn mark_ts3_synchronizing(
+        &mut self,
+        status: Ts3Status,
+        now_ms: u64,
+    ) -> Result<ArbiterOutcome, ArbiterError> {
+        self.ensure_initialized(now_ms)?;
+        // 分片同步可能沿用原语音会话。缓存仅用于比较发言轮次，TS3 未就绪时不会参与仲裁。
+        self.ts3 = status;
+        self.reconcile(now_ms)
     }
 
     fn restore_ts3_snapshot(&mut self, now_ms: u64) -> Result<(), ArbiterError> {
@@ -867,6 +890,15 @@ impl SourceArbiter {
         if !force_active_reset {
             return self.reconcile(now_ms);
         }
+        self.rebuild_active_session(source, reason, now_ms)
+    }
+
+    fn rebuild_active_session(
+        &mut self,
+        source: DataSourceKind,
+        reason: ResyncReason,
+        now_ms: u64,
+    ) -> Result<ArbiterOutcome, ArbiterError> {
         let session = self
             .store
             .reset_session(SessionReset::Syncing(source), now_ms)?;

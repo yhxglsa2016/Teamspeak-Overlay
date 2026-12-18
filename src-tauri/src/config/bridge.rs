@@ -24,8 +24,8 @@ use thiserror::Error;
 use super::{AppConfig, ConfigError, ConfigStore};
 use crate::{
     security::{
-        generate_bridge_secret, protect_bridge_secret, unprotect_bridge_secret, BridgeSecret,
-        SecurityError,
+        generate_bridge_secret, protect_bridge_secret, unprotect_bridge_secret_for_repair,
+        BridgeSecret, SecurityError,
     },
     sources::ts3::{BridgeEvent, BridgeServer, BridgeServerConfig, BridgeServerError},
 };
@@ -463,22 +463,24 @@ fn prepare_derived_ini(path: &Path, port: u16) -> Result<BridgeSecret, BridgeCon
     match fs::read(path) {
         Ok(bytes) => {
             if let Ok(parsed) = parse_bridge_ini(&bytes) {
-                if let Ok(secret) = unprotect_bridge_secret(&parsed.token_dpapi) {
-                    if parsed.port == port {
+                if let Ok((secret, canonical)) =
+                    unprotect_bridge_secret_for_repair(&parsed.token_dpapi)
+                {
+                    if parsed.port == port && parsed.token_dpapi == canonical {
                         tighten_file_acl(path).map_err(|source| BridgeConfigError::Io {
                             operation: "收紧派生 INI 文件权限",
                             source,
                         })?;
                         return Ok(secret);
                     }
-                    let repaired = render_bridge_ini(port, &parsed.token_dpapi);
+                    let repaired = render_bridge_ini(port, &canonical);
                     write_bridge_ini(path, repaired.as_bytes()).map_err(|source| {
                         BridgeConfigError::Io {
-                            operation: "同步派生 INI 端口",
+                            operation: "规范化派生 INI",
                             source,
                         }
                     })?;
-                    tracing::info!(port, "TS3 Bridge 派生 INI 端口已同步为主配置");
+                    tracing::info!(port, "TS3 Bridge 派生 INI 已同步并规范化");
                     return Ok(secret);
                 }
             }
@@ -509,10 +511,10 @@ fn restore_original_ini(path: &Path, original: Option<&[u8]>) -> io::Result<()> 
 
 fn spawn_bridge_server(
     port: u16,
-    secret: &BridgeSecret,
+    secret: Arc<BridgeSecret>,
     sink: impl Fn(BridgeEvent) + Send + Sync + 'static,
 ) -> Result<BridgeServer, BridgeConfigError> {
-    let config = BridgeServerConfig::new(port, *secret.expose());
+    let config = BridgeServerConfig::new(port, secret);
     BridgeServer::spawn(config, sink).map_err(|error| match error {
         BridgeServerError::Bind(_) | BridgeServerError::ExclusiveAddr(_) => {
             BridgeConfigError::PortUnavailable
@@ -581,7 +583,7 @@ impl BridgeRuntime {
             .route
             .lock()
             .map_err(|_| BridgeConfigError::RuntimeUnavailable)?;
-        let (server, generation) = self.bind(port, &secret, &mut route)?;
+        let (server, generation) = self.bind(port, Arc::new(secret), &mut route)?;
         *self.active.get_mut() = Some(server);
         route.active_generation = Some(generation);
         (self.sink)(BridgeEvent::Listening { port });
@@ -591,7 +593,7 @@ impl BridgeRuntime {
     fn bind(
         &self,
         port: u16,
-        secret: &BridgeSecret,
+        secret: Arc<BridgeSecret>,
         route: &mut EventRoute,
     ) -> Result<(BridgeServer, u64), BridgeConfigError> {
         route.next_generation += 1;
@@ -691,7 +693,7 @@ impl BridgeRuntime {
         if route.closed {
             return Err(BridgeConfigError::RuntimeUnavailable);
         }
-        let (server, generation) = self.bind(port, &secret, &mut route)?;
+        let (server, generation) = self.bind(port, Arc::new(secret), &mut route)?;
         *candidate = Some(server);
 
         let mut next = current.config.clone();
@@ -723,6 +725,7 @@ impl BridgeRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::security::unprotect_bridge_secret;
     use crate::sources::ts3::protocol::{
         client_proof, decode_frame, encode_message, Auth, Hello, Message,
     };
@@ -1245,6 +1248,39 @@ mod tests {
         assert_eq!(repaired_secret.expose(), original_secret.expose());
         authenticate_port(port_b, &repaired_secret).await;
         assert_port_closed(port_a).await;
+        runtime.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_canonicalizes_legacy_base64_preserving_key(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TestDirectory::new()?;
+        let port = free_port_excluding(&[])?;
+        let ini_path = directory.path().join(TS3_BRIDGE_INI_FILE);
+        let secret = generate_bridge_secret()?;
+        let canonical = protect_bridge_secret(&secret)?;
+        assert!(canonical.ends_with('='), "当前测试 DPAPI 输出应包含填充");
+        let mut legacy = canonical.clone().into_bytes();
+        let last = canonical.trim_end_matches('=').len() - 1;
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let index = alphabet
+            .iter()
+            .position(|byte| *byte == legacy[last])
+            .unwrap();
+        legacy[last] = alphabet[index | 1];
+        let legacy = String::from_utf8(legacy)?;
+        assert_ne!(legacy, canonical);
+        assert!(unprotect_bridge_secret(&legacy).is_err());
+        fs::write(&ini_path, render_bridge_ini(port, &legacy))?;
+
+        let runtime =
+            BridgeRuntime::initialize_in(directory.path(), &config_with_bridge_port(port), |_| {})?;
+        assert_eq!(
+            fs::read_to_string(&ini_path)?,
+            render_bridge_ini(port, &canonical)
+        );
+        authenticate_port(port, &secret).await;
         runtime.shutdown().await;
         Ok(())
     }

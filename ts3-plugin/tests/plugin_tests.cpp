@@ -1123,6 +1123,108 @@ void testSdkFailureToleranceAndBoundaries() {
     boundary.checkMemory("边界值");
 }
 
+void testRequiredQueryRecovery() {
+    Harness harness;
+    configureStandardHandler(harness.fake);
+    auto& handler = harness.fake.handlers[7];
+    harness.fake.failChannelClientList = true;
+    harness.state.initialize();
+    auto invalidated = harness.state.tryNextEvent();
+    check(invalidated && invalidated->snapshot &&
+              invalidated->snapshot->syncState == protocol::SyncState::Invalidated,
+          "必需查询失败应发布 Invalidated");
+
+    harness.fake.failChannelClientList = false;
+    harness.state.onChannelSubscribeFinished(8);
+    check(!harness.state.tryNextEvent(), "非当前 Handler 不应触发恢复");
+    handler.status = STATUS_DISCONNECTED;
+    harness.state.onChannelSubscribeFinished(7);
+    check(!harness.state.isReady() && !harness.state.tryNextEvent(),
+          "未建立连接时订阅完成不能恢复，也不重复发布 Invalidated");
+    handler.status = STATUS_CONNECTION_ESTABLISHED;
+    harness.state.onChannelSubscribeFinished(7);
+    auto recovered = harness.state.tryNextEvent();
+    check(recovered && recovered->snapshot && harness.state.isReady() &&
+              recovered->snapshot->channelId == 100 && recovered->snapshot->members.size() == 3,
+          "订阅完成应恢复有效快照");
+
+    for (const bool movedByOther : {false, true}) {
+        harness.fake.failSelfClientId = true;
+        harness.state.onUpdateChannel(7, handler.clientChannels[5]);
+        invalidated = harness.state.tryNextEvent();
+        check(invalidated && invalidated->snapshot && !harness.state.isReady(),
+              "自身 ID 查询失败应使频道失效");
+        harness.fake.failSelfClientId = false;
+        harness.state.onClientMove(7, 2, 100, 200, RETAIN_VISIBILITY, nullptr);
+        check(!harness.state.tryNextEvent(), "未就绪时其他成员移动不能触发恢复");
+        const auto oldChannel = handler.clientChannels[5];
+        const auto newChannel = oldChannel == 100 ? 200u : 100u;
+        handler.clientChannels[5] = newChannel;
+        if (movedByOther) {
+            harness.state.onClientMoveMoved(7, 5, oldChannel, newChannel, RETAIN_VISIBILITY, nullptr);
+        } else {
+            harness.state.onClientMove(7, 5, oldChannel, newChannel, RETAIN_VISIBILITY, nullptr);
+        }
+        recovered = harness.state.tryNextEvent();
+        check(recovered && recovered->snapshot && harness.state.isReady() &&
+                  recovered->snapshot->channelId == newChannel &&
+                  memberById(*recovered->snapshot, 5).isSelf &&
+                  recovered->voiceSessionId == invalidated->voiceSessionId + 1 &&
+                  !harness.state.tryNextEvent(),
+              "自身移动应静默恢复目标频道并开启新会话");
+    }
+    harness.checkMemory("必需查询恢复");
+}
+
+void testSelfWhisperCallbackOrder() {
+    for (const bool selfVariableFirst : {false, true}) {
+        for (const bool outgoing : {false, true}) {
+            Harness harness;
+            configureStandardHandler(harness.fake);
+            harness.state.initialize();
+            harness.clearEvents();
+            auto& self = harness.fake.handlers[7].clients[5];
+            self.talking = 1;
+            self.whispering = outgoing ? 1 : 0;
+            self.receivingWhisper = outgoing ? 0 : 1;
+            const auto talk = [&]() {
+                harness.state.onTalkStatusChange(7, STATUS_TALKING, self.receivingWhisper, 5);
+            };
+            const auto flag = [&]() {
+                harness.state.onClientSelfVariableUpdate(7, CLIENT_FLAG_TALKING, "0", "1");
+            };
+            if (selfVariableFirst) {
+                flag();
+                talk();
+            } else {
+                talk();
+                // 属性回调可先于 SDK 耳语查询结果更新。
+                self.whispering = 0;
+                self.receivingWhisper = 0;
+                flag();
+                harness.state.onUpdateClient(7, 5);
+                self.whispering = outgoing ? 1 : 0;
+                self.receivingWhisper = outgoing ? 0 : 1;
+            }
+            const auto deltas = harness.deltaEvents();
+            check(deltas.size() == 1 && deltas.front().delta->talkStatus ==
+                                            protocol::TalkStatus::Whispering,
+                  "两类回调先后顺序均应只产生一次耳语开始增量");
+            ++harness.now;
+            harness.state.onChannelSubscribeFinished(7);
+            const auto snapshot = harness.state.snapshot();
+            const auto& member = memberById(snapshot, 5);
+            check(member.talkStatus == protocol::TalkStatus::Whispering &&
+                      member.talkStartedAtMs == harness.now - 1,
+                  "重拍快照应保留本轮耳语状态与开始时间");
+            harness.state.onClientSelfVariableUpdate(7, CLIENT_FLAG_TALKING, "1", "0");
+            check(memberById(harness.state.snapshot(), 5).talkStatus ==
+                      protocol::TalkStatus::Silent,
+                  "本人停止发言应清除耳语状态");
+        }
+    }
+}
+
 void testQueueOverflowAndRequestedResync() {
     Harness harness(2);
     configureStandardHandler(harness.fake);
@@ -1344,6 +1446,12 @@ void testExportedCallbacksAndExceptionGuard() {
               !runtime.state().tryNextEvent(),
           "SDK 采集异常后的新会话应只提供无效快照");
 
+    ts3plugin_onChannelSubscribeFinishedEvent(7);
+    const auto recovered = runtime.state().tryNextEvent();
+    check(recovered && recovered->snapshot && runtime.state().isReady() &&
+              recovered->snapshot->channelId == 100,
+          "SDK 恢复后，导出的订阅完成回调应发布有效快照");
+
     fake.throwOnCurrentHandler = true;
     check(ts3plugin_init() == 1, "查询当前 Handler 抛出异常时初始化应返回失败码 1");
     fake.throwOnCurrentHandler = false;
@@ -1372,6 +1480,8 @@ int main() {
         &testConnectionStatusAndServerStop,
         &testServerTabSwitchAndIgnoreNonCurrent,
         &testSdkFailureToleranceAndBoundaries,
+        &testRequiredQueryRecovery,
+        &testSelfWhisperCallbackOrder,
         &testQueueOverflowAndRequestedResync,
         &testQueueSnapshotIsolation,
         &testExportedCallbacksAndExceptionGuard,

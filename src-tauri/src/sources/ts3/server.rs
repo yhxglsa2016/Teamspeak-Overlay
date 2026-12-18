@@ -20,16 +20,19 @@ use tokio::{
     time::Instant,
 };
 
+use crate::security::BridgeSecret;
+
 use super::{
     auth::auth_err,
     protocol::{encode_message, AuthErrorCode, FrameDecoder, Message, Ping},
-    session::{BridgeEvent, BridgeSession},
+    session::{BridgeEvent, BridgeSession, SessionOutcome},
 };
 
 pub const DEFAULT_BRIDGE_PORT: u16 = 23_579;
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_SNAPSHOT_CHUNK_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const SERVER_ABORT_JOIN_TIMEOUT: Duration = Duration::from_millis(100);
@@ -42,21 +45,23 @@ type EventSink = Arc<dyn Fn(BridgeEvent) + Send + Sync>;
 #[derive(Clone)]
 pub struct BridgeServerConfig {
     pub port: u16,
-    pub token: [u8; 32],
+    token: Arc<BridgeSecret>,
     pub handshake_timeout: Duration,
     pub heartbeat_interval: Duration,
     pub idle_timeout: Duration,
+    snapshot_chunk_timeout: Duration,
 }
 
 impl BridgeServerConfig {
-    /// 使用生产默认超时（5s 握手 / 5s 心跳 / 15s 无帧）创建配置。
-    pub fn new(port: u16, token: [u8; 32]) -> Self {
+    /// 使用生产默认超时（5s 握手、5s 心跳、15s 无帧、5s 完成分片）创建配置。
+    pub fn new(port: u16, token: Arc<BridgeSecret>) -> Self {
         Self {
             port,
             token,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            snapshot_chunk_timeout: DEFAULT_SNAPSHOT_CHUNK_TIMEOUT,
         }
     }
 
@@ -83,6 +88,7 @@ impl fmt::Debug for BridgeServerConfig {
             .field("handshake_timeout", &self.handshake_timeout)
             .field("heartbeat_interval", &self.heartbeat_interval)
             .field("idle_timeout", &self.idle_timeout)
+            .field("snapshot_chunk_timeout", &self.snapshot_chunk_timeout)
             .finish()
     }
 }
@@ -106,6 +112,7 @@ struct TaskConfig {
     handshake_timeout: Duration,
     heartbeat_interval: Duration,
     idle_timeout: Duration,
+    snapshot_chunk_timeout: Duration,
 }
 
 /// 正在运行的 TS3 可信 Bridge Server 句柄。
@@ -124,6 +131,7 @@ impl BridgeServer {
         if config.handshake_timeout.is_zero()
             || config.heartbeat_interval.is_zero()
             || config.idle_timeout.is_zero()
+            || config.snapshot_chunk_timeout.is_zero()
         {
             return Err(BridgeServerError::InvalidTimeout);
         }
@@ -134,11 +142,12 @@ impl BridgeServer {
             .local_addr()
             .map_err(BridgeServerError::LocalAddr)?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let token = Arc::new(config.token);
+        let token = config.token;
         let task_config = TaskConfig {
             handshake_timeout: config.handshake_timeout,
             heartbeat_interval: config.heartbeat_interval,
             idle_timeout: config.idle_timeout,
+            snapshot_chunk_timeout: config.snapshot_chunk_timeout,
         };
         let sink: EventSink = Arc::new(sink);
         let active_slot = Arc::new(AtomicBool::new(false));
@@ -246,7 +255,7 @@ async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
 
 async fn run_server(
     listener: TcpListener,
-    token: Arc<[u8; 32]>,
+    token: Arc<BridgeSecret>,
     config: TaskConfig,
     sink: EventSink,
     active_slot: Arc<AtomicBool>,
@@ -331,7 +340,7 @@ impl Drop for PendingHandshake {
 
 async fn handle_connection(
     mut stream: TcpStream,
-    token: Arc<[u8; 32]>,
+    token: Arc<BridgeSecret>,
     config: TaskConfig,
     sink: EventSink,
     active_slot: Arc<AtomicBool>,
@@ -339,7 +348,7 @@ async fn handle_connection(
 ) {
     sink(BridgeEvent::HandshakeStarted);
     let mut pending = Some(PendingHandshake(Arc::clone(&sink)));
-    let mut session = BridgeSession::new(token, active_slot);
+    let mut session = BridgeSession::new(token, active_slot, config.snapshot_chunk_timeout);
     let mut decoder = FrameDecoder::default();
     let mut read_buffer = [0u8; 8192];
     let handshake_deadline = Instant::now() + config.handshake_timeout;
@@ -350,12 +359,15 @@ async fn handle_connection(
         if *shutdown_rx.borrow() {
             break;
         }
-        let deadline = if session.is_authenticated() {
+        let mut deadline = if session.is_authenticated() {
             let idle_deadline = last_received + config.idle_timeout;
             next_ping.min(idle_deadline)
         } else {
             handshake_deadline
         };
+        if let Some(chunk_deadline) = session.chunk_deadline() {
+            deadline = deadline.min(chunk_deadline);
+        }
 
         tokio::select! {
             _ = wait_for_shutdown(shutdown_rx) => break,
@@ -374,33 +386,19 @@ async fn handle_connection(
                             }
                         };
                         for message in messages {
-                            let was_authenticated = session.is_authenticated();
-                            let outcome = session.handle_message(message);
-                            let mut write_failed = false;
-                            for response in outcome.responses {
-                                if let Err(error) = write_message(&mut stream, &response).await {
-                                    tracing::debug!(error = %error, "向 TS3 Bridge 插件发送响应失败");
-                                    write_failed = true;
-                                    break;
-                                }
+                            if !deliver_outcome(&mut stream, &sink, session.expire_chunks()).await {
+                                break 'connection;
                             }
-                            if !write_failed {
-                                if !was_authenticated && session.is_authenticated() {
-                                    let now = Instant::now();
-                                    last_received = now;
-                                    next_ping = now + config.heartbeat_interval;
-                                } else if was_authenticated {
-                                    last_received = Instant::now();
-                                }
-                                for event in outcome.events {
-                                    sink(event);
-                                }
-                                if session.is_authenticated() {
+                            let was_authenticated = session.is_authenticated();
+                            if !deliver_outcome(&mut stream, &sink, session.handle_message(message)).await {
+                                break 'connection;
+                            }
+                            if session.is_authenticated() {
+                                last_received = Instant::now();
+                                if !was_authenticated {
+                                    next_ping = last_received + config.heartbeat_interval;
                                     drop(pending.take());
                                 }
-                            }
-                            if write_failed || outcome.close {
-                                break 'connection;
                             }
                         }
                     }
@@ -428,6 +426,9 @@ async fn handle_connection(
                         tracing::info!("TS3 Bridge 插件长时间无数据帧，主动断开连接");
                         break;
                     }
+                    if !deliver_outcome(&mut stream, &sink, session.expire_chunks()).await {
+                        break;
+                    }
                     if now >= next_ping {
                         let ping = Message::Ping(Ping { ts_ms: unix_ms() });
                         if let Err(error) = write_message(&mut stream, &ping).await {
@@ -449,6 +450,23 @@ async fn handle_connection(
     let _ = stream.shutdown().await;
     drop(session);
     tracing::debug!("TS3 Bridge 插件连接资源已清理");
+}
+
+async fn deliver_outcome(
+    stream: &mut TcpStream,
+    sink: &EventSink,
+    outcome: SessionOutcome,
+) -> bool {
+    for response in outcome.responses {
+        if let Err(error) = write_message(stream, &response).await {
+            tracing::debug!(error = %error, "向 TS3 Bridge 插件发送响应失败");
+            return false;
+        }
+    }
+    for event in outcome.events {
+        sink(event);
+    }
+    !outcome.close
 }
 
 async fn write_message(stream: &mut TcpStream, message: &Message) -> io::Result<()> {
@@ -496,8 +514,12 @@ mod tests {
     const TEST_TOKEN: [u8; 32] = [0x42; 32];
     const CLIENT_NONCE: &str = "00112233445566778899aabbccddeeff";
 
+    fn test_secret() -> Arc<BridgeSecret> {
+        Arc::new(BridgeSecret::from_bytes(TEST_TOKEN))
+    }
+
     fn test_config() -> BridgeServerConfig {
-        BridgeServerConfig::new(0, TEST_TOKEN).with_timeouts(
+        BridgeServerConfig::new(0, test_secret()).with_timeouts(
             Duration::from_secs(1),
             Duration::from_secs(5),
             Duration::from_secs(15),
@@ -772,7 +794,10 @@ mod tests {
 
     #[test]
     fn config_defaults_match_protocol_and_debug_redacts_token() {
-        let config = BridgeServerConfig::new(DEFAULT_BRIDGE_PORT, [0xab; 32]);
+        let config = BridgeServerConfig::new(
+            DEFAULT_BRIDGE_PORT,
+            Arc::new(BridgeSecret::from_bytes([0xab; 32])),
+        );
         assert_eq!(config.handshake_timeout, Duration::from_secs(5));
         assert_eq!(config.heartbeat_interval, Duration::from_secs(5));
         assert_eq!(config.idle_timeout, Duration::from_secs(15));
@@ -848,7 +873,7 @@ mod tests {
 
     #[tokio::test]
     async fn handshake_timeout_sends_timeout_auth_err_and_disconnects() {
-        let config = BridgeServerConfig::new(0, TEST_TOKEN).with_timeouts(
+        let config = BridgeServerConfig::new(0, test_secret()).with_timeouts(
             Duration::from_millis(400),
             Duration::from_secs(5),
             Duration::from_secs(5),
@@ -1118,6 +1143,178 @@ mod tests {
         server.shutdown().await;
     }
 
+    async fn start_incomplete_snapshot(client: &mut TestClient, bridge_id: &str) {
+        client
+            .send_message(&snapshot_message(bridge_id, 7, 1, "initial"))
+            .await
+            .unwrap();
+        client
+            .send_message(&Message::SnapshotChunk(SnapshotChunk {
+                header: DataFrameHeader {
+                    bridge_session_id: bridge_id.into(),
+                    voice_session_id: 7,
+                    seq: 2,
+                },
+                chunk_index: 0,
+                total_chunks: 2,
+                data: "{".into(),
+            }))
+            .await
+            .unwrap();
+    }
+
+    fn assert_server_resync(message: Message, bridge_id: &str) {
+        let Message::ResyncReq(request) = message else {
+            panic!("期望 resync_req，收到 {message:?}");
+        };
+        assert_eq!(request.bridge_session_id, bridge_id);
+        assert_eq!(request.reason, ResyncReason::ServerRequest);
+    }
+
+    async fn assert_snapshot_recovery(
+        client: &mut TestClient,
+        events: &Arc<StdMutex<Vec<BridgeEvent>>>,
+        bridge_id: &str,
+        recovery_seq: u64,
+    ) {
+        client
+            .send_message(&snapshot_message(bridge_id, 7, recovery_seq, "recovered"))
+            .await
+            .unwrap();
+        client
+            .send_message(&delta_message(bridge_id, 7, recovery_seq + 1, 1001))
+            .await
+            .unwrap();
+        let current = wait_for_events(events, |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, BridgeEvent::Delta { .. }))
+        })
+        .await;
+        let snapshots: Vec<_> = current
+            .iter()
+            .filter_map(|event| match event {
+                BridgeEvent::Snapshot { payload, .. } => Some(payload),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            snapshots,
+            [&sample_payload("initial"), &sample_payload("recovered")]
+        );
+        assert_eq!(
+            current
+                .iter()
+                .filter(|event| matches!(event, BridgeEvent::Delta { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_chunk_deadline_expires_despite_live_heartbeats() {
+        let mut config = test_config();
+        config.snapshot_chunk_timeout = Duration::from_millis(220);
+        let (server, addr, events) = spawn_server_with(config);
+        let mut client = TestClient::connect(addr).await;
+        let auth = client.authenticate(&TEST_TOKEN, "1.0.0").await;
+        start_incomplete_snapshot(&mut client, &auth.bridge_session_id).await;
+
+        timeout(Duration::from_secs(2), async {
+            let mut heartbeats = 0;
+            loop {
+                client
+                    .send_message(&Message::Ping(Ping { ts_ms: heartbeats }))
+                    .await
+                    .unwrap();
+                match client.expect_message(Duration::from_secs(1)).await {
+                    Message::Pong(pong) => {
+                        assert_eq!(pong.ts_ms, heartbeats);
+                        heartbeats += 1;
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    request => {
+                        assert!(heartbeats > 0);
+                        assert_server_resync(request, &auth.bridge_session_id);
+                        // 请求可能先于本轮心跳的回复抵达。
+                        assert_eq!(
+                            client.expect_message(Duration::from_secs(1)).await,
+                            Message::Pong(Pong { ts_ms: heartbeats })
+                        );
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("持续心跳时分片期限仍应触发");
+        assert_snapshot_recovery(&mut client, &events, &auth.bridge_session_id, 3).await;
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn delta_interrupts_snapshot_chunks_and_requests_only_one_recovery() {
+        let (server, addr, events) = spawn_default_server();
+        let mut client = TestClient::connect(addr).await;
+        let auth = client.authenticate(&TEST_TOKEN, "1.0.0").await;
+        let bridge_id = &auth.bridge_session_id;
+        start_incomplete_snapshot(&mut client, bridge_id).await;
+        client
+            .send_message(&delta_message(bridge_id, 7, 3, 1001))
+            .await
+            .unwrap();
+        assert_server_resync(
+            client.expect_message(Duration::from_secs(1)).await,
+            bridge_id,
+        );
+        client
+            .send_message(&Message::SnapshotChunk(SnapshotChunk {
+                header: DataFrameHeader {
+                    bridge_session_id: bridge_id.clone(),
+                    voice_session_id: 7,
+                    seq: 4,
+                },
+                chunk_index: 1,
+                total_chunks: 2,
+                data: "}".into(),
+            }))
+            .await
+            .unwrap();
+        client
+            .send_message(&delta_message(bridge_id, 7, 5, 1001))
+            .await
+            .unwrap();
+        client
+            .send_message(&Message::Ping(Ping { ts_ms: 19 }))
+            .await
+            .unwrap();
+        assert_eq!(
+            client.expect_message(Duration::from_secs(1)).await,
+            Message::Pong(Pong { ts_ms: 19 })
+        );
+        assert_snapshot_recovery(&mut client, &events, bridge_id, 6).await;
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn whole_snapshot_replaces_pending_chunks_without_resync_request() {
+        let (server, addr, events) = spawn_default_server();
+        let mut client = TestClient::connect(addr).await;
+        let auth = client.authenticate(&TEST_TOKEN, "1.0.0").await;
+        let bridge_id = &auth.bridge_session_id;
+        start_incomplete_snapshot(&mut client, bridge_id).await;
+        assert_snapshot_recovery(&mut client, &events, bridge_id, 3).await;
+        client
+            .send_message(&Message::Ping(Ping { ts_ms: 21 }))
+            .await
+            .unwrap();
+        assert_eq!(
+            client.expect_message(Duration::from_secs(1)).await,
+            Message::Pong(Pong { ts_ms: 21 })
+        );
+        server.shutdown().await;
+    }
+
     #[tokio::test]
     async fn oversized_snapshot_chunks_are_rejected_and_resync_recovers() {
         let (server, addr, events) = spawn_default_server();
@@ -1182,7 +1379,7 @@ mod tests {
 
     #[tokio::test]
     async fn heartbeat_ping_pong_keepalive_and_idle_timeout() {
-        let config = BridgeServerConfig::new(0, TEST_TOKEN).with_timeouts(
+        let config = BridgeServerConfig::new(0, test_secret()).with_timeouts(
             Duration::from_secs(1),
             Duration::from_millis(50),
             Duration::from_millis(500),
@@ -1387,12 +1584,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn listener_and_connections_share_one_secret_owner_until_shutdown() {
+        let token = test_secret();
+        let owner = Arc::downgrade(&token);
+        let config = BridgeServerConfig::new(0, token);
+        assert!(Arc::ptr_eq(&config.clone().token, &config.token));
+        let (server, addr, _) = spawn_server_with(config);
+        let mut client = TestClient::connect(addr).await;
+        let _auth = client.authenticate(&TEST_TOKEN, "1.0.0").await;
+        assert_eq!(owner.strong_count(), 2);
+        server.shutdown().await;
+        assert!(owner.upgrade().is_none());
+    }
+
+    #[tokio::test]
     async fn shutdown_releases_listener_and_allows_rebinding_same_port() {
         let (server, addr, _events) = spawn_default_server();
         let port = addr.port();
         server.shutdown().await;
 
-        let config = BridgeServerConfig::new(port, TEST_TOKEN).with_timeouts(
+        let config = BridgeServerConfig::new(port, test_secret()).with_timeouts(
             Duration::from_secs(1),
             Duration::from_secs(5),
             Duration::from_secs(15),
@@ -1426,7 +1637,7 @@ mod tests {
         assert_eq!(addr.ip(), Ipv4Addr::LOCALHOST);
 
         let second = BridgeServer::spawn(
-            BridgeServerConfig::new(addr.port(), [0x11; 32]).with_timeouts(
+            BridgeServerConfig::new(addr.port(), test_secret()).with_timeouts(
                 Duration::from_secs(1),
                 Duration::from_secs(5),
                 Duration::from_secs(15),

@@ -59,7 +59,6 @@ export interface DataSourceConfigPatch {
   mode?: DataSourceMode;
   defaultPreferred?: PreferredSource;
   ts6Port?: number;
-  ts3BridgePort?: number;
 }
 
 export interface VoiceOverlayConfigPatch {

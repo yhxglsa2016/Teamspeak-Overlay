@@ -135,8 +135,6 @@ pub struct DataSourcePatch {
     pub default_preferred: Option<PreferredSource>,
     #[serde(default)]
     pub ts6_port: Option<u16>,
-    #[serde(default)]
-    pub ts3_bridge_port: Option<u16>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -200,9 +198,6 @@ impl AppConfigPatch {
             }
             if let Some(ts6_port) = source.ts6_port {
                 config.data_source.ts6_port = ts6_port;
-            }
-            if let Some(ts3_bridge_port) = source.ts3_bridge_port {
-                config.data_source.ts3_bridge_port = ts3_bridge_port;
             }
         }
         if let Some(voice) = self.overlays.as_ref().and_then(|item| item.voice.as_ref()) {

@@ -263,7 +263,7 @@ fn base64_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn base64_decode(text: &str) -> Result<Vec<u8>, SecurityError> {
+fn base64_decode_legacy(text: &str) -> Result<Vec<u8>, SecurityError> {
     let bytes = text.as_bytes();
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return Err(SecurityError::UnprotectFailed);
@@ -296,6 +296,14 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, SecurityError> {
         if padding < 1 {
             decoded.push((triple & 0xff) as u8);
         }
+    }
+    Ok(decoded)
+}
+
+fn base64_decode(text: &str) -> Result<Vec<u8>, SecurityError> {
+    let decoded = base64_decode_legacy(text)?;
+    if base64_encode(&decoded) != text {
+        return Err(SecurityError::UnprotectFailed);
     }
     Ok(decoded)
 }
@@ -368,17 +376,53 @@ pub fn protect_bridge_secret(secret: &BridgeSecret) -> Result<String, SecurityEr
 /// Decode and decrypt `tokenDpapi`, verifying the recovered plaintext is exactly 32 bytes.
 pub fn unprotect_bridge_secret(token_dpapi: &str) -> Result<BridgeSecret, SecurityError> {
     let ciphertext = base64_decode(token_dpapi)?;
-    let mut plaintext = unprotect_bytes(&ciphertext)?;
+    unprotect_bridge_ciphertext(&ciphertext)
+}
+
+/// 启动修复路径保留可解密的历史密钥，同时返回规范编码用于原子重写 INI。
+pub(crate) fn unprotect_bridge_secret_for_repair(
+    token_dpapi: &str,
+) -> Result<(BridgeSecret, String), SecurityError> {
+    let ciphertext = base64_decode_legacy(token_dpapi)?;
+    let secret = unprotect_bridge_ciphertext(&ciphertext)?;
+    Ok((secret, base64_encode(&ciphertext)))
+}
+
+fn unprotect_bridge_ciphertext(ciphertext: &[u8]) -> Result<BridgeSecret, SecurityError> {
+    let mut plaintext = unprotect_bytes(ciphertext)?;
     if plaintext.len() != BRIDGE_SECRET_BYTES {
         secure_zero_slice(&mut plaintext);
         return Err(SecurityError::InvalidSecret);
     }
-    let mut bytes = [0u8; BRIDGE_SECRET_BYTES];
-    bytes.copy_from_slice(&plaintext);
+    let mut secret = BridgeSecret {
+        bytes: [0u8; BRIDGE_SECRET_BYTES],
+    };
+    secret.bytes.copy_from_slice(&plaintext);
     secure_zero_slice(&mut plaintext);
-    Ok(BridgeSecret { bytes })
+    Ok(secret)
 }
 
+#[cfg(test)]
+mod bridge_encoding_tests {
+    use super::*;
+
+    #[test]
+    fn strict_base64_rejects_noncanonical_padding_bits() {
+        for (canonical, legacy, decoded) in [
+            ("Zg==", "Zh==", b"f".as_slice()),
+            ("Zm8=", "Zm9=", b"fo".as_slice()),
+        ] {
+            assert_eq!(base64_decode(canonical).unwrap(), decoded);
+            assert!(base64_decode(legacy).is_err());
+            assert_eq!(base64_decode_legacy(legacy).unwrap(), decoded);
+        }
+        assert_eq!(base64_decode("Zm9v").unwrap(), b"foo");
+        for malformed in ["", "Zg", "=g==", "Zg==AAAA", "Zg=+", "Zg==\n"] {
+            assert!(base64_decode(malformed).is_err());
+            assert!(base64_decode_legacy(malformed).is_err());
+        }
+    }
+}
 /// Rust-owned persistent storage for the TS6 Remote Apps `apiKey`.
 #[derive(Clone, Debug)]
 pub struct Ts6ApiKeyStore {

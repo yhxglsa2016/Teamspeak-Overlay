@@ -8,6 +8,8 @@
 
 use std::sync::Arc;
 
+use crate::security::BridgeSecret;
+
 use super::protocol::{
     client_proof, server_proof, to_hex_lower, AuthErr, AuthErrorCode, Challenge, Message,
 };
@@ -41,12 +43,12 @@ enum HandshakeState {
 
 /// 单个连接的服务端握手状态机，未认证前仅接受 `hello` 与 `auth`。
 pub(crate) struct ServerHandshake {
-    token: Arc<[u8; 32]>,
+    token: Arc<BridgeSecret>,
     state: HandshakeState,
 }
 
 impl ServerHandshake {
-    pub(crate) fn new(token: Arc<[u8; 32]>) -> Self {
+    pub(crate) fn new(token: Arc<BridgeSecret>) -> Self {
         Self {
             token,
             state: HandshakeState::AwaitHello,
@@ -93,7 +95,7 @@ impl ServerHandshake {
                 "无法生成服务端随机数",
             ));
         };
-        let proof = server_proof(&self.token[..], &hello.client_nonce, &server_nonce);
+        let proof = server_proof(self.token.expose(), &hello.client_nonce, &server_nonce);
         self.state = HandshakeState::AwaitAuth {
             client_nonce: hello.client_nonce,
             server_nonce: server_nonce.clone(),
@@ -125,7 +127,7 @@ impl ServerHandshake {
             ));
         };
         if !verify_client_proof(
-            &self.token[..],
+            self.token.expose(),
             &client_nonce,
             &server_nonce,
             &auth.client_proof,
@@ -321,8 +323,32 @@ mod tests {
     }
 
     #[test]
+    fn authentication_proofs_are_redacted_in_nested_debug_output() {
+        let server_proof = "ab".repeat(32);
+        let client_proof = "cd".repeat(32);
+        let challenge = Challenge {
+            server_nonce: "0".repeat(32),
+            server_proof: server_proof.clone(),
+        };
+        let auth = Auth {
+            client_proof: client_proof.clone(),
+        };
+        for debug in [
+            format!("{challenge:?}"),
+            format!("{auth:?}"),
+            format!("{:?}", Message::Challenge(challenge.clone())),
+            format!("{:#?}", Message::Auth(auth)),
+            format!("{:?}", HandshakeStep::Challenge(challenge)),
+        ] {
+            assert!(debug.contains("[REDACTED]"));
+            assert!(!debug.contains(&server_proof));
+            assert!(!debug.contains(&client_proof));
+        }
+    }
+
+    #[test]
     fn handshake_state_machine_rejects_unexpected_messages_and_bad_proofs() {
-        let token = Arc::new([0x3cu8; 32]);
+        let token = Arc::new(BridgeSecret::from_bytes([0x3c; 32]));
         let client_nonce = "00112233445566778899aabbccddeeff";
 
         let mut handshake = ServerHandshake::new(Arc::clone(&token));
@@ -355,7 +381,7 @@ mod tests {
             other => panic!("合法 hello 应返回 challenge: {other:?}"),
         };
         assert!(verify_server_proof(
-            &token[..],
+            token.expose(),
             client_nonce,
             &challenge.server_nonce,
             &challenge.server_proof
@@ -369,7 +395,7 @@ mod tests {
         tampered_proof.pop();
         tampered_proof.push(replacement);
         assert!(!verify_server_proof(
-            &token[..],
+            token.expose(),
             client_nonce,
             &challenge.server_nonce,
             &tampered_proof
@@ -390,7 +416,7 @@ mod tests {
             HandshakeStep::Challenge(challenge) => challenge,
             other => panic!("合法 hello 应返回 challenge: {other:?}"),
         };
-        let proof = client_proof(&token[..], client_nonce, &challenge.server_nonce);
+        let proof = client_proof(token.expose(), client_nonce, &challenge.server_nonce);
         let encoded_auth = encode_auth_line(&proof);
         let decoded = decode_frame_str(&encoded_auth).expect("auth 消息应可解码");
         match handshake.process(decoded) {
