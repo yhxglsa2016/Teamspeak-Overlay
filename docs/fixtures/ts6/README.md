@@ -6,7 +6,7 @@
 | --- | --- |
 | `smoke/already-joined.json` | 人工构造的已有连接初始快照 |
 | `smoke/join-later.ndjson` | 人工构造的空连接认证与后入服事件 |
-| `capture/t601-join-later-and-states.ndjson` | TS6 6.0.0 后入服与已有密钥重连实机样本（待新版白名单重采替换） |
+| `capture/t601-t604-join-later-and-dual-server.ndjson` | TS6 6.0.0 新版白名单实机样本：覆盖 T601 后入服（`status 1→4` 与 `info.clientId`）、T604 双服务器并发与 Tab 切换、T602 重连快照（`connections[].status === 4`） |
 | `capture/t602-already-joined-and-deny.ndjson` | TS6 6.0.0 拒绝授权 `close(1006)` 与已在服 `auth` 快照实机样本 |
 | `capture/t602-full-states-and-recording.ndjson` | TS6 6.0.0 完整 9 步状态流（含 `isRecording`、`talkStatusChanged`、`inputMuted`/`outputMuted`/`away`）实机样本 |
 
@@ -20,3 +20,4 @@ NDJSON 首行为元数据，后续每行一条按 `seq` 排序的记录。JSON �
 | --- | --- |
 | 2026-12-18 | 建立 TS6 脱敏样本目录约定与离线冒烟样本。 |
 | 2026-12-18 | 将 3 份 TS6 6.0.0 实机脱敏样本统一归档至 `capture/` 并同步目录索引。 |
+| 2026-12-18 | 替换为新版白名单实机样本 `capture/t601-t604-join-later-and-dual-server.ndjson`（覆盖 T601/T602/T604）。 |
