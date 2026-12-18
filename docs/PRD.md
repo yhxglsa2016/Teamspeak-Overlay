@@ -30,9 +30,9 @@
 | :--- | :--- | :--- |
 | **系统平台** | Windows 10/11 x64（`NSIS` 安装包 + WebView2 Runtime 引导检查） | macOS / Linux |
 | **游戏兼容范围** | 窗口化（正式支持）、无边框全屏（正式支持 + 事件驱动置顶恢复） | 独占全屏不保证可见；安全桌面/UAC 不支持；永不做进程注入或图形 Hook |
-| **TS6 接入** | 官方 Remote Apps WebSocket API（9 态认证状态机、DPAPI 密钥保护、双初始化路径） | 多服务器 Tab 同屏切换提示 |
-| **TS3 接入** | 自制 C++17 插件（SDK API 26, MSVC x64 `/MT`）+ 可信 TCP Bridge + `.ts3_plugin` 打包 | 自动更新检查 |
-| **悬浮窗 1（语音）** | 频道全员常驻、说话高亮/沉默暗淡、>N 人席位选择与行位分离折叠、进出动态条 | 拉取/缓存 TS 用户真实头像（v1.0 数据模型预留字段） |
+| **TS6 接入** | 官方 Remote Apps WebSocket API（9 态认证状态机、DPAPI 密钥保护、双初始化路径） | 多服务器同屏上下展示（复用多 `connectionId` 并发缓存，见 §9 后续演进计划） |
+| **TS3 接入** | 自制 C++17 插件（SDK API 26, MSVC x64 `/MT`）+ 可信 TCP Bridge + `.ts3_plugin` 打包 | 多服务器 Handler 并发采集与同屏上下展示（见 §9 后续演进计划）；自动更新检查 |
+| **悬浮窗 1（语音）** | 频道全员常驻、说话高亮/沉默暗淡、>N 人席位选择与行位分离折叠、进出动态条 | 拉取/缓存 TS 用户真实头像（v1.0 数据模型预留字段）；多服务器同屏上下分组展示模式 |
 | **悬浮窗 2（歌词）** | 多悬浮窗管理框架、配置 Schema 预留（v1.0 不创建窗口、不监听端口） | 歌词悬浮窗 UI 渲染、机器人接入协议定型与实现 |
 | **设置与调试** | 连接管理、样式与行为配置、单实例锁、托盘控制、开机自启、**内置 Mock（含固定剧本）** | 主题预设导入导出、多语言 i18n |
 
@@ -507,6 +507,25 @@ export interface ChannelActivityEvent {
 | **S03** | 人数在 `N` 与 `N+1` 间反复进出 | 过渡平稳，无列表整体剧烈跳动 |
 | **A01** | Mock 与真实语音源反复切换 | 清空旧会话与动态条，无残留与虚假进出提示 |
 
+### 后续演进计划（v1.1+ / v2.0，不阻塞 v1.0 M0~M4 交付）
+
+以下能力在 v1.0 稳定交付后分阶段迭代，并在当前架构中保持扩展兼容：
+
+1. **多服务器同屏上下展示悬浮窗（TS6 & TS3，规划版本：v1.1）**
+   - **产品目标**：当用户在 TS6 或 TS3 客户端同时连接多个服务器（或 TS6 与 TS3 同时在线）时，无需依赖客户端 Tab 切换，直接在悬浮窗内**上下纵向同时展示**各服务器的当前频道成员列表与发言状态（尤其解决 TS6 6.0.0 点击左侧服务器 Tab 不推送切换事件的体验痛点）。
+   - **展示与交互形态**：
+     - 设置页「语音悬浮窗」新增「多服务器同屏展示」开关（默认关闭以保持 v1.0 单活跃服务器极简低遮挡体验；开启后可配置最多同时展示的服务器分组数与全局/每组最大可见人数上限）。
+     - 悬浮窗内按服务器分组上下堆叠：每组顶部提供极简服务器标头（服务器名称 + 来源标识 `TS6`/`TS3` + 当前麦克风活跃服务器标记），组内完整复用既有 `26px` FPS 独立胶囊、状态图标、说话亮环与动态席位稳定行位算法。
+     - 保持固定透明动态条槽位与零抖动原则：任一服务器断开时优雅移除对应分组，重连或新增服务器时按稳定顺序插入，不触发已有分组内成员行位乱跳。
+   - **数据源与协议扩展**：
+     - **TS6 侧**：直接复用已建好的多 `connectionId` 独立连接状态缓存（`Ts6Session.connections`），由单活跃连接视图扩展为可同时输出全部 `Ready` 连接的有序快照/增量集合。
+     - **TS3 侧**：在 M3 插件基础上扩展为枚举并监听全部 `STATUS_CONNECTION_ESTABLISHED` 状态的 `serverConnectionHandlerID`（而非仅当前选中 Handler），沿用既有本地可信 TCP Bridge 协议按 `connectionId` 严格隔离传输。
+     - **仲裁与会话隔离**：多服同屏模式下，`SourceArbiter` 支持聚合多连接集合下发至语音悬浮窗（开启 Mock 模拟预览时仍保持最高优先级临时接管，关闭后恢复全部在线服务器分组）；各连接依旧严格按 `(source, connectionId, sessionId)` 隔离，杜绝跨服 Client ID 复用串扰。
+2. **其他 v1.1+ / v2.0 规划项**
+   - 真实 TeamSpeak 用户头像拉取与本地缓存（复用 `ChannelMember.avatarHash` / `avatarUrl` 预留字段，零布局改动替换首字母头像）。
+   - 悬浮窗 2：语音机器人歌词悬浮窗（基于 §4.3 预留的 `OverlayRegistry` 与 `overlays.lyrics` 节点落地）。
+   - 主题预设导入/导出、多语言 i18n、自动更新检查与跨平台评估。
+
 ---
 
 ## 变更记录 (Changelog)
@@ -535,3 +554,4 @@ export interface ChannelActivityEvent {
 | 2026-12-18 | G2 修复批次 2 同步：修订 §3.3 路径 A 状态容错范围为显式区分 `Known/Redacted/Missing/Unknown`（真实运行态仅 `Known(Ready)` 活跃，离线回放仅 `Redacted` 回退且拒绝 `Missing/Unknown`）、保持 `connections[]` 原始顺序选择首个活跃连接、`status.code === 0` 且 `connections` 结构非法时产出 `IncompatiblePayload` 标记，并补充自身切频道清理全连接过期发言状态且不伪造 `last_talk_ended_at_ms`、他人 `newChannelId === 0` 离服彻底移除客户端缓存约定。 |
 | 2026-12-18 | G2 修复批次 3 同步：§3.2 补充 `ready=false` 清除 `last_self_talk_ms`、`next_recompute_deadline_ms`、原子 `apply_data_source_config` 与零轮询 `ArbiterDeadlineTimer` 到期重算约定；§3.3 补充 `repair` 单飞防重/`AwaitingApproval` 拒重/真实清钥 `oneshot` 回执、`Rejected` 切端口状态保持、`Incompatible` 运行时推进与非活动源自身发言抢占上报；§6.1 补充 `ConfigStore` 单调 `revision` 与 `ConfigSyncCoordinator` 乱序防护及全子系统聚合同步；§6.2 补充 `AwaitingApproval` 禁重、`ts6.ready` 按 `activeSource` 区分文案与 Mock `task_generation` 过期回调防护。 |
 | 2026-12-18 | G2 实机双服修复同步：§3.3 补充双服务器并发在线时，自身在非当前已就绪连接上切换频道、激活麦克风或开口发言即自动切回该连接并静默重置快照，同时保持其他成员后台事件不抢占当前服务器。 |
+| 2026-12-18 | 后续演进规划同步：在 §1.3 与 §9 末尾新增 v1.1「多服务器同屏上下展示悬浮窗（TS6 & TS3）」规划，明确上下分组堆叠形态、TS6 多 `connectionId` 与 TS3 多 Handler 并发采集、多源聚合与 Mock 接管边界。 |
