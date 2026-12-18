@@ -415,6 +415,8 @@ export interface ChannelActivityEvent {
   - TS6 `apiKey`（仅 Rust）与 Bridge 共享 `tokenDpapi`（Rust 加密、C++ 插件内存解密）均由 **Windows DPAPI（CurrentUser）** 保护，不进入前端 React 状态、不落明文到 `config.json` 或 `ts3_bridge.ini`、Debug 原始日志同样强制脱敏。
   - Tauri v2 Capabilities 与自定义 Command 均显式按窗口鉴权（校验 `window.label()`）：`overlay-voice` 仅允许只读拉取状态、保存自身拖拽坐标与触发自身锁定；配置修改/配对/托盘控制仅限 `main` 窗口调用。
 
+> M1-T1 启动骨架仅创建 `main` 与 `overlay-voice`。语音悬浮窗先隐藏创建并默认锁定，前端确认文档透明且已渲染占位内容后调用 `overlay_ready`，由 Rust 无激活显示。`main` 提供最小工程概览并可读取悬浮窗就绪状态。其余模块按里程碑接入。
+
 ### 6.2 设置界面与系统托盘
 - **设置页模块**：连接与数据源（TS6 状态与配对、TS3 状态/端口/插件安装指引、Mock 预览面板）、语音悬浮窗（显隐/锁定/重置位置、最大人数 `N`、动态条设置、外观与对齐）、扩展悬浮窗（v2.0 歌词占位卡片）、通用与系统（开机自启、关闭最小化到托盘、默认禁用的快捷键录制、结构化分级轮转日志与一键打开目录）。
 - **Mock 模拟预览**：支持**可重复的固定测试剧本**（如“12 人频道插话与进出剧本”）以及手动触发按钮（模拟 5 人/12 人、第 11 人说话、10 人同时说话、进出频道、闭麦/闭耳）。
@@ -487,3 +489,4 @@ export interface ChannelActivityEvent {
 | 2026-12-18 | M0 实机验收同步：修订 §3.3（TS6 6.0.0 `identifier` 纯字母与点约束、拒绝授权 `close(1006)` 行为、`currentConnectionId === 0` 回退规则及实测事件字段映射）与 §3.4.4（`package.ini` 统一作者 `yhxglsa2016` 与中文描述）。 |
 | 2026-12-18 | G0 终审修正：更正 §3.3 路径 B 实测事件顺序为 `channels → clientMoved → channelsSubscribed`，明确成员事件早于订阅完成且不可丢弃。 |
 | 2026-12-18 | G0 补采同步：补充 §3.3 `connectStatusChanged` 完整状态枚举（`0/1/2/3/4`）与 `info.clientId` 自身 ID 来源、`connections[].status === 4` 及双服务器并发 `connectionId` 隔离规则。 |
+| 2026-12-18 | §6.1 记录 M1-T1 的初始窗口、透明握手与最小工程概览。 |

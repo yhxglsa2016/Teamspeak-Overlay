@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "TeamSpeak Overlay M0",
+  "productName": "TeamSpeak Overlay",
   "version": "0.1.0",
-  "identifier": "org.teamspeak-overlay.window-poc",
+  "identifier": "io.github.yhxglsa.teamspeakoverlay",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -13,19 +13,17 @@
     "windows": [
       {
         "label": "main",
-        "title": "M0 窗口诊断",
-        "width": 580,
-        "height": 480,
-        "minWidth": 460,
-        "minHeight": 340,
+        "title": "TeamSpeak 悬浮窗设置",
+        "width": 860,
+        "height": 580,
+        "minWidth": 760,
+        "minHeight": 520,
         "center": true,
-        "visible": false,
-        "focus": false,
-        "backgroundColor": "#111720"
+        "backgroundColor": "#202020"
       },
       {
         "label": "overlay-voice",
-        "title": "M0 悬浮窗",
+        "title": "语音悬浮窗",
         "x": 24,
         "y": 24,
         "width": 184,
@@ -44,6 +42,7 @@
       }
     ],
     "security": {
+      "capabilities": ["main", "overlay-voice"],
       "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self'",
       "devCsp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:1420; style-src 'self' 'unsafe-inline'"
     }
@@ -52,6 +51,6 @@
     "active": false,
     "icon": ["icons/icon.ico"],
     "publisher": "yhxglsa2016",
-    "shortDescription": "Windows 透明悬浮窗最小验证工程"
+    "shortDescription": "适用于 Windows 的 TeamSpeak 语音状态悬浮窗"
   }
 }

@@ -1,0 +1,5 @@
+{
+  "identifier": "overlay-voice",
+  "windows": ["overlay-voice"],
+  "permissions": ["allow-overlay-ready"]
+}

@@ -17,8 +17,8 @@ use windows_sys::Win32::{
             FindWindowExW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
             GetWindowThreadProcessId, IsWindowVisible, LoadCursorW, PostMessageW, SetCursor,
             SetWindowLongPtrW, SetWindowPos, DEVICE_NOTIFY_WINDOW_HANDLE, EVENT_SYSTEM_FOREGROUND,
-            GWL_EXSTYLE, HTBORDER, HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, IDC_SIZEALL,
-            MA_NOACTIVATE, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, SPI_SETWORKAREA, SWP_FRAMECHANGED,
+            GWL_EXSTYLE, HTBORDER, HTCAPTION, HWND_TOPMOST, IDC_SIZEALL, MA_NOACTIVATE,
+            OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, SPI_SETWORKAREA, SWP_FRAMECHANGED,
             SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
             WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
             WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
@@ -58,7 +58,7 @@ struct Recoveries {
 }
 
 #[derive(Clone, Copy)]
-struct Probe {
+struct OverlayState {
     hwnd: HWND,
     foreground_hook: HWINEVENTHOOK,
     power_notification: HPOWERNOTIFY,
@@ -74,7 +74,7 @@ struct Probe {
 
 // Setup, synchronous Tauri commands and Win32 callbacks all run on the window's UI thread.
 thread_local! {
-    static PROBE: Cell<Option<Probe>> = const { Cell::new(None) };
+    static OVERLAY_STATE: Cell<Option<OverlayState>> = const { Cell::new(None) };
 }
 
 #[derive(Serialize)]
@@ -102,18 +102,18 @@ pub struct Snapshot {
     dpi: u32,
 }
 
-fn probe() -> Result<Probe> {
-    PROBE.get().ok_or_else(|| "悬浮窗不存在".into())
+fn probe() -> Result<OverlayState> {
+    OVERLAY_STATE.get().ok_or_else(|| "悬浮窗不存在".into())
 }
 
-fn update(change: impl FnOnce(&mut Probe)) {
-    if let Some(mut state) = PROBE.get() {
+fn update(change: impl FnOnce(&mut OverlayState)) {
+    if let Some(mut state) = OVERLAY_STATE.get() {
         change(&mut state);
-        PROBE.set(Some(state));
+        OVERLAY_STATE.set(Some(state));
     }
 }
 
-fn ready_probe() -> Result<Probe> {
+fn ready_probe() -> Result<OverlayState> {
     let state = probe()?;
     if state.ready {
         Ok(state)
@@ -126,7 +126,7 @@ fn context(operation: &str, error: io::Error) -> String {
     format!("{operation}失败：{error}")
 }
 
-pub fn initialize(hwnd: HWND) -> Result<()> {
+pub(crate) fn initialize(hwnd: HWND) -> Result<()> {
     // Only the app's own top-level HWND is subclassed or modified.
     if visible(hwnd) {
         return Err("悬浮窗须以隐藏状态创建".into());
@@ -164,7 +164,7 @@ pub fn initialize(hwnd: HWND) -> Result<()> {
             return Err(context("订阅系统休眠恢复", error));
         }
 
-        PROBE.set(Some(Probe {
+        OVERLAY_STATE.set(Some(OverlayState {
             hwnd,
             foreground_hook,
             power_notification,
@@ -203,15 +203,8 @@ fn disable_webview_input(hwnd: HWND) -> Result<()> {
     Ok(())
 }
 
-pub fn show_controls(hwnd: HWND) -> Result<()> {
-    position(
-        hwnd,
-        ptr::null_mut(),
-        0,
-        0,
-        STATIONARY | SWP_NOZORDER | SWP_SHOWWINDOW,
-    )
-    .map_err(|error| context("显示诊断窗口", error))
+pub fn is_ready() -> bool {
+    OVERLAY_STATE.get().is_some_and(|state| state.ready)
 }
 
 pub fn ready() -> Result<()> {
@@ -294,13 +287,6 @@ pub fn recover_manually() -> Result<()> {
     recover(state, Recovery::Manual).map_err(|error| context("恢复置顶", error))
 }
 
-pub fn simulate_style_loss() -> Result<()> {
-    let hwnd = ready_probe()?.hwnd;
-    position(hwnd, HWND_NOTOPMOST, 0, 0, STATIONARY)
-        .and_then(|()| write_ex_style(hwnd, ex_style(hwnd)? & !WS_EX_TOOLWINDOW))
-        .map_err(|error| context("模拟置顶及工具窗口样式丢失", error))
-}
-
 fn screen_point(lparam: LPARAM) -> POINT {
     POINT {
         x: lparam as i16 as i32,
@@ -359,7 +345,7 @@ fn end_drag(hwnd: HWND) {
     }
 }
 
-fn recover(state: Probe, reason: Recovery) -> io::Result<()> {
+fn recover(state: OverlayState, reason: Recovery) -> io::Result<()> {
     let show = matches!(reason, Recovery::Show);
     if !show && !visible(state.hwnd) {
         return Ok(());
@@ -400,7 +386,7 @@ unsafe extern "system" fn on_foreground(
     _: u32,
     _: u32,
 ) {
-    if let Some(state) = PROBE.get() {
+    if let Some(state) = OVERLAY_STATE.get() {
         if hook == state.foreground_hook && object == OBJID_WINDOW && child == 0 {
             // SAFETY: Queue work for the owning window; no work runs inside the event callback.
             unsafe { PostMessageW(state.hwnd, RESTORE_MESSAGE, 0, 0) };
@@ -416,7 +402,10 @@ unsafe extern "system" fn overlay_proc(
     subclass: usize,
     _: usize,
 ) -> LRESULT {
-    if let Some(state) = PROBE.get().filter(|state| state.ready && !state.locked) {
+    if let Some(state) = OVERLAY_STATE
+        .get()
+        .filter(|state| state.ready && !state.locked)
+    {
         match message {
             // Non-client hit targets bypass WebView2's click-to-focus path.
             WM_NCHITTEST => {
@@ -452,7 +441,7 @@ unsafe extern "system" fn overlay_proc(
             update(|state| state.activations = state.activations.saturating_add(1));
         }
         WM_NCDESTROY => {
-            if let Some(state) = PROBE.take() {
+            if let Some(state) = OVERLAY_STATE.take() {
                 // SAFETY: Subscriptions were installed on this thread for this HWND.
                 unsafe {
                     UnhookWinEvent(state.foreground_hook);
@@ -475,7 +464,7 @@ unsafe extern "system" fn overlay_proc(
         WM_POWERBROADCAST if wparam == PBT_APMRESUMEAUTOMATIC as usize => Some(Recovery::Resume),
         _ => None,
     };
-    if let (Some(reason), Some(state)) = (reason, PROBE.get()) {
+    if let (Some(reason), Some(state)) = (reason, OVERLAY_STATE.get()) {
         if state.ready && state.hwnd == hwnd {
             let _ = recover(state, reason);
         }
