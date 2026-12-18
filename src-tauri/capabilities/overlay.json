@@ -1,0 +1,10 @@
+{
+  "identifier": "overlay-poc",
+  "windows": ["overlay-voice"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-snapshot",
+    "allow-overlay-ready"
+  ]
+}

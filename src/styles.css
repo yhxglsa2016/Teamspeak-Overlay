@@ -1,0 +1,213 @@
+:root {
+  color-scheme: dark;
+  font: 14px/1.5 "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  color: #f0f4fa;
+  background: transparent;
+}
+
+body {
+  margin: 0;
+  background: transparent;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+button {
+  color: inherit;
+  font: inherit;
+}
+
+.overlay {
+  --accent-rgb: 34 197 94;
+  --ov-bg-alpha: 0.58;
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+  user-select: none;
+}
+
+.overlay--editing::before {
+  position: absolute;
+  inset: 5px;
+  border: 1.5px dashed rgb(var(--accent-rgb) / 90%);
+  border-radius: 9px;
+  background: rgb(var(--accent-rgb) / 6%);
+  pointer-events: none;
+  content: "";
+}
+
+.drag-handle {
+  position: absolute;
+  inset: 8px 8px auto;
+  height: 21px;
+  padding-inline: 8px;
+  border-radius: 5px;
+  background: #182b33;
+  font-size: 12px;
+}
+
+.capsule {
+  position: absolute;
+  top: 34px;
+  left: 10px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: max-content;
+  min-width: 104px;
+  max-width: 168px;
+  height: 26px;
+  padding: 0 8px 0 5px;
+  border: 1px solid rgb(var(--accent-rgb) / 35%);
+  border-radius: 9999px;
+  background: linear-gradient(
+    90deg,
+    rgb(var(--accent-rgb) / 22%),
+    rgb(12 15 20 / calc(var(--ov-bg-alpha) + 0.16))
+  );
+}
+
+.avatar {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: linear-gradient(140deg, #318b7a, #235967);
+  font-size: 10px;
+  box-shadow: 0 0 0 1.8px rgb(var(--accent-rgb)), 0 0 8px rgb(var(--accent-rgb) / 85%);
+}
+
+.nickname {
+  max-width: 110px;
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.control-document {
+  background: #111720;
+}
+
+.control {
+  padding: 20px;
+}
+
+.control h1,
+.control h2,
+.control p {
+  margin: 0;
+}
+
+.control h1 {
+  font-size: 22px;
+}
+
+.control h2 {
+  font-size: 15px;
+}
+
+.control header p,
+.result,
+.details dt {
+  color: #b7c3d1;
+}
+
+.panel {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid #2d3744;
+  border-radius: 10px;
+  background: #19212c;
+}
+
+.panel-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 9px;
+}
+
+.panel-heading strong {
+  color: #8ee6d1;
+  font-size: 13px;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.actions button {
+  padding: 4px 9px;
+  border: 1px solid #435061;
+  border-radius: 6px;
+  background: #253141;
+  cursor: pointer;
+}
+
+.actions .primary {
+  border-color: #538a82;
+  background: #224d49;
+}
+
+.actions button:not(:disabled):hover {
+  background: #375063;
+}
+
+.actions button:disabled {
+  opacity: 0.52;
+  cursor: default;
+}
+
+.control .result,
+.control [role="alert"] {
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.control [role="alert"] {
+  color: #ffb6ae;
+}
+
+.flags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 9px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.flags li {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #293342;
+  color: #c2ccda;
+  font-size: 11px;
+}
+
+.flags li[data-on="true"] {
+  background: #253e3c;
+  color: #a0e4d3;
+}
+
+.details {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  column-gap: 12px;
+  margin: 0;
+  font-size: 12px;
+}
+
+.details dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
