@@ -1,0 +1,1469 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>TeamSpeak Overlay — UI 方案对比与交互原型</title>
+<style>
+  :root {
+    --accent: #22c55e;
+    --accent-rgb: 34, 197, 94;
+    --whisper: #f59e0b;
+    --whisper-rgb: 245, 158, 11;
+    --danger: #ef4444;
+    --ov-bg-alpha: 0.58;
+    --ov-scale: 1;
+    --font-ui: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", -apple-system, sans-serif;
+    --font-mono: "Cascadia Code", "Consolas", monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%;
+    font-family: var(--font-ui);
+    background: #0d0f12;
+    color: #e6e8ec;
+    overflow: hidden;
+    user-select: none;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* 顶部方案评审栏 */
+  .topbar {
+    height: 52px;
+    background: #12151a;
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 20px;
+    gap: 16px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 14px;
+    font-weight: 600;
+    color: #f3f4f6;
+  }
+  .brand-dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 10px rgba(var(--accent-rgb), 0.7);
+  }
+  .brand span.tag {
+    font-size: 11px;
+    font-weight: 500;
+    color: #9ca3af;
+    background: rgba(255,255,255,0.06);
+    padding: 2px 8px;
+    border-radius: 99px;
+  }
+
+  .view-tabs {
+    display: flex;
+    background: #0a0c10;
+    padding: 3px;
+    border-radius: 8px;
+    border: 1px solid rgba(255,255,255,0.07);
+    gap: 4px;
+  }
+  .view-tab {
+    border: none;
+    background: transparent;
+    color: #9ca3af;
+    font-size: 13px;
+    font-weight: 500;
+    padding: 6px 14px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    font-family: inherit;
+  }
+  .view-tab:hover { color: #e5e7eb; }
+  .view-tab.active {
+    background: #1f242d;
+    color: #fff;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.4);
+  }
+  .hint-right {
+    font-size: 12px;
+    color: #8b93a1;
+  }
+
+  /* 主体区域 */
+  .workspace {
+    height: calc(100vh - 52px);
+    display: flex;
+  }
+  .view-pane { display: none; width: 100%; height: 100%; }
+  .view-pane.active { display: flex; }
+
+  /* ================= 视角 1：游戏画面与悬浮窗沙盒 ================= */
+  .stage-area {
+    flex: 1;
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 0.3s ease;
+  }
+
+  /* 3 种模拟游戏背景 */
+  .stage-area.bg-tactical {
+    background:
+      radial-gradient(circle at 72% 28%, rgba(56, 94, 130, 0.28), transparent 45%),
+      radial-gradient(circle at 22% 78%, rgba(180, 110, 50, 0.16), transparent 50%),
+      linear-gradient(155deg, #10161e 0%, #19222c 45%, #0f1318 100%);
+  }
+  .stage-area.bg-snow {
+    background:
+      radial-gradient(circle at 30% 20%, rgba(255, 255, 255, 0.85), transparent 50%),
+      radial-gradient(circle at 75% 75%, rgba(168, 198, 224, 0.7), transparent 55%),
+      linear-gradient(160deg, #dce6f0 0%, #b8cadb 55%, #8fa5ba 100%);
+  }
+  .stage-area.bg-neon {
+    background:
+      radial-gradient(circle at 20% 25%, rgba(236, 72, 153, 0.35), transparent 45%),
+      radial-gradient(circle at 80% 35%, rgba(6, 182, 212, 0.35), transparent 48%),
+      radial-gradient(circle at 50% 85%, rgba(124, 58, 237, 0.3), transparent 50%),
+      linear-gradient(145deg, #140f24 0%, #1c1633 50%, #0d1321 100%);
+  }
+
+  /* 游戏准星与角落模拟 HUD（增加真实参照感） */
+  .fake-game-hud {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+  .crosshair {
+    position: absolute;
+    left: 50%; top: 50%;
+    transform: translate(-50%, -50%);
+    width: 24px; height: 24px;
+    opacity: 0.45;
+  }
+  .crosshair::before, .crosshair::after {
+    content: ""; position: absolute; background: #fff;
+    box-shadow: 0 0 2px rgba(0,0,0,0.8);
+  }
+  .crosshair::before { left: 11px; top: 0; width: 2px; height: 24px; }
+  .crosshair::after { top: 11px; left: 0; height: 2px; width: 24px; }
+  .game-bottom-hud {
+    position: absolute;
+    bottom: 24px; left: 28px; right: 28px;
+    display: flex; justify-content: space-between; align-items: flex-end;
+    font-family: var(--font-mono);
+    opacity: 0.55;
+  }
+  .stage-area.bg-snow .game-bottom-hud { color: #1e293b; opacity: 0.65; }
+  .hp-box { font-size: 28px; font-weight: 700; letter-spacing: 1px; }
+  .hp-box span { font-size: 12px; font-weight: 500; margin-left: 6px; opacity: 0.7; }
+  .ammo-box { font-size: 26px; font-weight: 700; }
+  .ammo-box span { font-size: 14px; opacity: 0.65; }
+
+  /* 悬浮窗宿主容器 */
+  .overlay-host {
+    position: absolute;
+    top: 32px;
+    left: 32px;
+    transform-origin: top left;
+    transform: scale(var(--ov-scale));
+    z-index: 20;
+    transition: box-shadow 0.15s ease;
+  }
+  .overlay-host.align-right {
+    left: auto;
+    right: 32px;
+    transform-origin: top right;
+  }
+  .overlay-host.editing {
+    outline: 1.5px dashed rgba(var(--accent-rgb), 0.9);
+    outline-offset: 6px;
+    border-radius: 10px;
+    cursor: grab;
+    background: rgba(var(--accent-rgb), 0.05);
+  }
+  .overlay-host.editing:active { cursor: grabbing; }
+
+  .edit-bar {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 6px;
+    padding: 4px 9px;
+    border-radius: 6px;
+    background: rgba(15, 18, 24, 0.92);
+    border: 1px solid rgba(var(--accent-rgb), 0.45);
+    font-size: 11px;
+    color: #e5e7eb;
+  }
+  .overlay-host.editing .edit-bar { display: flex; }
+  .edit-bar button {
+    border: none;
+    background: rgba(var(--accent-rgb), 0.2);
+    color: #fff;
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+
+  /* 进出频道动态条（FPS 紧凑版） */
+  .activity-feed {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    margin-bottom: 4px;
+    min-height: 0;
+  }
+  .overlay-host.align-right .activity-feed { align-items: flex-end; }
+  .activity-toast {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    font-size: 11px;
+    line-height: 1.35;
+    background: rgba(10, 12, 16, 0.72);
+    backdrop-filter: blur(6px);
+    border: 1px solid rgba(255,255,255,0.07);
+    color: rgba(255,255,255,0.85);
+    box-shadow: 0 2px 8px rgba(0,0,0,0.28);
+    animation: toastIn 0.16s ease-out;
+    max-width: 172px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .activity-toast.join .act-sign { color: #34d399; font-weight: 700; }
+  .activity-toast.leave .act-sign { color: #f87171; font-weight: 700; }
+  @keyframes toastIn {
+    from { opacity: 0; transform: translateY(-3px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* ========= 悬浮窗成员列表基础结构（FPS 小巧低干扰版） ========= */
+  .voice-list {
+    width: fit-content;
+    min-width: 116px;
+    max-width: 168px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .overlay-host.align-right .voice-list {
+    align-items: flex-end;
+  }
+  .channel-header {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10.5px;
+    color: rgba(255,255,255,0.52);
+    padding: 0 3px 4px 3px;
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+    margin-bottom: 3px;
+    width: 100%;
+  }
+  .member-row {
+    height: 26px;
+    width: fit-content;
+    min-width: 104px;
+    max-width: 168px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 8px 0 5px;
+    border-radius: 99px;
+    position: relative;
+    transition: background 0.14s ease, border-color 0.14s ease, opacity 0.14s ease, box-shadow 0.14s ease;
+    border: 1px solid transparent;
+  }
+  .overlay-host.align-right .member-row {
+    flex-direction: row-reverse;
+    padding: 0 5px 0 8px;
+  }
+
+  /* 统一 18px 圆形头像槽位（参考 Discord/KOOK/OOPZ 紧凑模式：v1.0 首字母微标，v1.1 无缝替换真实头像） */
+  .avatar-slot {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10px;
+    font-weight: 600;
+    color: rgba(255,255,255,0.88);
+    overflow: hidden;
+    box-shadow: 0 0 0 1.5px transparent;
+    opacity: 0.62;
+    filter: saturate(0.75);
+    transition: box-shadow 0.14s ease, opacity 0.14s ease, filter 0.14s ease;
+  }
+  .avatar-slot img, .avatar-slot svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+    object-fit: cover;
+  }
+  .member-name {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 110px;
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: rgba(255,255,255,0.54);
+    transition: color 0.14s ease;
+  }
+  .overlay-host.align-right .member-name { text-align: right; }
+  .member-icons {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
+  }
+  .icon-mute {
+    width: 12px; height: 12px;
+    color: #f87171;
+    opacity: 0.88;
+  }
+  .overflow-badge {
+    margin-top: 2px;
+    height: 20px;
+    padding: 0 8px;
+    border-radius: 99px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10.5px;
+    color: rgba(255,255,255,0.68);
+    background: rgba(10, 12, 16, calc(var(--ov-bg-alpha) * 0.82));
+    border: 1px solid rgba(255,255,255,0.06);
+    width: fit-content;
+    white-space: nowrap;
+  }
+  .overlay-host.align-right .overflow-badge { align-self: flex-end; }
+  .overflow-badge .speaking-more {
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  /* -------- 容器方案 A：独立轻量胶囊条（Discord/OOPZ 风格，贴合昵称不留多余黑边） -------- */
+  .style-pills .member-row {
+    background: rgba(12, 15, 20, var(--ov-bg-alpha));
+    backdrop-filter: blur(6px);
+    border-color: rgba(255,255,255,0.05);
+  }
+  .style-pills .member-row.silent {
+    background: rgba(12, 15, 20, calc(var(--ov-bg-alpha) * 0.65));
+  }
+
+  /* -------- 容器方案 B：统一暗色毛玻璃卡片（收窄至 164px） -------- */
+  .style-card .voice-list {
+    width: 164px;
+    background: rgba(12, 15, 20, var(--ov-bg-alpha));
+    backdrop-filter: blur(10px);
+    border: 1px solid rgba(255,255,255,0.09);
+    border-radius: 9px;
+    padding: 6px;
+    gap: 1px;
+    box-shadow: 0 6px 20px rgba(0,0,0,0.32);
+  }
+  .style-card .channel-header { display: flex; }
+  .style-card .member-row {
+    width: 100%;
+    max-width: none;
+    background: transparent;
+    border-radius: 6px;
+    padding: 0 6px 0 4px;
+    height: 25px;
+  }
+  .style-card .member-name { flex: 1; max-width: none; }
+  .style-card .overflow-badge {
+    background: rgba(255,255,255,0.05);
+    border: none;
+    border-radius: 5px;
+    width: 100%;
+    justify-content: center;
+    margin-top: 3px;
+  }
+
+  /* -------- 容器方案 C：极简无底框 HUD（Discord Small Avatar 裸悬浮风格，23px 行高） -------- */
+  .style-hud .voice-list { gap: 2px; }
+  .style-hud .member-row {
+    background: transparent;
+    border-color: transparent;
+    border-radius: 6px;
+    padding: 0 5px 0 3px;
+    height: 23px;
+    min-width: 0;
+  }
+  .style-hud .member-name {
+    color: rgba(255,255,255,0.72);
+    text-shadow: 0 1px 2px rgba(0,0,0,0.95), 0 0 6px rgba(0,0,0,0.7);
+  }
+  .style-hud .avatar-slot {
+    opacity: 0.72;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.8);
+  }
+  .style-hud .overflow-badge {
+    background: transparent;
+    border: none;
+    text-shadow: 0 1px 2px rgba(0,0,0,0.95);
+    color: rgba(255,255,255,0.82);
+    padding: 0 4px;
+  }
+
+  /* -------- 说话高亮方式 1：经典头像发光环 + 淡底纹（Discord/KOOK/OOPZ 标杆） -------- */
+  .hl-ring .member-row.talking .member-name { color: #ffffff; }
+  .hl-ring .member-row.talking {
+    background: rgba(var(--accent-rgb), 0.16);
+  }
+  .style-pills.hl-ring .member-row.talking {
+    background: linear-gradient(90deg, rgba(var(--accent-rgb), 0.22), rgba(12, 15, 20, calc(var(--ov-bg-alpha) + 0.16)));
+    border-color: rgba(var(--accent-rgb), 0.35);
+  }
+  .style-hud.hl-ring .member-row.talking {
+    background: linear-gradient(90deg, rgba(var(--accent-rgb), 0.18), transparent 88%);
+  }
+  .hl-ring .member-row.talking .avatar-slot {
+    opacity: 1;
+    filter: saturate(1.1);
+    box-shadow: 0 0 0 1.8px var(--accent), 0 0 8px rgba(var(--accent-rgb), 0.85);
+  }
+
+  /* -------- 说话高亮方式 2：侧边主题色竖条 + 头像全亮 -------- */
+  .hl-bar .member-row { border-radius: 5px; }
+  .hl-bar .member-row::before {
+    content: "";
+    position: absolute;
+    left: 0; top: 4px; bottom: 4px;
+    width: 2.5px;
+    border-radius: 0 2px 2px 0;
+    background: transparent;
+    transition: background 0.14s ease, box-shadow 0.14s ease;
+  }
+  .overlay-host.align-right.hl-bar .member-row::before {
+    left: auto; right: 0;
+    border-radius: 2px 0 0 2px;
+  }
+  .hl-bar .member-row.talking::before {
+    background: var(--accent);
+    box-shadow: 0 0 6px rgba(var(--accent-rgb), 0.9);
+  }
+  .hl-bar .member-row.talking .member-name { color: #ffffff; }
+  .hl-bar .member-row.talking .avatar-slot {
+    opacity: 1;
+    filter: saturate(1.1);
+    box-shadow: 0 0 0 1.2px rgba(var(--accent-rgb), 0.7);
+  }
+  .style-card.hl-bar .member-row.talking {
+    background: rgba(255,255,255,0.06);
+  }
+
+  /* -------- 说话高亮方式 3：整条边框微光 + 头像亮环 -------- */
+  .hl-glow .member-row.talking {
+    border-color: rgba(var(--accent-rgb), 0.8);
+    box-shadow: 0 0 9px rgba(var(--accent-rgb), 0.28), inset 0 0 8px rgba(var(--accent-rgb), 0.08);
+    background: rgba(12, 15, 20, calc(var(--ov-bg-alpha) + 0.16));
+  }
+  .hl-glow .member-row.talking .member-name { color: #ffffff; }
+  .hl-glow .member-row.talking .avatar-slot {
+    opacity: 1;
+    filter: saturate(1.1);
+    box-shadow: 0 0 0 1.5px var(--accent);
+  }
+
+  /* -------- 耳语状态（琥珀色覆盖） -------- */
+  .member-row.whispering .member-name { color: #fef3c7 !important; }
+  .member-row.whispering .avatar-slot {
+    opacity: 1 !important;
+    filter: saturate(1.1) !important;
+    box-shadow: 0 0 0 1.8px var(--whisper), 0 0 8px rgba(var(--whisper-rgb), 0.9) !important;
+  }
+  .hl-bar .member-row.whispering::before {
+    background: var(--whisper) !important;
+    box-shadow: 0 0 6px rgba(var(--whisper-rgb), 0.9) !important;
+  }
+  .hl-glow .member-row.whispering {
+    border-color: rgba(var(--whisper-rgb), 0.85) !important;
+    box-shadow: 0 0 9px rgba(var(--whisper-rgb), 0.32) !important;
+  }
+
+  /* ================= 右侧交互控制面板 ================= */
+  .control-drawer {
+    width: 340px;
+    background: #12151a;
+    border-left: 1px solid rgba(255,255,255,0.08);
+    padding: 16px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .ctrl-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+  }
+  .ctrl-group:last-child { border-bottom: none; }
+  .ctrl-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: #d1d5db;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .ctrl-title span.sub { font-weight: 400; color: #6b7280; font-size: 11px; }
+
+  .seg-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+  }
+  .seg-grid.cols-2 { grid-template-columns: repeat(2, 1fr); }
+  .seg-btn {
+    border: 1px solid rgba(255,255,255,0.09);
+    background: #181c23;
+    color: #9ca3af;
+    font-size: 12px;
+    padding: 7px 6px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: all 0.14s ease;
+    font-family: inherit;
+    text-align: center;
+  }
+  .seg-btn:hover { background: #20252f; color: #e5e7eb; }
+  .seg-btn.active {
+    background: rgba(var(--accent-rgb), 0.14);
+    border-color: rgba(var(--accent-rgb), 0.6);
+    color: #fff;
+    font-weight: 500;
+  }
+
+  .action-btn {
+    border: 1px solid rgba(255,255,255,0.1);
+    background: #1b2028;
+    color: #e5e7eb;
+    font-size: 12px;
+    padding: 7px 10px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: all 0.14s ease;
+    font-family: inherit;
+  }
+  .action-btn:hover { background: #252c37; border-color: rgba(255,255,255,0.2); }
+  .action-btn.primary {
+    background: rgba(var(--accent-rgb), 0.18);
+    border-color: rgba(var(--accent-rgb), 0.5);
+    color: #fff;
+  }
+
+  .slider-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12px;
+    color: #9ca3af;
+  }
+  .slider-row input[type="range"] {
+    flex: 1;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+  .swatches {
+    display: flex; gap: 8px; align-items: center;
+  }
+  .swatch {
+    width: 22px; height: 22px; border-radius: 50%;
+    border: 2px solid transparent;
+    cursor: pointer;
+    transition: transform 0.12s ease;
+  }
+  .swatch:hover { transform: scale(1.1); }
+  .swatch.active { border-color: #fff; box-shadow: 0 0 0 2px rgba(255,255,255,0.25); }
+
+  .member-pills-sim {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .sim-chip {
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 5px;
+    background: #181c23;
+    border: 1px solid rgba(255,255,255,0.08);
+    color: #9ca3af;
+    cursor: pointer;
+  }
+  .sim-chip.on {
+    background: rgba(var(--accent-rgb), 0.2);
+    border-color: rgba(var(--accent-rgb), 0.6);
+    color: #fff;
+  }
+  .sim-chip.folded { border-style: dashed; }
+
+  /* ================= 视角 2：主设置界面预览 ================= */
+  .settings-stage {
+    flex: 1;
+    background:
+      radial-gradient(circle at 20% 20%, rgba(34,197,94,0.06), transparent 40%),
+      radial-gradient(circle at 80% 80%, rgba(59,130,246,0.06), transparent 45%),
+      #090b0f;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    gap: 14px;
+    overflow: auto;
+  }
+  .theme-switch-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: #131720;
+    padding: 6px 12px;
+    border-radius: 10px;
+    border: 1px solid rgba(255,255,255,0.08);
+    font-size: 12px;
+    color: #9ca3af;
+  }
+
+  /* 模拟桌面窗口：860 x 580 */
+  .app-window {
+    width: 860px;
+    max-width: 100%;
+    height: 560px;
+    border-radius: 12px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 24px 64px rgba(0,0,0,0.65);
+    transition: all 0.2s ease;
+  }
+
+  /* 设置风格 A：沉稳暗黑现代工具风 (Linear / Raycast) */
+  .app-window.theme-linear {
+    background: #111317;
+    border: 1px solid rgba(255,255,255,0.09);
+  }
+  .theme-linear .win-titlebar {
+    height: 38px;
+    background: #0d0f13;
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 14px; font-size: 12px; color: #9ca3af;
+  }
+  .theme-linear .win-sidebar {
+    width: 208px;
+    background: #0e1014;
+    border-right: 1px solid rgba(255,255,255,0.06);
+    padding: 12px 10px;
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .theme-linear .nav-item {
+    border: none; background: transparent; color: #9ca3af;
+    text-align: left; padding: 9px 12px; border-radius: 7px;
+    font-size: 13px; cursor: pointer; display: flex; align-items: center; gap: 9px;
+    font-family: inherit;
+  }
+  .theme-linear .nav-item:hover { background: rgba(255,255,255,0.04); color: #e5e7eb; }
+  .theme-linear .nav-item.active {
+    background: rgba(255,255,255,0.08);
+    color: #fff; font-weight: 500;
+  }
+  .theme-linear .setting-card {
+    background: #161920;
+    border: 1px solid rgba(255,255,255,0.07);
+    border-radius: 10px;
+    padding: 16px;
+  }
+
+  /* 设置风格 B：Windows 11 Fluent 风格 */
+  .app-window.theme-fluent {
+    background: #202020;
+    border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 8px;
+  }
+  .theme-fluent .win-titlebar {
+    height: 38px;
+    background: #202020;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 14px; font-size: 12px; color: #d4d4d4;
+  }
+  .theme-fluent .win-sidebar {
+    width: 212px;
+    background: #202020;
+    padding: 8px 10px;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .theme-fluent .nav-item {
+    border: none; background: transparent; color: #cfcfcf;
+    text-align: left; padding: 9px 12px; border-radius: 5px;
+    font-size: 13px; cursor: pointer; display: flex; align-items: center; gap: 10px;
+    position: relative; font-family: inherit;
+  }
+  .theme-fluent .nav-item:hover { background: rgba(255,255,255,0.05); }
+  .theme-fluent .nav-item.active {
+    background: rgba(255,255,255,0.07);
+    color: #fff; font-weight: 500;
+  }
+  .theme-fluent .nav-item.active::before {
+    content: "";
+    position: absolute; left: 2px; top: 9px; bottom: 9px;
+    width: 3px; border-radius: 2px; background: var(--accent);
+  }
+  .theme-fluent .win-content {
+    background: #272727;
+    border-top-left-radius: 8px;
+    border-top: 1px solid rgba(255,255,255,0.06);
+    border-left: 1px solid rgba(255,255,255,0.06);
+  }
+  .theme-fluent .setting-card {
+    background: #2e2e2e;
+    border: 1px solid rgba(255,255,255,0.06);
+    border-radius: 6px;
+    padding: 15px 16px;
+  }
+
+  .win-body { flex: 1; display: flex; min-height: 0; }
+  .win-content {
+    flex: 1;
+    padding: 20px 24px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .win-controls { display: flex; gap: 14px; color: #9ca3af; font-size: 13px; }
+  .page-h { font-size: 17px; font-weight: 600; color: #f9fafb; margin-bottom: 2px; }
+  .page-sub { font-size: 12px; color: #8b93a1; margin-bottom: 6px; }
+  .set-page { display: none; flex-direction: column; gap: 12px; }
+  .set-page.active { display: flex; }
+
+  .card-head {
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 10px;
+  }
+  .card-title { font-size: 14px; font-weight: 600; color: #f3f4f6; }
+  .status-pill {
+    font-size: 11px; padding: 3px 9px; border-radius: 99px; font-weight: 500;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .status-pill.ok { background: rgba(34,197,94,0.14); color: #4ade80; }
+  .status-pill.wait { background: rgba(245,158,11,0.14); color: #fbbf24; }
+  .status-pill.off { background: rgba(255,255,255,0.07); color: #9ca3af; }
+  .status-pill i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; display: inline-block; }
+
+  .row-item {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 9px 0;
+    border-top: 1px solid rgba(255,255,255,0.05);
+    font-size: 13px; color: #d1d5db;
+  }
+  .row-item:first-of-type { border-top: none; padding-top: 2px; }
+  .row-desc { font-size: 11.5px; color: #8b93a1; margin-top: 2px; }
+
+  /* 精致拨动开关 */
+  .toggle {
+    width: 38px; height: 21px; border-radius: 99px;
+    background: rgba(255,255,255,0.14);
+    position: relative; cursor: pointer; border: none; transition: background 0.16s ease;
+    flex-shrink: 0;
+  }
+  .toggle::after {
+    content: ""; position: absolute; top: 3px; left: 3px;
+    width: 15px; height: 15px; border-radius: 50%; background: #fff;
+    transition: transform 0.16s ease;
+  }
+  .toggle.on { background: var(--accent); }
+  .toggle.on::after { transform: translateX(17px); }
+
+  .sidebar-footer {
+    margin-top: auto;
+    padding: 10px;
+    border-radius: 8px;
+    background: rgba(255,255,255,0.03);
+    border: 1px solid rgba(255,255,255,0.05);
+    font-size: 11.5px;
+    color: #9ca3af;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+</style>
+</head>
+<body>
+
+  <!-- 顶部切换条 -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot"></div>
+      TeamSpeak Overlay
+      <span class="tag">UI 方案对比原型</span>
+    </div>
+    <div class="view-tabs">
+      <button class="view-tab active" data-view="overlay">① 语音悬浮窗方案对比</button>
+      <button class="view-tab" data-view="settings">② 主设置界面风格对比</button>
+    </div>
+    <div class="hint-right">可任意组合方案、模拟插话与拖拽位置</div>
+  </header>
+
+  <main class="workspace">
+    <!-- ==================== 视角 1：语音悬浮窗 ==================== -->
+    <section class="view-pane active" id="pane-overlay">
+      <div class="stage-area bg-tactical" id="game-stage">
+        <div class="fake-game-hud">
+          <div class="crosshair"></div>
+          <div class="game-bottom-hud">
+            <div class="hp-box">100<span>HP</span> &nbsp; 100<span>ARMOR</span></div>
+            <div class="ammo-box">30 <span>/ 90</span></div>
+          </div>
+        </div>
+
+        <!-- 真实可交互悬浮窗 -->
+        <div class="overlay-host style-pills hl-ring" id="overlay-host">
+          <div class="edit-bar" id="edit-bar">
+            <span>语音悬浮窗 · 按住拖动位置</span>
+            <button id="btn-quick-lock">锁定穿透</button>
+          </div>
+          <div class="activity-feed" id="activity-feed"></div>
+          <div class="voice-list" id="voice-list"></div>
+        </div>
+      </div>
+
+      <!-- 右侧实时控制台 -->
+      <aside class="control-drawer">
+        <div class="ctrl-group">
+          <div class="ctrl-title">1. 悬浮窗容器形态 <span class="sub" id="ov-dim-readout">FPS 紧凑版</span></div>
+          <div class="seg-grid" id="grp-container">
+            <button class="seg-btn active" data-val="style-pills">A 独立胶囊</button>
+            <button class="seg-btn" data-val="style-card">B 毛玻璃卡</button>
+            <button class="seg-btn" data-val="style-hud">C 无底HUD</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <div class="ctrl-title">2. 说话高亮反馈 <span class="sub">必选其一</span></div>
+          <div class="seg-grid" id="grp-highlight">
+            <button class="seg-btn active" data-val="hl-ring">1 头像亮环</button>
+            <button class="seg-btn" data-val="hl-bar">2 侧边竖条</button>
+            <button class="seg-btn" data-val="hl-glow">3 边框微光</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <div class="ctrl-title">头像槽位预览 <span class="sub">同尺寸无缝升级</span></div>
+          <div class="seg-grid cols-2" id="grp-avatar-mode">
+            <button class="seg-btn active" data-val="photo">模拟真实头像 (v1.1)</button>
+            <button class="seg-btn" data-val="initial">首字母微标 (v1.0)</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <div class="ctrl-title">模拟游戏底图 <span class="sub">测试可读性</span></div>
+          <div class="seg-grid" id="grp-bg">
+            <button class="seg-btn active" data-val="bg-tactical">暗夜战术</button>
+            <button class="seg-btn" data-val="bg-snow">雪地亮景</button>
+            <button class="seg-btn" data-val="bg-neon">赛博霓虹</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <div class="ctrl-title">场景与 PRD 算法演练</div>
+          <div class="seg-grid" id="grp-scenario">
+            <button class="seg-btn" data-val="small">5人小房</button>
+            <button class="seg-btn active" data-val="large">12人大房</button>
+            <button class="seg-btn" data-val="chaos">10人麦炸</button>
+          </div>
+          <div style="display:flex; gap:6px; margin-top:2px;">
+            <button class="action-btn primary" style="flex:1" id="btn-sim-cutin">模拟折叠区「老K」插话</button>
+          </div>
+          <div style="display:flex; gap:6px;">
+            <button class="action-btn" style="flex:1" id="btn-sim-join">+ 模拟进频道</button>
+            <button class="action-btn" style="flex:1" id="btn-sim-leave">- 模拟离频道</button>
+          </div>
+          <div style="display:flex; gap:6px;">
+            <button class="action-btn" style="flex:1" id="btn-sim-whisper">切换耳语(琥珀色)</button>
+            <button class="action-btn" style="flex:1" id="btn-toggle-edit">解锁拖拽模式</button>
+          </div>
+        </div>
+
+        <div class="ctrl-group">
+          <div class="ctrl-title">点名切换发言状态 <span class="sub">虚线=折叠区成员</span></div>
+          <div class="member-pills-sim" id="member-sim-chips"></div>
+        </div>
+
+        <div class="ctrl-group">
+          <div class="ctrl-title">外观微调</div>
+          <div class="slider-row">
+            <span>底色透明度</span>
+            <input type="range" id="rng-alpha" min="0" max="90" value="58" />
+            <span id="val-alpha">58%</span>
+          </div>
+          <div class="slider-row">
+            <span>整体缩放</span>
+            <input type="range" id="rng-scale" min="75" max="140" value="100" />
+            <span id="val-scale">100%</span>
+          </div>
+          <div class="slider-row">
+            <span>对齐位置</span>
+            <div class="seg-grid cols-2" style="width:150px" id="grp-align">
+              <button class="seg-btn active" data-val="left">靠左</button>
+              <button class="seg-btn" data-val="right">靠右</button>
+            </div>
+          </div>
+          <div class="slider-row">
+            <span>高亮色</span>
+            <div class="swatches" id="grp-color">
+              <div class="swatch active" style="background:#22c55e" data-hex="#22c55e" data-rgb="34, 197, 94"></div>
+              <div class="swatch" style="background:#38bdf8" data-hex="#38bdf8" data-rgb="56, 189, 248"></div>
+              <div class="swatch" style="background:#a78bfa" data-hex="#a78bfa" data-rgb="167, 139, 250"></div>
+              <div class="swatch" style="background:#fb7185" data-hex="#fb7185" data-rgb="251, 113, 133"></div>
+              <div class="swatch" style="background:#facc15" data-hex="#facc15" data-rgb="250, 204, 21"></div>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </section>
+
+    <!-- ==================== 视角 2：主设置界面 ==================== -->
+    <section class="view-pane" id="pane-settings">
+      <div class="settings-stage">
+        <div class="theme-switch-bar">
+          <span>3. 设置界面风格对比：</span>
+          <button class="seg-btn active" id="btn-theme-linear" style="padding:5px 12px">A 沉稳暗黑现代风 (Linear/Raycast)</button>
+          <button class="seg-btn" id="btn-theme-fluent" style="padding:5px 12px">B Windows 11 Fluent 风格</button>
+        </div>
+
+        <div class="app-window theme-linear" id="settings-window">
+          <div class="win-titlebar">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <div class="brand-dot" style="width:8px;height:8px;"></div>
+              <span>TeamSpeak Overlay</span>
+            </div>
+            <div class="win-controls">
+              <span>─</span><span>□</span><span>✕</span>
+            </div>
+          </div>
+          <div class="win-body">
+            <nav class="win-sidebar">
+              <button class="nav-item active" data-page="conn">连接与数据源</button>
+              <button class="nav-item" data-page="voice">语音悬浮窗</button>
+              <button class="nav-item" data-page="ext">扩展悬浮窗</button>
+              <button class="nav-item" data-page="sys">通用与系统</button>
+
+              <div class="sidebar-footer">
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <span>语音悬浮窗</span>
+                  <button class="toggle on" onclick="this.classList.toggle('on')"></button>
+                </div>
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <span>解锁拖动位置</span>
+                  <button class="toggle" onclick="this.classList.toggle('on')"></button>
+                </div>
+              </div>
+            </nav>
+
+            <div class="win-content">
+              <!-- 页面 1：连接与数据源 -->
+              <div class="set-page active" id="sp-conn">
+                <div>
+                  <div class="page-h">连接与数据源</div>
+                  <div class="page-sub">自动识别 TS6 官方通道与 TS3 自制插件，谁连入语音频道即自动接管</div>
+                </div>
+
+                <div class="setting-card">
+                  <div class="row-item">
+                    <div>
+                      <div>数据源切换模式</div>
+                      <div class="row-desc">自动模式下优先显示你正在发言或已连入服务器的客户端</div>
+                    </div>
+                    <div class="seg-grid" style="width:210px">
+                      <button class="seg-btn active" onclick="pickSeg(this)">自动</button>
+                      <button class="seg-btn" onclick="pickSeg(this)">仅 TS6</button>
+                      <button class="seg-btn" onclick="pickSeg(this)">仅 TS3</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+                  <div class="setting-card">
+                    <div class="card-head">
+                      <span class="card-title">TS6 官方通道</span>
+                      <span class="status-pill ok"><i></i>已连入 · 开黑 1 房</span>
+                    </div>
+                    <div class="row-item">
+                      <span>Remote Apps 端口</span>
+                      <span style="font-family:var(--font-mono);color:#9ca3af;">5899</span>
+                    </div>
+                    <div class="row-item">
+                      <span>授权密钥 (DPAPI)</span>
+                      <button class="action-btn">重新配对</button>
+                    </div>
+                  </div>
+
+                  <div class="setting-card">
+                    <div class="card-head">
+                      <span class="card-title">TS3 自制插件</span>
+                      <span class="status-pill off"><i></i>等待插件接入</span>
+                    </div>
+                    <div class="row-item">
+                      <span>本地 Bridge 端口</span>
+                      <span style="font-family:var(--font-mono);color:#9ca3af;">23579</span>
+                    </div>
+                    <div class="row-item">
+                      <span>TS3 插件 (API 26)</span>
+                      <button class="action-btn">打开插件包目录</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="setting-card">
+                  <div class="row-item">
+                    <div>
+                      <div>内置模拟预览 (Mock)</div>
+                      <div class="row-desc">未开启 TS 客户端时，可一键模拟 12 人频道说话与进出动态以调试样式</div>
+                    </div>
+                    <button class="toggle" onclick="this.classList.toggle('on')"></button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 页面 2：语音悬浮窗 -->
+              <div class="set-page" id="sp-voice">
+                <div>
+                  <div class="page-h">语音悬浮窗</div>
+                  <div class="page-sub">独立控制语音悬浮窗的席位上限、进出动态条与外观样式</div>
+                </div>
+                <div class="setting-card">
+                  <div class="row-item">
+                    <div>
+                      <div>最大显示人数 (N)</div>
+                      <div class="row-desc">超出后启用动态席位折叠，发言者自动顶入，其余成员原地稳定</div>
+                    </div>
+                    <span style="font-family:var(--font-mono);">8 人</span>
+                  </div>
+                  <div class="row-item">
+                    <div>
+                      <div>进出频道临时动态条</div>
+                      <div class="row-desc">成员进入或离开当前频道时短暂提示，默认 4 秒自动淡出</div>
+                    </div>
+                    <button class="toggle on" onclick="this.classList.toggle('on')"></button>
+                  </div>
+                  <div class="row-item">
+                    <div>
+                      <div>屏幕位置对齐</div>
+                      <div class="row-desc">放在屏幕右侧时建议切换为靠右对齐</div>
+                    </div>
+                    <div class="seg-grid cols-2" style="width:140px">
+                      <button class="seg-btn active" onclick="pickSeg(this)">靠左</button>
+                      <button class="seg-btn" onclick="pickSeg(this)">靠右</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 页面 3：扩展悬浮窗 -->
+              <div class="set-page" id="sp-ext">
+                <div>
+                  <div class="page-h">扩展悬浮窗</div>
+                  <div class="page-sub">多悬浮窗彼此独立渲染与配置，互不干扰</div>
+                </div>
+                <div class="setting-card" style="border-style:dashed;opacity:0.82;">
+                  <div class="card-head">
+                    <span class="card-title">语音机器人歌词悬浮窗</span>
+                    <span class="status-pill wait"><i></i>v2.0 规划预留</span>
+                  </div>
+                  <div class="row-desc" style="line-height:1.6;">
+                    架构层已预留独立窗口槽位与配置节点（v1.0 不创建窗口、不监听端口）。后续接入 TS3AudioBot / SinusBot 等语音机器人后，可与语音悬浮窗各自独立定位、独立开关。
+                  </div>
+                </div>
+              </div>
+
+              <!-- 页面 4：通用与系统 -->
+              <div class="set-page" id="sp-sys">
+                <div>
+                  <div class="page-h">通用与系统</div>
+                  <div class="page-sub">托盘常驻、启动行为、快捷键与诊断日志</div>
+                </div>
+                <div class="setting-card">
+                  <div class="row-item">
+                    <div>
+                      <div>开机自动启动</div>
+                      <div class="row-desc">随 Windows 登录自动在后台托盘运行</div>
+                    </div>
+                    <button class="toggle on" onclick="this.classList.toggle('on')"></button>
+                  </div>
+                  <div class="row-item">
+                    <div>
+                      <div>关闭窗口时最小化到系统托盘</div>
+                      <div class="row-desc">仅从托盘右键菜单彻底退出程序</div>
+                    </div>
+                    <button class="toggle on" onclick="this.classList.toggle('on')"></button>
+                  </div>
+                  <div class="row-item">
+                    <div>
+                      <div>全局快捷键切换锁定/编辑</div>
+                      <div class="row-desc">默认关闭以防与游戏键位冲突，可按需开启</div>
+                    </div>
+                    <button class="toggle" onclick="this.classList.toggle('on')"></button>
+                  </div>
+                  <div class="row-item">
+                    <div>
+                      <div>脱敏协议诊断日志</div>
+                      <div class="row-desc">排查 TS6/TS3 字段兼容问题时开启（自动隐藏密钥）</div>
+                    </div>
+                    <button class="action-btn">打开日志目录</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+<script>
+  // ====== 顶部视角切换 ======
+  document.querySelectorAll('.view-tab').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.view-tab').forEach(b => b.classList.remove('active'));
+      document.querySelectorAll('.view-pane').forEach(p => p.classList.remove('active'));
+      btn.classList.add('active');
+      document.getElementById('pane-' + btn.dataset.view).classList.add('active');
+    });
+  });
+
+  // ====== 设置窗口导航 & 风格切换 ======
+  document.querySelectorAll('.nav-item').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.nav-item').forEach(b => b.classList.remove('active'));
+      document.querySelectorAll('.set-page').forEach(p => p.classList.remove('active'));
+      btn.classList.add('active');
+      document.getElementById('sp-' + btn.dataset.page).classList.add('active');
+    });
+  });
+  function pickSeg(el) {
+    el.parentElement.querySelectorAll('.seg-btn').forEach(b => b.classList.remove('active'));
+    el.classList.add('active');
+  }
+  const winEl = document.getElementById('settings-window');
+  document.getElementById('btn-theme-linear').onclick = function() {
+    this.classList.add('active');
+    document.getElementById('btn-theme-fluent').classList.remove('active');
+    winEl.className = 'app-window theme-linear';
+  };
+  document.getElementById('btn-theme-fluent').onclick = function() {
+    this.classList.add('active');
+    document.getElementById('btn-theme-linear').classList.remove('active');
+    winEl.className = 'app-window theme-fluent';
+  };
+
+  // ====== 悬浮窗动态席位模型（复现 PRD 席位与行位分离算法） ======
+  const MAX_SLOTS = 8;
+  const ALL_12 = [
+    { id: '1', name: '阿泽 (我)', self: true, talk: 'silent', muted: false, deaf: false, start: 0, end: 0 },
+    { id: '2', name: '林深', self: false, talk: 'talking', muted: false, deaf: false, start: 1000, end: 0 },
+    { id: '3', name: 'Kira_77', self: false, talk: 'silent', muted: false, deaf: false, start: 0, end: 0 },
+    { id: '4', name: '夜猫子', self: false, talk: 'silent', muted: true, deaf: false, start: 0, end: 0 },
+    { id: '5', name: '大白兔', self: false, talk: 'talking', muted: false, deaf: false, start: 1200, end: 0 },
+    { id: '6', name: '老王别送', self: false, talk: 'silent', muted: false, deaf: false, start: 0, end: 0 },
+    { id: '7', name: 'Sora', self: false, talk: 'silent', muted: true, deaf: true, start: 0, end: 0 },
+    { id: '8', name: '战术指挥官', self: false, talk: 'silent', muted: false, deaf: false, start: 0, end: 0 },
+    { id: '9', name: '橘子汽水', self: false, talk: 'silent', muted: false, deaf: false, start: 0, end: 0 },
+    { id: '10', name: 'Shadow', self: false, talk: 'silent', muted: false, deaf: false, start: 0, end: 0 },
+    { id: '11', name: '老K', self: false, talk: 'silent', muted: false, deaf: false, start: 0, end: 0 },
+    { id: '12', name: '摸鱼达人', self: false, talk: 'silent', muted: false, deaf: false, start: 0, end: 0 }
+  ];
+
+  let members = [];
+  let visibleSlotIds = []; // 稳定行位槽
+  let clock = 2000;
+
+  function loadScenario(kind) {
+    clock += 100;
+    if (kind === 'small') {
+      members = ALL_12.slice(0, 5).map(m => ({ ...m }));
+    } else if (kind === 'large') {
+      members = ALL_12.map(m => ({ ...m }));
+    } else {
+      members = ALL_12.map((m, idx) => ({
+        ...m,
+        talk: idx < 10 ? 'talking' : 'silent',
+        start: idx < 10 ? (1000 + idx * 50) : 0
+      }));
+    }
+    visibleSlotIds = members.slice(0, Math.min(MAX_SLOTS, members.length)).map(m => m.id);
+    reconcileSlots();
+    renderAll();
+  }
+
+  function priorityScore(m) {
+    if (m.talk !== 'silent') return 100000 - (m.start || 0) * 0.001;
+    if (m.end && (clock - m.end) < 15000) return 50000 + m.end * 0.001;
+    if (m.self) return 20000;
+    return 1000 - Number(m.id);
+  }
+
+  function reconcileSlots() {
+    if (members.length <= MAX_SLOTS) {
+      visibleSlotIds = members.map(m => m.id);
+      return;
+    }
+    const byId = new Map(members.map(m => [m.id, m]));
+    // 清理已离开成员
+    visibleSlotIds = visibleSlotIds.filter(id => byId.has(id));
+    // 补满到 N
+    for (const m of members) {
+      if (visibleSlotIds.length >= MAX_SLOTS) break;
+      if (!visibleSlotIds.includes(m.id)) visibleSlotIds.push(m.id);
+    }
+    // 找出屏幕外正在说话的成员，尝试原地替换槽位中优先级最低的沉默成员
+    const offscreenTalkers = members
+      .filter(m => m.talk !== 'silent' && !visibleSlotIds.includes(m.id))
+      .sort((a, b) => (a.start || 0) - (b.start || 0));
+
+    for (const incoming of offscreenTalkers) {
+      let victimIdx = -1;
+      let minScore = Infinity;
+      visibleSlotIds.forEach((id, idx) => {
+        const cur = byId.get(id);
+        if (cur.talk === 'silent') {
+          const sc = priorityScore(cur);
+          if (sc < minScore) { minScore = sc; victimIdx = idx; }
+        }
+      });
+      if (victimIdx !== -1) {
+        visibleSlotIds[victimIdx] = incoming.id;
+      }
+    }
+  }
+
+  const ICON_MIC_OFF = `<svg class="icon-mute" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="2" y1="2" x2="22" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" y1="19" x2="12" y2="22"/></svg>`;
+  const ICON_HEAD_OFF = `<svg class="icon-mute" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="2" y1="2" x2="22" y2="22"/><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 14.5-7.1"/><path d="M21 14v5a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3"/></svg>`;
+
+  const AVATAR_PALETTE = [
+    ['#3b82f6', '#1d4ed8'], ['#10b981', '#047857'], ['#8b5cf6', '#5b21b6'],
+    ['#f43f5e', '#be123c'], ['#f59e0b', '#b45309'], ['#06b6d4', '#0e7490'],
+    ['#ec4899', '#9d174d'], ['#6366f1', '#3730a3'], ['#14b8a6', '#0f766e'],
+    ['#eab308', '#a16207'], ['#f97316', '#c2410c'], ['#64748b', '#334155']
+  ];
+  let avatarMode = 'photo'; // 'photo' | 'initial'
+
+  function renderAvatarInner(m) {
+    const idx = (Number(m.id) - 1) % AVATAR_PALETTE.length;
+    const [c1, c2] = AVATAR_PALETTE[idx];
+    if (avatarMode === 'initial') {
+      return `<div class="avatar-slot" style="background:linear-gradient(135deg,${c1},${c2})">${m.name.slice(0, 1)}</div>`;
+    }
+    // 离线矢量头像（模拟玩家真实头像：人物剪影/几何徽章风格，检验彩色图片在绿环下的真实视觉）
+    return `<div class="avatar-slot" style="background:linear-gradient(135deg,${c1},${c2})"><svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="9" r="3.6" fill="rgba(255,255,255,0.9)"/><path d="M5.5 20.5c.8-3.6 3.3-5.5 6.5-5.5s5.7 1.9 6.5 5.5" fill="rgba(255,255,255,0.85)"/></svg></div>`;
+  }
+
+  function renderAll() {
+    const listEl = document.getElementById('voice-list');
+    const byId = new Map(members.map(m => [m.id, m]));
+    let html = `<div class="channel-header"><span>开黑 1 房</span><span>${members.length} 人</span></div>`;
+
+    visibleSlotIds.forEach(id => {
+      const m = byId.get(id);
+      if (!m) return;
+      const cls = m.talk === 'talking' ? 'talking' : (m.talk === 'whispering' ? 'whispering' : 'silent');
+      const icons = (m.muted ? ICON_MIC_OFF : '') + (m.deaf ? ICON_HEAD_OFF : '');
+      html += `
+        <div class="member-row ${cls}">
+          ${renderAvatarInner(m)}
+          <div class="member-name">${m.name}</div>
+          ${icons ? `<div class="member-icons">${icons}</div>` : ''}
+        </div>
+      `;
+    });
+
+    if (members.length > MAX_SLOTS) {
+      const hidden = members.filter(m => !visibleSlotIds.includes(m.id));
+      const hiddenTalking = hidden.filter(m => m.talk !== 'silent').length;
+      html += `<div class="overflow-badge">+${hidden.length} 人${hiddenTalking > 0 ? ` · <span class="speaking-more">${hiddenTalking} 说话中</span>` : ''}</div>`;
+    }
+    listEl.innerHTML = html;
+
+    requestAnimationFrame(() => {
+      const r = listEl.getBoundingClientRect();
+      const dimEl = document.getElementById('ov-dim-readout');
+      if (dimEl) dimEl.textContent = `当前占位约 ${Math.round(r.width)} × ${Math.round(r.height)} px`;
+    });
+
+    // 渲染右侧点名芯片
+    const chipsEl = document.getElementById('member-sim-chips');
+    chipsEl.innerHTML = members.map(m => {
+      const isVisible = visibleSlotIds.includes(m.id);
+      const isOn = m.talk !== 'silent';
+      return `<button class="sim-chip ${isOn ? 'on' : ''} ${!isVisible ? 'folded' : ''}" data-id="${m.id}">${m.name}</button>`;
+    }).join('');
+    chipsEl.querySelectorAll('.sim-chip').forEach(btn => {
+      btn.onclick = () => {
+        const m = members.find(x => x.id === btn.dataset.id);
+        clock += 500;
+        if (m.talk === 'silent') { m.talk = 'talking'; m.start = clock; }
+        else { m.talk = 'silent'; m.end = clock; }
+        reconcileSlots();
+        renderAll();
+      };
+    });
+  }
+
+  // ====== 进出频道动态条 ======
+  let toastSeq = 0;
+  function pushToast(kind, nick) {
+    const feed = document.getElementById('activity-feed');
+    const div = document.createElement('div');
+    div.className = `activity-toast ${kind}`;
+    div.innerHTML = `<span class="act-sign">${kind === 'join' ? '+' : '-'}</span><span>${nick} ${kind === 'join' ? '进入频道' : '离开频道'}</span>`;
+    feed.appendChild(div);
+    while (feed.children.length > 3) feed.removeChild(feed.firstChild);
+    setTimeout(() => { if (div.parentNode) div.remove(); }, 4000);
+  }
+
+  // ====== 控件绑定 ======
+  const hostEl = document.getElementById('overlay-host');
+  const stageEl = document.getElementById('game-stage');
+  let curStyle = 'style-pills', curHl = 'hl-ring', curAlign = 'left', isEditing = false;
+
+  function updateDimReadout() {
+    requestAnimationFrame(() => {
+      const r = document.getElementById('voice-list').getBoundingClientRect();
+      const dimEl = document.getElementById('ov-dim-readout');
+      if (dimEl) dimEl.textContent = `约 ${Math.round(r.width)} × ${Math.round(r.height)} px`;
+    });
+  }
+
+  function syncHostClass() {
+    hostEl.className = `overlay-host ${curStyle} ${curHl} ${curAlign === 'right' ? 'align-right' : ''} ${isEditing ? 'editing' : ''}`;
+    updateDimReadout();
+  }
+
+  document.querySelectorAll('#grp-container .seg-btn').forEach(b => {
+    b.onclick = () => { pickSeg(b); curStyle = b.dataset.val; syncHostClass(); };
+  });
+  document.querySelectorAll('#grp-highlight .seg-btn').forEach(b => {
+    b.onclick = () => { pickSeg(b); curHl = b.dataset.val; syncHostClass(); };
+  });
+  document.querySelectorAll('#grp-avatar-mode .seg-btn').forEach(b => {
+    b.onclick = () => { pickSeg(b); avatarMode = b.dataset.val; renderAll(); };
+  });
+  document.querySelectorAll('#grp-bg .seg-btn').forEach(b => {
+    b.onclick = () => { pickSeg(b); stageEl.className = 'stage-area ' + b.dataset.val; };
+  });
+  document.querySelectorAll('#grp-scenario .seg-btn').forEach(b => {
+    b.onclick = () => { pickSeg(b); loadScenario(b.dataset.val); };
+  });
+  document.querySelectorAll('#grp-align .seg-btn').forEach(b => {
+    b.onclick = () => {
+      pickSeg(b);
+      curAlign = b.dataset.val;
+      hostEl.style.left = '';
+      hostEl.style.right = '';
+      hostEl.style.top = '32px';
+      syncHostClass();
+    };
+  });
+
+  document.getElementById('btn-sim-cutin').onclick = () => {
+    const k = members.find(m => m.id === '11');
+    if (!k) { loadScenario('large'); }
+    const target = members.find(m => m.id === '11');
+    clock += 500;
+    if (target.talk === 'silent') { target.talk = 'talking'; target.start = clock; }
+    else { target.talk = 'silent'; target.end = clock; }
+    reconcileSlots();
+    renderAll();
+  };
+  document.getElementById('btn-sim-join').onclick = () => {
+    const names = ['清风', '阿凯', 'Momo', '狙神老李'];
+    pushToast('join', names[(toastSeq++) % names.length]);
+  };
+  document.getElementById('btn-sim-leave').onclick = () => {
+    const names = ['夜猫子', 'Sora', '摸鱼达人'];
+    pushToast('leave', names[(toastSeq++) % names.length]);
+  };
+  document.getElementById('btn-sim-whisper').onclick = () => {
+    const m = members[1];
+    if (!m) return;
+    m.talk = m.talk === 'whispering' ? 'talking' : 'whispering';
+    renderAll();
+  };
+
+  function toggleEdit() {
+    isEditing = !isEditing;
+    document.getElementById('btn-toggle-edit').textContent = isEditing ? '锁定鼠标穿透' : '解锁拖拽模式';
+    document.getElementById('btn-toggle-edit').classList.toggle('primary', isEditing);
+    syncHostClass();
+  }
+  document.getElementById('btn-toggle-edit').onclick = toggleEdit;
+  document.getElementById('btn-quick-lock').onclick = toggleEdit;
+
+  // 滑块与色板
+  document.getElementById('rng-alpha').oninput = function() {
+    document.documentElement.style.setProperty('--ov-bg-alpha', (this.value / 100).toFixed(2));
+    document.getElementById('val-alpha').textContent = this.value + '%';
+  };
+  document.getElementById('rng-scale').oninput = function() {
+    document.documentElement.style.setProperty('--ov-scale', (this.value / 100).toFixed(2));
+    document.getElementById('val-scale').textContent = this.value + '%';
+  };
+  document.querySelectorAll('#grp-color .swatch').forEach(s => {
+    s.onclick = () => {
+      document.querySelectorAll('#grp-color .swatch').forEach(x => x.classList.remove('active'));
+      s.classList.add('active');
+      document.documentElement.style.setProperty('--accent', s.dataset.hex);
+      document.documentElement.style.setProperty('--accent-rgb', s.dataset.rgb);
+    };
+  });
+
+  // 编辑模式真实拖拽
+  let dragging = false, dragOffX = 0, dragOffY = 0;
+  hostEl.addEventListener('mousedown', e => {
+    if (!isEditing || e.target.tagName === 'BUTTON') return;
+    dragging = true;
+    const rect = hostEl.getBoundingClientRect();
+    const stageRect = stageEl.getBoundingClientRect();
+    dragOffX = e.clientX - rect.left;
+    dragOffY = e.clientY - rect.top;
+    hostEl.style.right = 'auto';
+    hostEl.style.left = (rect.left - stageRect.left) + 'px';
+    hostEl.style.top = (rect.top - stageRect.top) + 'px';
+  });
+  window.addEventListener('mousemove', e => {
+    if (!dragging) return;
+    const stageRect = stageEl.getBoundingClientRect();
+    const x = Math.max(8, Math.min(stageRect.width - 240, e.clientX - stageRect.left - dragOffX));
+    const y = Math.max(8, Math.min(stageRect.height - 120, e.clientY - stageRect.top - dragOffY));
+    hostEl.style.left = x + 'px';
+    hostEl.style.top = y + 'px';
+  });
+  window.addEventListener('mouseup', () => { dragging = false; });
+
+  // 初始化
+  loadScenario('large');
+  setTimeout(() => pushToast('join', '林深'), 400);
+</script>
+</body>
+</html>

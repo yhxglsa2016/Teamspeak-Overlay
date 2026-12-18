@@ -1,0 +1,35 @@
+# Node / pnpm / Frontend
+node_modules/
+dist/
+.vite/
+*.local
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# CMake / MSVC / TS3 Plugin build outputs
+ts3-plugin/build/
+ts3-plugin/out/
+*.dll
+*.pdb
+*.lib
+*.exp
+*.obj
+*.ts3_plugin
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs & Secrets
+logs/
+*.log
+ts3_bridge.ini
+config.json
+*.corrupt.*.json

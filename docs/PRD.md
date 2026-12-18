@@ -1,0 +1,479 @@
+# TeamSpeak Overlay — 产品需求与技术设计书（PRD & Technical Spec）
+
+> **文档版本**：v1.2 Final（已通过 Codex 二轮全方案终审，全部 P0 / P1 / P2 闭环，`Ready for M0`）
+> **UI 规范与原型**：[UI_SPEC.md](./UI_SPEC.md) · [prototype.html](./prototype.html)（注：原型仅作视觉参考，业务逻辑以本文档为准）
+> **目标平台**：Windows 10 / 11 (x64)
+> **技术栈**：Tauri v2（Rust + React 19 + TypeScript，`pnpm`，`NSIS` 安装包）+ TS3 C++17 Native Plugin（CMake / MSVC x64 `/MT` / Winsock2）
+> **核心原则**：不注入游戏进程、不读取游戏内存、不使用游戏 Hook，仅通过标准 Windows 桌面窗口及 TeamSpeak 客户端提供的数据接口工作；极低后台占用；多悬浮窗实例与状态彻底解耦。
+
+---
+
+## 1. 项目概览与范围边界
+
+### 1.1 项目背景与目标
+构建一款面向 Windows 游戏玩家的轻量化 TeamSpeak 桌面悬浮窗客户端（Overlay），解决在窗口化 / 无边框全屏游戏过程中无法直观看到“谁在说话”与“谁进出频道”的痛点，并为后续接入语音机器人（歌词悬浮窗）预留解耦的多悬浮窗管理架构。
+
+### 1.2 核心架构组成
+1. **桌面客户端（Tauri v2）**：
+   - 单实例常驻系统托盘，负责渲染独立悬浮窗与主设置界面。
+   - 负责多源语音数据汇聚、会话隔离与仲裁、状态分发、安全配置持久化、多屏 DPI 坐标管理与模拟预览。
+2. **双数据源接入**：
+   - **TS6（含 TS5）**：通过 TeamSpeak 官方 **Remote Apps WebSocket API**（默认 `ws://127.0.0.1:5899`）接入。
+   - **TS3（3.6.x Windows x64, API 26）**：通过本仓库统一开发的 **自制 C++17 插件（`.ts3_plugin`）** 实时采集事件，经本地 `127.0.0.1` 可信 TCP + NDJSON 主动推送给桌面客户端。
+3. **多悬浮窗体系（独立窗口实例与状态隔离，互不干扰）**：
+   - **悬浮窗 1（v1.0 核心交付）**：**语音悬浮窗**（当前频道成员常驻、说话高亮/沉默暗淡、超过 `N` 人动态席位折叠、闭麦/闭耳状态图标、进出频道临时动态条）。
+   - **悬浮窗 2（v2.0 扩展，v1.0 预留框架与配置节点）**：**语音机器人歌词悬浮窗**，与语音悬浮窗在窗口实例、坐标、样式、显隐开关与数据通道上完全独立。
+
+### 1.3 版本范围边界（In Scope vs. Out of Scope）
+
+| 维度 | v1.0（本期交付） | 后续规划（v1.1+ / v2.0） |
+| :--- | :--- | :--- |
+| **系统平台** | Windows 10/11 x64（`NSIS` 安装包 + WebView2 Runtime 引导检查） | macOS / Linux |
+| **游戏兼容范围** | 窗口化（正式支持）、无边框全屏（正式支持 + 事件驱动置顶恢复） | 独占全屏不保证可见；安全桌面/UAC 不支持；永不做进程注入或图形 Hook |
+| **TS6 接入** | 官方 Remote Apps WebSocket API（9 态认证状态机、DPAPI 密钥保护、双初始化路径） | 多服务器 Tab 同屏切换提示 |
+| **TS3 接入** | 自制 C++17 插件（SDK API 26, MSVC x64 `/MT`）+ 可信 TCP Bridge + `.ts3_plugin` 打包 | 自动更新检查 |
+| **悬浮窗 1（语音）** | 频道全员常驻、说话高亮/沉默暗淡、>N 人席位选择与行位分离折叠、进出动态条 | 拉取/缓存 TS 用户真实头像（v1.0 数据模型预留字段） |
+| **悬浮窗 2（歌词）** | 多悬浮窗管理框架、配置 Schema 预留（v1.0 不创建窗口、不监听端口） | 歌词悬浮窗 UI 渲染、机器人接入协议定型与实现 |
+| **设置与调试** | 连接管理、样式与行为配置、单实例锁、托盘控制、开机自启、**内置 Mock（含固定剧本）** | 主题预设导入导出、多语言 i18n |
+
+---
+
+## 2. 总体系统架构
+
+```mermaid
+flowchart LR
+    subgraph External["外部数据源"]
+        TS6["TS6 / TS5 Client<br/>Remote Apps WS (:5899)"]
+        TS3["TS3 Client + 自制插件<br/>(ts_overlay_bridge_win64.dll)"]
+        BOT["[v2.0 预留] 语音机器人"]
+    end
+
+    subgraph Core["Tauri v2 Rust 后端 (src-tauri)"]
+        SI["Single Instance Guard"]
+        TS6A["TS6 WS Adapter<br/>(9 态认证机 + 双路径初始化)"]
+        TS3S["TS3 Trusted TCP Bridge<br/>(127.0.0.1:23579 双向鉴权 NDJSON)"]
+        MOCK["Mock 模拟引擎<br/>(固定剧本 + 随机模拟)"]
+        ARB["Source Arbiter<br/>(会话隔离 + 优先级仲裁)"]
+        STORE["Unified Voice State Store<br/>(sessionId/revision/seq + 增量分发)"]
+        OM["Overlay Window Manager<br/>(多窗口/穿透/事件驱动TopMost/多屏DPI)"]
+        CFG["Config & DPAPI Secrets<br/>(schemaVersion + 原子写入 + INI 派生)"]
+        TRAY["System Tray & Optional Hotkey"]
+    end
+
+    subgraph UI["React 19 + TypeScript 多窗口前端"]
+        MAIN["主设置窗口<br/>(window: main)"]
+        OV1["悬浮窗 1: 语音状态<br/>(window: overlay-voice)"]
+        OV2["[v2.0 预留] 悬浮窗 2: 歌词<br/>(window: overlay-lyrics)"]
+    end
+
+    TS6 <-->|WebSocket| TS6A
+    TS3 <-->|Trusted TCP NDJSON| TS3S
+    BOT -.->|v2.0 扩展| Core
+
+    TS6A --> ARB
+    TS3S --> ARB
+    MOCK --> ARB
+    ARB --> STORE
+
+    STORE -->|定向快照 & 增量 Event/Channel| OV1
+    STORE -->|source://status| MAIN
+
+    MAIN <-->|Scoped Tauri Invoke| CFG
+    MAIN <-->|Scoped Tauri Invoke| OM
+    TRAY --> OM
+    TRAY --> MAIN
+```
+
+### 核心设计原则
+1. **单向状态流与增量推送**：所有来自 TS6、TS3 插件或 Mock 引擎的原始事件均在 Rust 后端归一化并打上会话版本号；初始化/切频道/重同步向 `overlay-voice` 定向推送全量快照，高频说话/属性变更推送小型增量，前端先完成监听再拉取当前快照并用 `revision` 消除竞态（若性能压测不达标则无缝切换为 Tauri Channel）。
+2. **多窗口实例与状态隔离**：每个悬浮窗对应独立的 Tauri `WebviewWindow`、`overlay_id`、独立配置节点与独立事件频道（说明：WebView2 共享宿主运行时，隔离边界为独立窗口实例与状态隔离，不承诺独立操作系统进程）。
+3. **宿主保护与故障隔离**：TS3 插件的网络故障、异常消息、连接失败及资源耗尽不得阻塞 TS3 宿主，通过严格线程生命周期管理与 C ABI 异常隔离降低宿主崩溃风险；TS6 未启动或拒绝授权时不得弹窗骚扰用户。
+
+---
+
+## 3. 数据源接入与协议规范
+
+### 3.1 统一内部领域模型（Rust & TypeScript 共享契约）
+
+> **精度规范**：所有跨 Rust / JS 边界的 64 位身份 ID（如 `connectionId`、`channelId`、`clientId`、`sessionId`）统一序列化为 **十进制字符串**，避免 JS `Number` 精度丢失。
+
+```ts
+export type DataSourceKind = "ts6" | "ts3" | "mock" | "none";
+export type DataSourceMode = "auto" | "ts6" | "ts3";
+export type TalkStatus = "silent" | "talking" | "whispering";
+export type SyncState = "syncing" | "ready" | "invalidated";
+
+export type Ts6AuthState =
+  | "disconnected"
+  | "connecting"
+  | "authenticating"
+  | "awaiting_approval"
+  | "authenticated"
+  | "synchronizing"
+  | "ready"
+  | "rejected"
+  | "incompatible";
+
+export interface SourceStatus {
+  mode: DataSourceMode;
+  activeSource: DataSourceKind;
+  ts6: {
+    authState: Ts6AuthState;
+    inServer: boolean;
+    ready: boolean;
+    lastError: string | null;
+  };
+  ts3: {
+    serverListening: boolean;
+    pluginConnected: boolean;
+    pluginAuthenticated: boolean;
+    inServer: boolean;
+    ready: boolean;
+    pluginVersion: string | null;
+    lastError: string | null;
+  };
+  mockEnabled: boolean;
+}
+
+export interface ChannelMember {
+  /** 在当前数据源与连接内唯一，如 "ts6:1:42" 或 "ts3:1:42" */
+  id: string;
+  nickname: string;
+  isSelf: boolean;
+  talkStatus: TalkStatus;
+  inputMuted: boolean;
+  outputMuted: boolean;
+  inputHardwareDisabled: boolean;
+  /** 是否处于离开/AFK 状态（TS3: CLIENT_AWAY, TS6: away） */
+  away: boolean;
+  /** 是否正在录制频道音频（TS3: CLIENT_IS_RECORDING, TS6: isRecording） */
+  isRecording: boolean;
+  /** 是否为优先发言者/指挥官（TS3: CLIENT_IS_PRIORITY_SPEAKER, TS6: prioritySpeaker / isPrioritySpeaker，以 M0 样本为准），联动高位席位 */
+  prioritySpeaker: boolean;
+  /** 本次开始说话时间戳（用于同时发言超限时“先发言优先”） */
+  talkStartedAtMs: number | null;
+  /** 最近一次结束说话时间戳（用于 15 秒最近发言优先期计算） */
+  lastTalkEndedAtMs: number | null;
+  /** 预留给后续头像缓存功能，v1.0 为 null */
+  avatarHash: string | null;
+  avatarUrl: string | null;
+}
+
+export interface VoiceSnapshot {
+  /** 标识本次有效连接/频道会话，切换或重连时递增 */
+  sessionId: string;
+  source: DataSourceKind;
+  connectionId: string | null;
+  selfClientId: string | null;
+  syncState: SyncState;
+  /** 单调递增快照版本号，用于前端去重与消除初始化竞态 */
+  revision: number;
+  serverName: string | null;
+  channelId: string | null;
+  channelName: string | null;
+  members: ChannelMember[];
+  updatedAtMs: number;
+}
+
+export interface VoiceDeltaEvent {
+  sessionId: string;
+  /** 所属快照版本号；同一 revision 内 sequence 从 1 单调递增 */
+  revision: number;
+  sequence: number;
+  kind: "talk_changed" | "member_updated" | "member_joined" | "member_left";
+  memberId: string;
+  /** 根据 kind 携带最小必要变更载荷；字段缺失保持原值，显式 null 清空可空时间戳 */
+  patch?: Partial<ChannelMember>;
+  member?: ChannelMember;
+  timestampMs: number;
+}
+
+export type ActivityKind = "join" | "leave";
+
+export interface ChannelActivityEvent {
+  eventId: string;
+  sessionId: string;
+  source: DataSourceKind;
+  kind: ActivityKind;
+  memberId: string;
+  nickname: string;
+  reason: string;
+  timestampMs: number;
+}
+```
+
+### 3.2 会话重置与多源仲裁策略（Source Arbiter）
+
+#### 会话强制重置规则
+发生以下任一场景时，必须递增 `sessionId`、清空旧会话的成员表/发言状态/动态条，并通过新快照恢复；**重同步（`syncState === "syncing"`）期间严禁生成任何进出频道动态条**：
+1. 数据源切换（含手动切换与自动切换）
+2. 自己切换频道
+3. 当前服务器 Tab 切换
+4. WebSocket 或 TCP 断线重连
+5. 客户端断开服务器
+6. Mock 模拟模式开启或关闭
+
+#### 仲裁优先级（仅 `ready === true` 即已完成当前频道成员同步的数据源参与仲裁）
+1. **Mock 临时接管**：开启 Mock 时强制覆盖真实源（含手动模式），关闭后立即恢复原模式并触发真实源快照重同步。
+2. **用户手动锁定源**（`mode === "ts6"` 或 `mode === "ts3"`）：若手动指定的源未就绪，直接展示空快照，**绝不静默回退到另一数据源**。
+3. **自动模式（`mode === "auto"`）**：
+   - 若仅有一端 `ready == true`，选中该端。
+   - 若两端同时 `ready == true`，优先级为：**自己最近 30 秒内实际发言的数据源 > 当前仍然有效的活动数据源（最短保持 10 秒防抖，但可被另一端“自己真实发言”或当前源失效立即打断） > 设置页配置的默认优先源（默认 TS6）**。
+4. 若两端均未就绪：`activeSource = "none"`，向语音悬浮窗发送空快照。
+
+---
+
+### 3.3 TS6（含 TS5）官方通道适配器规范
+
+- **连接地址**：`ws://127.0.0.1:<port>`，默认端口 `5899`（设置页可配）。
+- **前置引导**：需在 TS6 `Settings → Remote Apps` 中启用本地连接；M0 阶段需采集目标 TS6 客户端的脱敏真实协议样本作为 M2 解析与单测基线。
+- **应用标识**：`identifier` 使用项目自有唯一标识（如 `io.github.teamspeak-overlay.client`），禁止使用易被误认为官方应用的 `com.teamspeak.*`。
+- **9 态认证与重连状态机**：
+  - `Disconnected` → `Connecting` → `Authenticating` → `AwaitingApproval`（禁止在等待期间重复发送授权请求）→ `Authenticated` → `Synchronizing`（等待自身 ID 与当前频道成员完整）→ `Ready`。
+  - `Rejected`（用户拒绝授权或密钥被撤销）：**立即停止自动重复弹窗申请**，在设置页展示状态并提供「重新配对」按钮与 TS6 端撤销旧授权指引。
+  - `Incompatible`（协议版本/关键结构不兼容）：保留脱敏诊断信息并在设置页提示。
+  - **密钥保留**：认证成功但响应未下发新 `apiKey` 时，保留本地已保存的有效密钥。
+  - **重连退避**：指数退避（1s → 2s → 4s → 上限 8s）并加入 ±20% 随机抖动。
+- **双初始化路径兼容**：
+  - **路径 A（TS6 已在服务器，后启动 Overlay）**：从 `auth` 响应中的 `connections` / `currentConnectionId` / `clientInfos` / `channelInfos` 构建初始状态。
+  - **路径 B（先启动 Overlay，TS6 后进入服务器）**：`auth` 返回空 `connections`，后续通过 `connectStatusChanged`、`channels`、`channelsSubscribed`、`serverPropertiesUpdated`、`channelPropertiesUpdated`、`clientMoved`、`clientPropertiesUpdated` 分阶段完成同步后进入 `Ready`。
+- **宽容解析与防污染规则**：
+  - 兼容字段别名（如 `inputMuted` / `input_muted`、`prioritySpeaker` / `isPrioritySpeaker` 等，以 M0 实测样本冻结映射表）。
+  - 初始快照中 `away` / `isRecording` / `prioritySpeaker` 若缺失，默认视为 `false`；增量事件中**字段缺失表示保持原值**，只有明确的 `false` / `0` 才覆盖已有布尔状态。
+  - 缺失 `clientId` 的 `clientSelfPropertyUpdated` 自动绑定到当前连接的 `selfClientId`。
+  - 未知 ID / 非法枚举不得凭空创建成员；频道外耳语（非当前频道成员发来）不得把对方写入当前频道成员列表。
+  - 不假设 `connectStatusChanged` 必然等同于用户切换服务器 Tab，按 M0 实测样本实现当前连接跟踪。
+
+---
+
+### 3.4 TS3 自制插件与可信 TCP Bridge 规范
+
+#### 3.4.1 SDK 依赖与 C++17 构建约束
+- **支持范围**：v1.0 明确支持 **TS3 Client 3.6.x Windows x64（Plugin SDK API 26）**。
+- **SDK 获取方式**：
+  - 首选 **CMake `FetchContent`** 拉取官方 `teamspeak/ts3client-pluginsdk` 并锁定 API 26 对应完整 Git Commit Hash + 校验值（不直接将受版权声明约束的官方头文件硬拷贝进本仓库）。
+  - 同时支持 `-DTS3_SDK_DIR=<local_path>` 本地路径覆盖，供离线或受限网络构建。
+- **编译与 ABI 规范**：
+  - 工具链：MSVC x64 Release，静态链接 CRT（`/MT`），确保在**未安装 Visual Studio / VC++ Redistributable 的干净 Windows 系统**中可直接被 TS3 加载。
+  - 严格遵循官方 C ABI（`extern "C"` 与导出声明），完整实现 `ts3plugin_setFunctionPointers`、`ts3plugin_init`、`ts3plugin_shutdown` 等必需入口。
+  - 所有由 SDK 分配的返回内存均使用 `ts3Functions.freeMemory` 释放；**严禁 C++ 异常跨越 C ABI 边界**（所有导出回调外层加 `noexcept` / `try-catch(...)` 兜底）。
+  - 头文件顺序：`winsock2.h` / `ws2tcpip.h` 必须位于 `windows.h` 之前（并定义 `WIN32_LEAN_AND_MEAN`）。
+
+#### 3.4.2 回调全集、线程模型与卸载生命周期
+- **完整回调监听**：
+  - 发言与连接：`ts3plugin_onTalkStatusChangeEvent`、`ts3plugin_onConnectStatusChangeEvent`、`ts3plugin_onServerStopEvent`、`ts3plugin_currentServerConnectionChanged`
+  - 频道与成员移动：`ts3plugin_onClientMoveEvent`、`ts3plugin_onClientMoveMovedEvent`、`ts3plugin_onClientMoveTimeoutEvent`、`ts3plugin_onClientMoveSubscriptionEvent`（订阅可见性变化与真实进出区分，不触发虚假动态条）、`ts3plugin_onClientKickFromChannelEvent`、`ts3plugin_onClientKickFromServerEvent`、`ts3plugin_onClientBanFromServerEvent`、`ts3plugin_onChannelSubscribeFinishedEvent`
+  - 属性与频道信息：`ts3plugin_onUpdateClientEvent`、`ts3plugin_onClientSelfVariableUpdateEvent`、`ts3plugin_onUpdateChannelEditedEvent`
+- **多服务器 Tab 策略**：v1.0 仅跟踪当前选中的 `serverConnectionHandlerID`。插件启动时主动调用 `getCurrentServerConnectionHandlerID` 并在已连入状态（`STATUS_CONNECTION_ESTABLISHED`）下主动生成快照；切换 Tab 后重新抓快照，非当前 Handler 的事件一律忽略。
+- **枚举细节**：
+  - `STATUS_TALKING_WHILE_DISABLED = 2`（闭麦状态下说话）映射为 `"silent"`，不触发高亮也不抢占席位。
+  - 注意 `HARDWAREINPUT_DISABLED = 0`（0 表示禁用，1 表示启用），正确转换为布尔字段 `inputHardwareDisabled`。
+- **线程分工与安全卸载（`ts3plugin_shutdown`）**：
+  - 回调线程仅查询必要 SDK 数据、深拷贝为纯值对象入队、更新内部状态缓存，**绝不持锁执行网络 I/O**；发送线程不调用未经确认线程安全的 SDK 函数，不保存任何 SDK 裸指针。
+  - `shutdown` 严格执行 6 步：① 置位停止标志拒绝新任务 → ② 唤醒条件变量通知后台线程退出 → ③ 关闭/取消阻塞中的 Socket（`shutdown` + `closesocket`）→ ④ `thread.join()` 等待工作线程完全退出 → ⑤ 清理队列与 `WSACleanup()` → ⑥ 返回允许 DLL 卸载。
+
+#### 3.4.3 可信本地 TCP Bridge 协议（双向鉴权 + NDJSON）
+- **绑定与安全**：
+  - Rust Server 仅绑定 `127.0.0.1:<port>`（默认 `23579`），绑定前启用 `SO_EXCLUSIVEADDRUSE` 防止端口冲突被静默掩盖。
+  - **双向共享密钥与 DPAPI 契约**：
+    - `config.json` **不包含任何密钥**；TS6 `apiKey` 始终仅由 Rust 后端通过 Windows DPAPI（CurrentUser）加解密管理。
+    - Bridge 256-bit 随机共享密钥由 Rust 生成，并以 **Base64 编码的 DPAPI（CurrentUser）密文 `tokenDpapi`** 写入派生文件 `%APPDATA%\TeamSpeakOverlay\ts3_bridge.ini`（仅含 `port` 与 `tokenDpapi`，文件 ACL 限制当前用户访问）。
+    - TS3 C++ 插件读取 `ts3_bridge.ini` 后，通过 Windows 原生 `CryptUnprotectData`（`crypt32.lib`）在内存中解密 `tokenDpapi` 并用于 HMAC 计算，**严禁落盘明文**。（说明：CurrentUser DPAPI 用于防静态明文泄露与跨用户读取，不承诺隔离同 Windows 用户下的恶意进程。）
+  - **线协议握手流程**（超时 5 秒，HMAC 算法固定为 **HMAC-SHA256**，Nonce 为 16 字节小写 hex，证明值为小写 hex；v1.0 仅允许 1 个已认证插件会话，新合法连接替代旧死连接）：
+    1. Plugin → Server：`{"v":1,"type":"hello","pluginVersion":"1.0.0","ts3ApiVersion":26,"clientNonce":"<32hex>","tsMs":...}`
+    2. Server → Plugin：`{"v":1,"type":"challenge","serverNonce":"<32hex>","serverProof":"<hmac_sha256(token, clientNonce + ':' + serverNonce)>"}`
+    3. Plugin 校验 `serverProof`（防止误连占端口的无关程序）后回复：`{"v":1,"type":"auth","clientProof":"<hmac_sha256(token, serverNonce + ':' + clientNonce)>"}`
+    4. Server 校验通过回复 `{"v":1,"type":"auth_ok","bridgeSessionId":"..."}`；未认证前任何数据帧立即断开。
+- **消息传输与健壮性**：
+  - 显式区分 `bridgeSessionId`（TCP 连接会话）与 `voiceSessionId`（语音频道会话）；所有数据帧携带 `bridgeSessionId` 与单调递增 `seq`；单帧默认上限 `64 KiB`（读取阶段流式限长防 OOM；大频道快照超过 `64 KiB` 时拆分为 `snapshot_chunk` 按 `chunkIndex`/`totalChunks` 重组，总上限 `512 KiB`）。
+  - 完整处理 TCP 拆包、粘包、部分发送（loop send）、UTF-8 与 JSON 控制字符转义、非法 JSON/未知类型安全丢弃或断连。
+  - **队列溢出与状态恢复（替代简单丢旧事件）**：
+    - 有界队列对同一 `clientId` 的 `talk` / `member_update` 允许合并覆盖为最新状态。
+    - 一旦发生无法安全合并的事件丢失（如成员进出队列溢出），立即丢弃待发增量并将当前会话标记为 `needs_resync`，由回调/状态缓存重新生成最新完整 `snapshot` 优先发送；Server 侧检测到 `seq` 断层时也可下发 `{"v":1,"type":"resync_req"}`。
+  - 心跳保持 5 秒发送 `ping`、15 秒无帧判超时；插件每次重连前**重新读取 `ts3_bridge.ini`**，用户修改端口后插件自动重连新端口，无需重启 TS3。
+
+#### 3.4.4 `.ts3_plugin` 打包与安装规范
+- 统一产物命名：DLL 固定为 `plugins/ts_overlay_bridge_win64.dll`，打包文件为 `ts_overlay_bridge.ts3_plugin`（ZIP 根目录直接包含 `package.ini` 与 `plugins/`，不得多套一层外层目录）。
+- `package.ini` 使用 UTF-8 无 BOM 扁平键值对格式（M0 实机验证安装器兼容性）：
+  ```ini
+  Name = TeamSpeak Overlay Bridge
+  Type = Plugin
+  Author = TeamSpeak Overlay
+  Version = 1.0.0
+  Platforms = win64
+  Description = Streams live talk status and channel events to TeamSpeak Overlay via local TCP.
+  ```
+- 设置页提供 `.ts3_plugin` 目录打开按钮，并附带 Windows 未关联 `.ts3_plugin` 时调用 TS3 `package_inst.exe` 的手动安装指引。
+
+---
+
+## 4. 多悬浮窗框架与二期歌词扩展设计
+
+### 4.1 独立窗口管理与防白闪/防抢焦点机制
+
+| 窗口属性（Tauri JSON / Rust） | 推荐值 | 说明 |
+| :--- | :--- | :--- |
+| `transparent` | `true` | WebView 与页面 `html/body` 均设为透明，半透明背景由 CSS 控制 |
+| `decorations` | `false` | 移除系统边框与标题栏 |
+| `shadow` | `false` | 防止透明窗口出现矩形阴影/黑框 |
+| `alwaysOnTop` | `true` | 配合事件驱动置顶恢复 |
+| `skipTaskbar` | `true` | 结合 `WS_EX_TOOLWINDOW` 兜底验证任务栏与 Alt+Tab 均隐藏 |
+| `focus` / `focusable` | `false` | 禁止创建及锁定时激活抢占游戏焦点 |
+| `visible` | 初始 `false` | **必须隐藏创建**，避免 WebView2 初始化白闪 |
+| `resizable` | `false` | 禁用系统边缘拖拽 |
+| `ignoreCursorEvents` | `true`（锁定时） | 启用 `WS_EX_TRANSPARENT \| WS_EX_LAYERED` |
+
+**5 步无白闪初始化顺序**：
+1. 以 `visible: false` 隐藏创建 `overlay-voice`。
+2. WebView2 与前端加载完成并设置透明背景样式。
+3. Rust 窗口管理器统一应用位置、尺寸、穿透、防激活与 `WS_EX_TOOLWINDOW` 兜底校验（每次切换锁定、重新显示或重建后均复核样式，防止 Tao 重算扩展样式时覆盖自定义标志）。
+4. 前端注册事件监听并拉取当前快照。
+5. 有有效内容（或处于编辑模式）时以无激活方式显示窗口。
+
+**事件驱动置顶恢复（禁止常驻高频定时轮询 TopMost）**：
+仅在以下事件触发时调用 Win32 `SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE)`（绕过 Tao 属性相同跳过调用的限制）：
+- Overlay 重新显示
+- 检测到前台窗口切换（无边框全屏游戏切回）
+- 显示器拓扑、分辨率或 DPI 变化
+- 系统休眠恢复
+- 用户从系统托盘触发「恢复置顶」
+
+### 4.2 窗口生命周期、编辑模式与多屏 DPI 适配
+- **生命周期与异常恢复**：
+  - `locked` 视为**运行时交互状态**而非持久化开锁态：**每次应用启动（包括上次异常崩溃后重启）一律默认恢复锁定穿透模式**，绝不允许透明窗口意外拦截鼠标。
+  - 无有效语音源且已锁定时自动隐藏窗口；无有效语音源且处于编辑模式时显示 3~4 条静态占位示例供对准位置。
+  - 用户通过托盘隐藏悬浮窗时保留最新数据状态但停止前端渲染动画。
+- **编辑模式切换**：
+  - 设置页按钮 + 系统托盘菜单均可切换「锁定穿透 / 解锁编辑」。
+  - 编辑模式优先保持不抢焦点（`WS_EX_NOACTIVATE`），仅恢复鼠标交互与拖拽条（M0 实机验证拖拽兼容性）；拖拽结束防抖 300ms 保存坐标。
+  - **可选全局快捷键**：**默认禁用**；开启并录制时若发生系统热键冲突，明确提示错误并保留原有效配置。
+- **多显示器与混合 DPI 规则**：
+  - 合法支持多显示器负坐标（如副屏在主屏左侧/上方）。
+  - 保存所属显示器标识 + 相对工作区的逻辑坐标；窗口尺寸、系统 DPI（100%/125%/150%/200%）与用户缩放比例分别管理。
+  - 启动或显示器拓扑变更时**校验完整窗口矩形**是否可见（非仅检查左上角），拔出副屏越界时自动回退至主屏安全位置 `(24, 24)`；跨不同 DPI 显示器拖动时重新计算物理尺寸。
+
+### 4.3 二期「语音机器人歌词悬浮窗」预留规范（v2.0）
+- v1.0 在 `OverlayRegistry` 与 `AppConfig.overlays` 中预留 `lyrics` 节点（位置、显隐、外观等基础结构），但 **v1.0 不创建 `overlay-lyrics` 窗口、不监听任何歌词端口**。
+- 二期具体接入方式（本地 HTTP / WebSocket / 远程机器人中继）延后至 v2.0 需求评审时再最终锁定，避免过早绑定回环限制。
+
+---
+
+## 5. 悬浮窗 1：语音悬浮窗详细产品与交互规格
+
+### 5.1 视觉风格与成员行设计（详见 [UI_SPEC.md](./UI_SPEC.md)）
+- **整体风格**：FPS 低遮挡**独立轻量胶囊条 + `18px` 圆形头像亮环**（行高 `26px`，贴合昵称自适应宽度 `104~168px`）；支持背景透明度（0% ~ 90%，默认 58%）、整体缩放（75% ~ 150%，默认 100%）、高亮色（默认 `#22C55E`）、左/右对齐方向。
+- **布局稳定性**：成员行采用**固定行高与稳定宽度**，说话时通过头像外圈亮环、文字纯白与淡主题色底纹强调，**严禁通过字重加粗导致文字宽度跳变或行抖动**。
+- **昵称安全渲染**：严格按纯文本渲染，正确处理 Emoji、组合字符与截断（`ellipsis`），过滤不可见异常控制字符。
+- **单行元素与右侧防拥挤规则**：
+  - 左侧：统一 `18px` 圆形头像槽位（v1.0 首字母微标，v1.1 真实头像零布局改动无缝替换；说话亮主题色外环、耳语亮琥珀色 `#F59E0B` 外环、沉默降亮降饱和）。
+  - 中间：昵称（`12px`，`max-width: 110px`）。
+  - 右侧状态图标区：**最多显示 2 个 `12px` 图标（最大锁死 `27px` 宽）**，按优先级 `正在录音 > 离开(Away) > 闭耳 > 闭麦/硬件无麦` 展示，且 `Away` 互斥替代闭麦/闭耳。
+
+### 5.2 超过 `N` 人动态席位折叠算法（席位选择与视觉行位分离）
+设配置项 `maxVisibleUsers = N`（默认 `8`，范围 `3 ~ 20`，大小频道统一以 `N` 为阈值，不硬编码 `8`）：
+
+1. **核心约束**：
+   - 成员列表显示行数**严格 `<= N`**。
+   - 正在说话人数 `<= N` 时，保证所有当前频道发言者可见。
+   - 正在说话人数 `> N` 时，**优先保留正在说话的 `prioritySpeaker`（指挥官）与已可见发言者**（其余按 `talkStartedAtMs` 先发言优先，相同时间按稳定 `memberId` 决胜），底部折叠角标额外提示隐藏发言者数量，例如：**`+4 人 · 2 说话中`**。
+2. **当 `members.length <= N`**：
+   - 全员展示，按 **`isSelf desc, prioritySpeaker desc, nickname asc, id asc`** 稳定排序（自己与优先发言者自然位居高位），仅做高亮过渡，列表不上下跳动。
+3. **当 `members.length > N`（席位选择与视觉排列分离）**：
+   - **目标席位优先级**：
+     1. 当前正在说话 / 耳语（`talkStatus !== "silent"`，同级内 `prioritySpeaker` 优先）
+     2. 刚结束发言的短期保护成员（`lastTalkEndedAtMs` 在 `1,500ms` 内，允许被新的真实发言者抢占）
+     3. 优先发言者（`prioritySpeaker === true`，常驻前排保护，不被普通沉默成员挤进折叠区）
+     4. 最近 `15 秒` 内发过言的成员（从 `lastTalkEndedAtMs` 起算）
+     5. 自己（`isSelf == true`）
+     6. 其他沉默成员（按 `nickname asc, id asc` 补位）
+   - **行位稳定替换规则**：
+     - 已经在可见 `N` 槽位中的成员**尽量保持原行位置不变**。
+     - 当屏幕外成员 K 开口说话需要顶入时，优先替换当前 `N` 槽位中优先级最低的一名沉默成员所在的那一行，其余 `N-1` 行原地不动；K 停止说话后无需立刻把原成员换回。
+     - **满席全员发言例外规则**：当 `N` 个可见槽位全部都在发言、且新开口者具备更高入选资格时，按 **`prioritySpeaker 优先 → 已可见优先 → talkStartedAtMs 升序 → memberId 升序`** 计算最终入选 `N` 人，新入选者直接替换落选者所在行，其余 `N-1` 行保持原位。
+   - **时间与防抖参数**：
+     - 新发言者进入延迟：`0 ms`
+     - 发言结束视觉高亮缓冲：`250 ms`
+     - 席位短期保护：`1,500 ms`
+     - 最近发言优先期：`15 s`（配合轻量到期定时器，即使无新语音事件到达，到期后也能按需更新席位状态）
+     - 颜色/透明度动画：`120 ~ 180 ms`
+
+### 5.3 进出频道临时动态条（Activity Feed）
+- **展开方向**：默认位于成员列表上方；当悬浮窗位于屏幕边缘导致上方空间不足时，**自动向屏幕剩余空间更充足的一侧展开**（上方不足则向下展开，下方不足则向上展开）。
+- **内容与限流**：`+ {nickname} 进入频道` / `- {nickname} 离开频道`；默认停留 `4 秒`（可配 `2 ~ 10s` 或关闭），最多同时显示 `3 条`，超额淘汰最早一条；重同步/自己切频道期间静默不触发。
+
+---
+
+## 6. 设置界面、单实例、系统托盘与模拟预览
+
+### 6.1 单实例、端口冲突与配置一致性
+- **单实例锁**：v1.0 必选 `tauri-plugin-single-instance`，作为 Rust 端**第一个注册的插件**；二次启动时仅唤起已有主窗口，不重复创建托盘/悬浮窗/TCP Server/热键。
+- **配置唯一真相源**：
+  - 统一路径：`%APPDATA%\TeamSpeakOverlay\`（Rust 与 TS3 插件解析完全一致）。
+  - 主配置文件 `config.json`（含 `schemaVersion`、迁移逻辑与损坏时自动备份并恢复默认配置）为唯一真相源；`ts3_bridge.ini` 为派生文件，插件只读。
+  - **端口修改原子流程与失败恢复**：校验端口合法性且不与 TS6 端口相同 → 尝试绑定新端口（`SO_EXCLUSIVEADDRUSE`）→ 绑定成功后先原子写入 `config.json` 再原子重写 `ts3_bridge.ini`；若 INI 写入失败则回滚 `config.json` 与监听端口并报错；每次启动时主动校验并重新派生 `ts3_bridge.ini` 以自愈历史不一致。
+- **密钥安全与窗口权限**：
+  - TS6 `apiKey`（仅 Rust）与 Bridge 共享 `tokenDpapi`（Rust 加密、C++ 插件内存解密）均由 **Windows DPAPI（CurrentUser）** 保护，不进入前端 React 状态、不落明文到 `config.json` 或 `ts3_bridge.ini`、Debug 原始日志同样强制脱敏。
+  - Tauri v2 Capabilities 与自定义 Command 均显式按窗口鉴权（校验 `window.label()`）：`overlay-voice` 仅允许只读拉取状态、保存自身拖拽坐标与触发自身锁定；配置修改/配对/托盘控制仅限 `main` 窗口调用。
+
+### 6.2 设置界面与系统托盘
+- **设置页模块**：连接与数据源（TS6 状态与配对、TS3 状态/端口/插件安装指引、Mock 预览面板）、语音悬浮窗（显隐/锁定/重置位置、最大人数 `N`、动态条设置、外观与对齐）、扩展悬浮窗（v2.0 歌词占位卡片）、通用与系统（开机自启、关闭最小化到托盘、默认禁用的快捷键录制、结构化分级轮转日志与一键打开目录）。
+- **Mock 模拟预览**：支持**可重复的固定测试剧本**（如“12 人频道插话与进出剧本”）以及手动触发按钮（模拟 5 人/12 人、第 11 人说话、10 人同时说话、进出频道、闭麦/闭耳）。
+- **系统托盘**：左键/双击唤起设置页；右键菜单提供「显示/隐藏 语音悬浮窗」「解锁位置/锁定穿透」「恢复悬浮窗置顶」「打开设置」「退出程序（释放监听与热键、保存配置）」。
+
+---
+
+## 7. Monorepo 目录结构与固定工具链
+
+- **前端包管理器**：固定 **`pnpm`**（统一 `pnpm-lock.yaml` 与构建脚本）。
+- **安装包格式**：Windows **`NSIS`**（Tauri v2 bundle，检测并在缺失时引导安装 WebView2 Runtime）。
+- **目录结构**：保持 `src/`（React 19 + TS + Tailwind v4 + Vitest）、`src-tauri/`（Tauri v2 Rust 后端）、`ts3-plugin/`（CMake + C++17 + `scripts/pack-plugin.ps1`）、`docs/PRD.md`。
+
+---
+
+## 8. 性能与质量验收口径
+
+| 指标 | 可复现验收口径 |
+| :--- | :--- |
+| **空闲 CPU** | Release 构建，稳定运行 5 分钟，平均 `< 1%` |
+| **活跃 CPU** | 20 人频道持续交替发言，平均 `< 2%` |
+| **内存占用** | 主进程与关联 WebView2 进程分别记录，总计 `150 MB` 为优化目标，M4 实测确定硬上限 |
+| **发言延迟** | 从后端收到协议事件至悬浮窗**首次视觉变化**，P95 `< 50 ms`（不以 120~180ms 动画结束计） |
+| **稳定性** | 连续运行 8 小时无持续内存/句柄泄漏；100+ 人大频道快照不崩溃 |
+
+---
+
+## 9. 分阶段实施里程碑（M0 ~ M4）与关键验收用例
+
+### 里程碑规划
+
+| 阶段 | 核心交付与验证目标 |
+| :--- | :--- |
+| **M0 技术验证（防返工前置）** | ① 验证 Tauri v2 在 Windows 无边框游戏下透明/无白闪/穿透/不抢焦点/置顶恢复；② 采集目标 TS6 客户端脱敏 Remote Apps 真实报文样本；③ 编译最小 TS3 API 26 插件并验证 `.ts3_plugin` 在 TS3 3.6.x 中加载与卸载无崩溃。 |
+| **M1 工程骨架 + 语音悬浮窗 + Mock** | 单实例锁、配置与 `schemaVersion`、多窗口管理器、多屏 DPI 防越界、托盘、语音悬浮窗 UI、席位与行位分离算法（含 `vitest` 单测）、固定剧本 Mock 引擎。 |
+| **M2 TS6 适配器 + Source Arbiter** | 9 态认证状态机、DPAPI 存储 `apiKey`、双路径初始化、增量解析、会话隔离与自动/手动仲裁。 |
+| **M3 TS3 插件 + 可信 TCP Bridge** | 完整 C++17 插件（15 回调 + 安全卸载 + 合并/重同步队列）、Rust 双向鉴权 Bridge Server + 单测、CMake + `pack-plugin.ps1` 一键打包。 |
+| **M4 系统集成与发布验收** | 开机自启、可选全局快捷键、结构化轮转脱敏日志、NSIS 打包、干净 Windows 无 VS 环境插件加载与全量异常用例回归。 |
+
+### 关键异常与边界验收用例矩阵
+
+| 编号 | 测试场景 | 预期结果 |
+| :--- | :--- | :--- |
+| **W01** | 游戏与桌面连续 Alt+Tab 50 次 | 悬浮窗不抢焦点，切回游戏后置顶可恢复 |
+| **W02** | 连续锁定/解锁切换 100 次 | 无黑框/白闪，无残留鼠标拦截 |
+| **W03** | 双屏混合 DPI（如 100% + 150%），拔掉副屏 | 完整矩形校验触发，自动回到主屏可见区 |
+| **W04** | 编辑模式下强杀进程并重启 | 重启后默认强制恢复锁定穿透，不拦鼠标 |
+| **T601** | Overlay 先启动，TS6 后加入服务器 | 经分阶段事件完成同步并正确显示成员 |
+| **T602** | TS6 已在服务器内，后启动 Overlay | 正确解析 `auth` 初始快照 |
+| **T603** | TS6 拒绝授权或撤销密钥 | 进入 `Rejected`，不反复弹窗骚扰 |
+| **T604** | TS6 双服务器切换及 Client ID 复用 | `sessionId` 隔离，无跨服成员污染 |
+| **T301** | TS3 已在频道内时启用插件 | 主动查询当前 Handler 并推送完整快照 |
+| **T302** | TS3 正在网络发送时禁用/卸载插件 | 优雅停止线程与 Socket，无卡死、无宿主崩溃 |
+| **T303** | TS3 事件队列突发溢出 | 触发 `needs_resync` 重发快照，无永久亮灯 |
+| **B01** | TCP 拆包、粘包、超长帧、非法 JSON | 正确重组或安全断开，服务端不崩溃 |
+| **B02** | 非授权本地进程连接 Bridge 端口 | 握手认证失败立即断开，拒绝接收任何数据 |
+| **C01** | 重复启动桌面客户端 | 单实例锁生效，仅唤起已有设置窗口 |
+| **C02** | 运行中修改 Bridge 端口 | 先验证绑定再原子写配置，插件自动重连无需重启 TS3 |
+| **S01** | 12 人频道快速轮流插话 | 已可见成员行位稳定不乱跳，仅替换最低优先级沉默行 |
+| **S02** | 12 人频道中 10 人同时说话，最大席位 `N = 8`（含 `prioritySpeaker` 插话） | 严格限制 8 行，`prioritySpeaker` 优先可见，底部显示 `+4 人 · 2 说话中` |
+| **S03** | 人数在 `N` 与 `N+1` 间反复进出 | 过渡平稳，无列表整体剧烈跳动 |
+| **A01** | Mock 与真实语音源反复切换 | 清空旧会话与动态条，无残留与虚假进出提示 |
