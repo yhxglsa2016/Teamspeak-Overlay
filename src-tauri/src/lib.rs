@@ -3,6 +3,7 @@ pub mod logging;
 pub mod overlay;
 pub mod platform;
 pub mod sources;
+pub mod tray;
 pub mod voice;
 
 mod commands;
@@ -44,6 +45,7 @@ pub fn run() -> Result<(), StartupError> {
             };
             app.manage(config);
 
+            let initial_voice_visible = initial_voice.visible;
             let overlay_manager = overlay::OverlayManager::new(app.handle().clone(), initial_voice);
             app.manage(overlay_manager);
 
@@ -77,7 +79,18 @@ pub fn run() -> Result<(), StartupError> {
                             });
                         }
                     }
-                    voice::VoiceEvent::Activity(_) | voice::VoiceEvent::SourceStatus(_) => {}
+                    voice::VoiceEvent::Activity(_) => {}
+                    voice::VoiceEvent::SourceStatus(status) => {
+                        let active_source = status.active_source;
+                        let app = handle.clone();
+                        if let Err(error) = handle.run_on_main_thread(move || {
+                            if let Some(tray) = app.try_state::<tray::TrayController>() {
+                                tray.sync_active_source(active_source);
+                            }
+                        }) {
+                            tracing::warn!(%error, "调度托盘状态同步失败");
+                        }
+                    }
                 }
             }));
             app.manage(Arc::clone(&voice_store));
@@ -88,7 +101,20 @@ pub fn run() -> Result<(), StartupError> {
                 .ok_or("缺少语音悬浮窗配置")?;
             app.state::<overlay::OverlayManager>()
                 .initialize_voice_window(window.hwnd()?.0)?;
-            tracing::info!("应用窗口与多悬浮窗管理器初始化完成");
+
+            let active_source = app
+                .state::<Arc<voice::VoiceStateStore>>()
+                .source_status()
+                .map(|status| status.active_source)
+                .unwrap_or_default();
+            let tray = tray::TrayController::new(
+                app.handle(),
+                true,
+                initial_voice_visible,
+                active_source,
+            )?;
+            app.manage(tray);
+            tracing::info!("应用窗口、多悬浮窗管理器与系统托盘初始化完成");
             Ok(())
         })
         .on_window_event(|window, event| {

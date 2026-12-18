@@ -1,0 +1,385 @@
+import {
+  CONFIG_RANGES,
+  type AppConfig,
+  type DataSourceMode,
+  type OverlayAlign,
+  type PreferredSource,
+  type VoiceOverlayConfig,
+} from "../../types/config";
+import type { MockAction, MockPreset, MockRuntimeState, MockScriptId } from "../../types/mock";
+import type { VoiceOverlayRuntimeState } from "../../types/overlay";
+import type { SourceStatus } from "../../types/voice";
+
+export type StatusTone = "ok" | "wait" | "off" | "error";
+
+export interface StatusPillModel {
+  label: string;
+  tone: StatusTone;
+}
+
+export type ValidationResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; error: string };
+
+export type PortsValidation =
+  | { ok: true; ts6Port: number; ts3Port: number }
+  | { ok: false; error: string };
+
+export const DEFAULT_ACCENT_COLOR = "#22C55E";
+
+export const ACCENT_PRESETS: readonly { label: string; color: string }[] = [
+  { label: "翡翠绿", color: "#22C55E" },
+  { label: "天青蓝", color: "#38BDF8" },
+  { label: "罗兰紫", color: "#A78BFA" },
+  { label: "玫瑰花红", color: "#FB7185" },
+  { label: "琥珀黄", color: "#FACC15" },
+];
+
+export const MOCK_PRESET_BUTTONS: readonly { preset: MockPreset; label: string }[] = [
+  { preset: "preset5", label: "加载 5 人频道" },
+  { preset: "preset12", label: "加载 12 人频道" },
+];
+
+export const MOCK_SCRIPT_BUTTONS: readonly { id: MockScriptId; label: string }[] = [
+  { id: "s01", label: "S01 快速轮流插话" },
+  { id: "s02", label: "S02 十人同说 + 指挥官插话" },
+  { id: "s03", label: "S03 跨越 N 阈值进出" },
+  { id: "showcase", label: "Showcase 综合演示" },
+];
+
+export const MOCK_MANUAL_ACTIONS: readonly { label: string; action: MockAction }[] = [
+  { label: "第 11 人插话", action: { type: "member11Interrupt" } },
+  { label: "10 人同时发言", action: { type: "tenTalkingWithPriority" } },
+  { label: "切换耳语", action: { type: "toggleWhisper" } },
+  { label: "成员进入频道", action: { type: "memberJoin" } },
+  { label: "成员离开频道", action: { type: "memberLeave" } },
+  { label: "切换闭麦", action: { type: "toggleInputMuted" } },
+  { label: "切换闭耳", action: { type: "toggleOutputMuted" } },
+  { label: "切换硬件无麦", action: { type: "toggleHardwareDisabled" } },
+  { label: "切换 Away", action: { type: "toggleAway" } },
+  { label: "切换录音", action: { type: "toggleRecording" } },
+  { label: "切换优先发言者", action: { type: "togglePrioritySpeaker" } },
+  { label: "重置会话", action: { type: "reset" } },
+];
+
+export const ALIGN_OPTIONS: readonly { value: OverlayAlign; label: string }[] = [
+  { value: "left", label: "左对齐" },
+  { value: "right", label: "右对齐" },
+];
+
+export const DATA_SOURCE_MODE_OPTIONS: readonly { value: DataSourceMode; label: string }[] = [
+  { value: "auto", label: "自动" },
+  { value: "ts6", label: "仅 TS6" },
+  { value: "ts3", label: "仅 TS3" },
+];
+
+export const PREFERRED_SOURCE_OPTIONS: readonly { value: PreferredSource; label: string }[] = [
+  { value: "ts6", label: "TS6" },
+  { value: "ts3", label: "TS3" },
+];
+
+export function normalizeHexColor(input: string): ValidationResult<string> {
+  const trimmed = input.trim();
+  if (!/^#[0-9a-fA-F]{6}$/.test(trimmed)) {
+    return {
+      ok: false,
+      error: "请输入 #RRGGBB 格式的十六进制颜色值（例如 #22C55E）",
+    };
+  }
+  return { ok: true, value: trimmed.toUpperCase() };
+}
+
+export function hexToRgb(hex: string): { r: number; g: number; b: number } | null {
+  const normalized = normalizeHexColor(hex);
+  if (!normalized.ok) return null;
+  const value = normalized.value.slice(1);
+  return {
+    r: Number.parseInt(value.slice(0, 2), 16),
+    g: Number.parseInt(value.slice(2, 4), 16),
+    b: Number.parseInt(value.slice(4, 6), 16),
+  };
+}
+
+export function accentCssVariables(hex: string): { accent: string; accentRgb: string } {
+  const normalized = normalizeHexColor(hex);
+  const accent = normalized.ok ? normalized.value : DEFAULT_ACCENT_COLOR;
+  const rgb = hexToRgb(accent) ?? { r: 34, g: 197, b: 94 };
+  return {
+    accent,
+    accentRgb: `${rgb.r}, ${rgb.g}, ${rgb.b}`,
+  };
+}
+
+function roundTo(value: number, decimals: number): number {
+  const factor = 10 ** decimals;
+  return Math.round(value * factor) / factor;
+}
+
+export function clampMaxVisibleUsers(value: number): number {
+  if (!Number.isFinite(value)) return 8;
+  const { min, max } = CONFIG_RANGES.maxVisibleUsers;
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+export function clampBgOpacity(value: number): number {
+  if (!Number.isFinite(value)) return 0.58;
+  const { min, max } = CONFIG_RANGES.bgOpacity;
+  return roundTo(Math.min(max, Math.max(min, value)), 2);
+}
+
+export function clampScale(value: number): number {
+  if (!Number.isFinite(value)) return 1;
+  const { min, max } = CONFIG_RANGES.scale;
+  return roundTo(Math.min(max, Math.max(min, value)), 2);
+}
+
+export function clampActivityFeedDurationSec(value: number): number {
+  if (!Number.isFinite(value)) return 4;
+  const { min, max } = CONFIG_RANGES.activityFeedDurationSec;
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+export function validatePortText(raw: string): ValidationResult<number> {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return { ok: false, error: "请输入端口号" };
+  if (!/^\d+$/.test(trimmed)) return { ok: false, error: "端口号必须为整数" };
+  const value = Number(trimmed);
+  const { min, max } = CONFIG_RANGES.port;
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    return { ok: false, error: `端口号必须在 ${min} ~ ${max} 之间` };
+  }
+  return { ok: true, value };
+}
+
+export function validatePorts(ts6Text: string, ts3Text: string): PortsValidation {
+  const ts6 = validatePortText(ts6Text);
+  if (!ts6.ok) return { ok: false, error: `TS6 端口无效：${ts6.error}` };
+  const ts3 = validatePortText(ts3Text);
+  if (!ts3.ok) return { ok: false, error: `TS3 Bridge 端口无效：${ts3.error}` };
+  if (ts6.value === ts3.value) {
+    return { ok: false, error: "TS6 端口与 TS3 Bridge 端口不能相同" };
+  }
+  return { ok: true, ts6Port: ts6.value, ts3Port: ts3.value };
+}
+
+export function parseOptionalSeed(raw: string): ValidationResult<number | null> {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return { ok: true, value: null };
+  if (!/^\d+$/.test(trimmed)) {
+    return { ok: false, error: "随机种子必须是非负整数" };
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value)) {
+    return { ok: false, error: "随机种子超出安全整数范围" };
+  }
+  return { ok: true, value };
+}
+
+export function withDataSourceMode(config: AppConfig, mode: DataSourceMode): AppConfig {
+  return {
+    ...config,
+    dataSource: { ...config.dataSource, mode },
+  };
+}
+
+export function withPreferredSource(config: AppConfig, defaultPreferred: PreferredSource): AppConfig {
+  return {
+    ...config,
+    dataSource: { ...config.dataSource, defaultPreferred },
+  };
+}
+
+export function withPorts(config: AppConfig, ts6Port: number, ts3BridgePort: number): AppConfig {
+  return {
+    ...config,
+    dataSource: { ...config.dataSource, ts6Port, ts3BridgePort },
+  };
+}
+
+export function withVoicePatch(
+  config: AppConfig,
+  patch: Partial<VoiceOverlayConfig>,
+): AppConfig {
+  return {
+    ...config,
+    overlays: {
+      ...config.overlays,
+      voice: { ...config.overlays.voice, ...patch },
+    },
+  };
+}
+
+export function ts6StatusPill(status: SourceStatus): StatusPillModel {
+  const ts6 = status.ts6;
+  if (ts6.lastError) return { label: "连接异常", tone: "error" };
+  switch (ts6.authState) {
+    case "ready":
+      return { label: ts6.inServer ? "已连入" : "已授权 · 等待入服", tone: "ok" };
+    case "awaiting_approval":
+      return { label: "等待授权", tone: "wait" };
+    case "rejected":
+      return { label: "授权被拒绝", tone: "error" };
+    case "incompatible":
+      return { label: "协议不兼容", tone: "error" };
+    case "connecting":
+    case "authenticating":
+    case "authenticated":
+    case "synchronizing":
+      return { label: "连接中", tone: "wait" };
+    case "disconnected":
+      return { label: "未连接", tone: "off" };
+  }
+}
+
+export function ts3StatusPill(status: SourceStatus): StatusPillModel {
+  const ts3 = status.ts3;
+  if (ts3.lastError) return { label: "连接异常", tone: "error" };
+  if (ts3.ready && ts3.inServer) return { label: "已连入", tone: "ok" };
+  if (ts3.pluginAuthenticated) return { label: "插件已认证", tone: "wait" };
+  if (ts3.pluginConnected) return { label: "插件已连接", tone: "wait" };
+  if (ts3.serverListening) return { label: "监听中 · 等待插件", tone: "wait" };
+  return { label: "未连接", tone: "off" };
+}
+
+export function mockStatusPill(state: MockRuntimeState): StatusPillModel {
+  return state.enabled ? { label: "运行中", tone: "ok" } : { label: "未启用", tone: "off" };
+}
+
+export interface MockSummaryModel {
+  badge: StatusPillModel;
+  presetLabel: string;
+  scriptLabel: string;
+  modeLabel: string;
+  sessionLabel: string;
+}
+
+export function describeMockState(state: MockRuntimeState | null): MockSummaryModel {
+  if (!state) {
+    return {
+      badge: { label: "读取中", tone: "off" },
+      presetLabel: "—",
+      scriptLabel: "—",
+      modeLabel: "读取中",
+      sessionLabel: "—",
+    };
+  }
+  const script = state.activeScript
+    ? state.scripts.find((info) => info.id === state.activeScript)
+    : undefined;
+  const presetLabel =
+    state.activePreset === "preset5"
+      ? "5 人频道"
+      : state.activePreset === "preset12"
+        ? "12 人频道"
+        : "无";
+  const scriptLabel = script?.name ?? state.activeScript ?? "无";
+  let modeLabel: string;
+  if (!state.enabled) {
+    modeLabel = "未启用";
+  } else if (state.randomRunning) {
+    modeLabel = `可控随机（seed ${state.randomSeed ?? "自动"}）`;
+  } else if (state.scriptRunning) {
+    modeLabel = "固定剧本运行中";
+  } else if (state.activeScript) {
+    modeLabel = "固定剧本已运行";
+  } else {
+    modeLabel = "静态预设预览";
+  }
+  return {
+    badge: mockStatusPill(state),
+    presetLabel,
+    scriptLabel,
+    modeLabel,
+    sessionLabel: state.sessionId ?? "—",
+  };
+}
+
+export interface NavBadges {
+  connections: StatusPillModel;
+  voice: StatusPillModel;
+  extensions: StatusPillModel;
+  system: StatusPillModel;
+}
+
+export function deriveNavBadges(
+  sourceStatus: SourceStatus | null,
+  mockState: MockRuntimeState | null,
+  overlay: VoiceOverlayRuntimeState | null,
+): NavBadges {
+  const mockActive = Boolean(
+    mockState?.enabled || sourceStatus?.mockEnabled || sourceStatus?.activeSource === "mock",
+  );
+  let connections: StatusPillModel;
+  if (mockActive) {
+    connections = { label: "Mock", tone: "ok" };
+  } else if (
+    sourceStatus &&
+    sourceStatus.activeSource !== "none" &&
+    sourceStatus.activeSource !== "mock"
+  ) {
+    connections = { label: "已连入", tone: "ok" };
+  } else {
+    connections = { label: "未连接", tone: "off" };
+  }
+
+  let voice: StatusPillModel;
+  if (!overlay || !overlay.ready) {
+    voice = { label: "等待就绪", tone: "off" };
+  } else if (!overlay.locked) {
+    voice = { label: "编辑", tone: "wait" };
+  } else if (overlay.actuallyVisible) {
+    voice = { label: "显示中", tone: "ok" };
+  } else {
+    voice = { label: "隐藏", tone: "off" };
+  }
+
+  return {
+    connections,
+    voice,
+    extensions: { label: "预留", tone: "wait" },
+    system: { label: "M4", tone: "wait" },
+  };
+}
+
+export interface SharedOverlayStatus {
+  locked: boolean;
+  userVisible: boolean;
+  actuallyVisible: boolean;
+  editing: boolean;
+  accentColor: string;
+  accentRgb: string;
+  status: StatusPillModel;
+}
+
+export function deriveSharedOverlayStatus(
+  overlay: VoiceOverlayRuntimeState | null,
+  config: AppConfig,
+): SharedOverlayStatus {
+  const configured = config.overlays.voice;
+  const locked = overlay ? overlay.locked : true;
+  const userVisible = overlay ? overlay.userVisible : configured.visible;
+  const actuallyVisible = overlay ? overlay.actuallyVisible : false;
+  const rawAccent = overlay ? overlay.accentColor : configured.accentColor;
+  const css = accentCssVariables(rawAccent);
+
+  let status: StatusPillModel;
+  if (!overlay || !overlay.ready) {
+    status = { label: "等待悬浮窗就绪", tone: "off" };
+  } else if (!locked) {
+    status = { label: "编辑模式 · 可拖动位置", tone: "wait" };
+  } else if (actuallyVisible) {
+    status = { label: "锁定穿透 · 显示中", tone: "ok" };
+  } else {
+    status = { label: "锁定穿透 · 无数据自动隐藏", tone: "off" };
+  }
+
+  return {
+    locked,
+    userVisible,
+    actuallyVisible,
+    editing: !locked,
+    accentColor: css.accent,
+    accentRgb: css.accentRgb,
+    status,
+  };
+}

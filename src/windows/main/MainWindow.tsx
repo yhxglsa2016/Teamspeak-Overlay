@@ -1,310 +1,434 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { WebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { useEffect, useState } from "react";
+import { AudioLines, Cable, Layers, SlidersHorizontal } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+
+import { ConnectionsPage } from "../../components/settings/ConnectionsPage";
+import { ExtensionsPage } from "../../components/settings/ExtensionsPage";
+import {
+  DEFAULT_ACCENT_COLOR,
+  accentCssVariables,
+  deriveNavBadges,
+  deriveSharedOverlayStatus,
+  withDataSourceMode,
+  withPorts,
+  withPreferredSource,
+  withVoicePatch,
+} from "../../components/settings/settingsModel";
+import { SystemPage } from "../../components/settings/SystemPage";
+import { ToggleSwitch } from "../../components/settings/SettingsControls";
+import { VoiceOverlayPage } from "../../components/settings/VoiceOverlayPage";
+import type {
+  AppConfig,
+  DataSourceMode,
+  PreferredSource,
+  VoiceOverlayConfig,
+} from "../../types/config";
+import type { MockAction, MockPreset, MockRuntimeState, MockScriptId } from "../../types/mock";
 import {
   OVERLAY_STATE_EVENT,
   type OverlayStateSnapshot,
   type VoiceOverlayRuntimeState,
 } from "../../types/overlay";
+import type { SourceStatus } from "../../types/voice";
 
-const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+type SettingsPage = "connections" | "voice" | "extensions" | "system";
 
-function cycleMatches(state: VoiceOverlayRuntimeState, locked: boolean): boolean {
-  const expectedVisible = locked ? state.userVisible && state.hasValidData : state.userVisible;
-  return (
-    state.locked === locked &&
-    state.transparent === locked &&
-    state.layered === locked &&
-    state.actuallyVisible === expectedVisible &&
-    state.noActivate &&
-    state.toolWindow &&
-    !state.appWindow
-  );
+const NAV_ITEMS: readonly { id: SettingsPage; label: string; Icon: typeof Cable }[] = [
+  { id: "connections", label: "连接与数据源", Icon: Cable },
+  { id: "voice", label: "语音悬浮窗", Icon: AudioLines },
+  { id: "extensions", label: "扩展悬浮窗", Icon: Layers },
+  { id: "system", label: "通用与系统", Icon: SlidersHorizontal },
+];
+
+function describeError(cause: unknown): string {
+  if (typeof cause === "string") return cause;
+  if (cause instanceof Error) return cause.message;
+  return "操作失败，请稍后重试";
 }
 
 export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
-  const [snapshot, setSnapshot] = useState<OverlayStateSnapshot | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
+  const [config, setConfig] = useState<AppConfig | null>(null);
+  const configRef = useRef<AppConfig | null>(null);
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
+
+  const [overlay, setOverlay] = useState<OverlayStateSnapshot | null>(null);
+  const overlayRef = useRef<OverlayStateSnapshot | null>(null);
+  overlayRef.current = overlay;
+  const [sourceStatus, setSourceStatus] = useState<SourceStatus | null>(null);
+  const [mockState, setMockState] = useState<MockRuntimeState | null>(null);
+  const [page, setPage] = useState<SettingsPage>("connections");
+  const [mockBusy, setMockBusy] = useState(false);
+  const [overlayBusy, setOverlayBusy] = useState(false);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  function applyConfig(next: AppConfig) {
+    configRef.current = next;
+    setConfig(next);
+  }
+
+  function syncLocalConfigFromOverlay(voice: VoiceOverlayRuntimeState) {
+    const current = configRef.current;
+    if (!current) return;
+    const voiceConfig = current.overlays.voice;
+    if (
+      voiceConfig.visible === voice.userVisible &&
+      voiceConfig.x === voice.logicalX &&
+      voiceConfig.y === voice.logicalY &&
+      voiceConfig.monitorId === voice.monitorId
+    ) {
+      return;
+    }
+    applyConfig(
+      withVoicePatch(current, {
+        visible: voice.userVisible,
+        x: voice.logicalX,
+        y: voice.logicalY,
+        monitorId: voice.monitorId,
+      }),
+    );
+  }
+
+  function enqueueConfigSave(next: AppConfig) {
+    saveChainRef.current = saveChainRef.current.then(async () => {
+      try {
+        await invoke("update_config", { config: next });
+      } catch (cause) {
+        setError(describeError(cause));
+        try {
+          const fresh = await invoke<AppConfig>("get_config");
+          applyConfig(fresh);
+        } catch (refreshCause) {
+          setError(describeError(refreshCause));
+        }
+      }
+    });
+  }
+
+  function updateConfig(producer: (current: AppConfig) => AppConfig) {
+    const current = configRef.current;
+    if (!current) return;
+    const next = producer(current);
+    setError("");
+    applyConfig(next);
+    enqueueConfigSave(next);
+  }
 
   useEffect(() => {
     let disposed = false;
-    let unlisten: (() => void) | undefined;
+    const unlisteners: (() => void)[] = [];
+    const report = (cause: unknown) => {
+      if (!disposed) setError(describeError(cause));
+    };
 
-    async function refresh() {
+    async function bootstrap() {
       try {
-        const current = await invoke<OverlayStateSnapshot>("get_overlay_state");
-        if (!disposed) setSnapshot(current);
-      } catch (cause) {
-        if (!disposed) setError(String(cause));
-      }
-    }
+        const unlistenOverlay = await windowHandle.listen<OverlayStateSnapshot>(
+          OVERLAY_STATE_EVENT,
+          ({ payload }) => {
+            if (disposed) return;
+            overlayRef.current = payload;
+            setOverlay(payload);
+            syncLocalConfigFromOverlay(payload.voice);
+          },
+        );
+        if (disposed) {
+          unlistenOverlay();
+          return;
+        }
+        unlisteners.push(unlistenOverlay);
 
-    async function connect() {
-      unlisten = await windowHandle.listen<OverlayStateSnapshot>(
-        OVERLAY_STATE_EVENT,
-        ({ payload }) => {
-          if (!disposed) setSnapshot(payload);
-        },
-      );
-      if (disposed) {
-        unlisten();
+        const unlistenSource = await windowHandle.listen<SourceStatus>(
+          "source://status",
+          ({ payload }) => {
+            if (disposed) return;
+            setSourceStatus(payload);
+            void invoke<MockRuntimeState>("get_mock_state").then(
+              (next) => {
+                if (!disposed) setMockState(next);
+              },
+              () => undefined,
+            );
+          },
+        );
+        if (disposed) {
+          unlistenSource();
+          return;
+        }
+        unlisteners.push(unlistenSource);
+      } catch (cause) {
+        report(cause);
         return;
       }
-      await refresh();
+
+      void invoke<AppConfig>("get_config").then((next) => {
+        if (!disposed) {
+          applyConfig(next);
+          const currentOverlay = overlayRef.current;
+          if (currentOverlay) syncLocalConfigFromOverlay(currentOverlay.voice);
+        }
+      }, report);
+      void invoke<OverlayStateSnapshot>("get_overlay_state").then((next) => {
+        if (!disposed) {
+          overlayRef.current = next;
+          setOverlay(next);
+          syncLocalConfigFromOverlay(next.voice);
+        }
+      }, report);
+      void invoke<SourceStatus>("get_source_status").then((next) => {
+        if (!disposed) setSourceStatus(next);
+      }, report);
+      void invoke<MockRuntimeState>("get_mock_state").then((next) => {
+        if (!disposed) setMockState(next);
+      }, report);
     }
 
-    void connect().catch((cause: unknown) => {
-      if (!disposed) setError(String(cause));
-    });
+    void bootstrap();
     return () => {
       disposed = true;
-      unlisten?.();
+      for (const unlisten of unlisteners) unlisten();
     };
   }, [windowHandle]);
 
-  async function runAction(action: () => Promise<OverlayStateSnapshot>, okText?: string) {
-    setBusy(true);
+  const accentColor = config
+    ? deriveSharedOverlayStatus(overlay?.voice ?? null, config).accentColor
+    : DEFAULT_ACCENT_COLOR;
+
+  useEffect(() => {
+    const css = accentCssVariables(accentColor);
+    document.documentElement.style.setProperty("--accent", css.accent);
+    document.documentElement.style.setProperty("--accent-rgb", css.accentRgb);
+  }, [accentColor]);
+
+  async function runOverlayAction(
+    command: string,
+    args: Record<string, unknown> | undefined,
+    okText?: string,
+  ) {
+    setOverlayBusy(true);
     setError("");
-    setMessage("");
+    setNotice("");
     try {
-      const next = await action();
-      setSnapshot(next);
-      if (okText) setMessage(okText);
+      const snapshot = await invoke<OverlayStateSnapshot>(command, args);
+      overlayRef.current = snapshot;
+      setOverlay(snapshot);
+      syncLocalConfigFromOverlay(snapshot.voice);
+      if (okText) setNotice(okText);
     } catch (cause) {
-      setError(String(cause));
+      setError(describeError(cause));
     } finally {
-      setBusy(false);
+      setOverlayBusy(false);
     }
   }
 
-  async function runLockStress() {
-    setBusy(true);
+  function handleToggleVisible(visible: boolean) {
+    void runOverlayAction(
+      "set_voice_overlay_visible",
+      { visible },
+      visible ? "语音悬浮窗已显示" : "语音悬浮窗已隐藏",
+    );
+  }
+
+  function handleToggleLocked(locked: boolean) {
+    void runOverlayAction(
+      "set_voice_overlay_locked",
+      { locked },
+      locked ? "已切换为锁定穿透" : "已解锁编辑模式，可拖动悬浮窗位置",
+    );
+  }
+
+  function handleResetPosition() {
+    void runOverlayAction(
+      "reset_voice_overlay_position",
+      undefined,
+      "已重置位置至主屏安全位置 (24, 24)",
+    );
+  }
+
+  function handleRecoverTopmost() {
+    void runOverlayAction(
+      "recover_voice_overlay_topmost",
+      undefined,
+      "已执行事件驱动置顶恢复",
+    );
+  }
+
+  async function runMockCommand(command: string, args?: Record<string, unknown>) {
+    setMockBusy(true);
     setError("");
-    setMessage("");
+    setNotice("");
     try {
-      let current = await invoke<OverlayStateSnapshot>("get_overlay_state");
-      if (!current.voice.userVisible) {
-        current = await invoke<OverlayStateSnapshot>("set_voice_overlay_visible", {
-          visible: true,
-        });
-      }
-      if (!current.voice.locked) {
-        current = await invoke<OverlayStateSnapshot>("set_voice_overlay_locked", { locked: true });
-      }
-      const initialActivations = current.voice.activations;
-      for (let i = 1; i <= 100; i++) {
-        const locked = i % 2 === 0;
-        current = await invoke<OverlayStateSnapshot>("set_voice_overlay_locked", { locked });
-        await delay(25);
-        current = await invoke<OverlayStateSnapshot>("get_overlay_state");
-        setSnapshot(current);
-        if (!cycleMatches(current.voice, locked) || current.voice.activations !== initialActivations) {
-          throw new Error(
-            `第 ${i} 次切换校验异常（exStyle=${current.voice.exStyle}, activations=${current.voice.activations}）`,
-          );
-        }
-        setMessage(`已核对 ${i} / 100 次`);
-      }
-      setMessage("100 / 100 次锁定切换通过，已恢复锁定穿透");
+      const next = await invoke<MockRuntimeState>(command, args);
+      setMockState(next);
+      void invoke<SourceStatus>("get_source_status").then(
+        (status) => setSourceStatus(status),
+        () => undefined,
+      );
     } catch (cause) {
-      setError(String(cause));
-      try {
-        const recovered = await invoke<OverlayStateSnapshot>("set_voice_overlay_locked", {
-          locked: true,
-        });
-        setSnapshot(recovered);
-      } catch {
-        // Keep original error visible.
-      }
+      setError(describeError(cause));
     } finally {
-      setBusy(false);
+      setMockBusy(false);
     }
   }
 
-  const voice = snapshot?.voice;
-  const controlsDisabled = busy || !voice?.ready;
+  function handleMockPreset(preset: MockPreset) {
+    void runMockCommand("start_mock_preset", { preset });
+  }
+
+  function handleMockScript(script: MockScriptId) {
+    void runMockCommand("run_mock_script", { script });
+  }
+
+  function handleMockRandom(seed: number | null) {
+    void runMockCommand("start_mock_random", { seed });
+  }
+
+  function handleMockAction(action: MockAction) {
+    void runMockCommand("trigger_mock_action", { action });
+  }
+
+  function handleMockStop() {
+    void runMockCommand("stop_mock");
+  }
+
+  if (!config) {
+    return (
+      <div className="settings-root">
+        <aside className="settings-sidebar" aria-label="设置导航">
+          <div className="settings-brand">
+            <span className="settings-brand-mark">
+              <AudioLines size={15} strokeWidth={2} aria-hidden="true" />
+            </span>
+            <span>TeamSpeak Overlay</span>
+          </div>
+        </aside>
+        <main className="settings-content">
+          {error && (
+            <div className="settings-banner settings-banner--error" role="alert">
+              {error}
+            </div>
+          )}
+          <p className="settings-row-desc">正在加载配置…</p>
+        </main>
+      </div>
+    );
+  }
+
+  const navBadges = deriveNavBadges(sourceStatus, mockState, overlay?.voice ?? null);
+  const shared = deriveSharedOverlayStatus(overlay?.voice ?? null, config);
+  const quickDisabled = overlayBusy || !(overlay?.voice.ready ?? false);
+  const voiceReady = overlay?.voice.ready ?? false;
 
   return (
-    <div className="grid min-h-screen grid-cols-[212px_minmax(0,1fr)] bg-[#202020] text-[#F9FAFB]">
-      <aside className="px-3 py-6" aria-label="设置导航">
-        <p className="px-3 text-base font-semibold">TeamSpeak Overlay</p>
-        <nav className="mt-6" aria-label="设置页面">
-          <a
-            href="#overlay-manager"
-            aria-current="page"
-            className="relative flex h-9 items-center rounded-[5px] bg-white/[0.07] pl-4 text-[13px] before:absolute before:inset-y-[9px] before:left-0 before:w-[3px] before:rounded-full before:bg-[#22C55E]"
-          >
-            多悬浮窗管理
-          </a>
+    <div className="settings-root">
+      <aside className="settings-sidebar" aria-label="设置导航">
+        <div className="settings-brand">
+          <span className="settings-brand-mark">
+            <AudioLines size={15} strokeWidth={2} aria-hidden="true" />
+          </span>
+          <span>TeamSpeak Overlay</span>
+        </div>
+
+        <nav className="settings-nav" aria-label="设置页面">
+          {NAV_ITEMS.map(({ id, label, Icon }) => (
+            <button
+              key={id}
+              type="button"
+              className="settings-nav-item"
+              aria-current={page === id ? "page" : undefined}
+              onClick={() => setPage(id)}
+            >
+              <Icon size={16} strokeWidth={2} aria-hidden="true" />
+              <span className="settings-nav-label">{label}</span>
+              <span className={`settings-nav-badge settings-nav-badge--${navBadges[id].tone}`}>
+                {navBadges[id].label}
+              </span>
+            </button>
+          ))}
         </nav>
+
+        <div className="settings-quick-card" aria-label="快捷控制">
+          <div className="settings-quick-title">快捷控制</div>
+          <div className="settings-quick-row">
+            <span>语音悬浮窗显隐</span>
+            <ToggleSwitch
+              checked={shared.userVisible}
+              disabled={quickDisabled}
+              onChange={handleToggleVisible}
+              label="语音悬浮窗显隐"
+            />
+          </div>
+          <div className="settings-quick-row">
+            <span>解锁拖动位置</span>
+            <ToggleSwitch
+              checked={!shared.locked}
+              disabled={quickDisabled}
+              onChange={(next) => handleToggleLocked(!next)}
+              label="解锁拖动位置"
+            />
+          </div>
+        </div>
       </aside>
-      <main
-        id="overlay-manager"
-        className="mt-2 rounded-tl-lg border-t border-l border-white/[0.06] bg-[#272727] px-6 py-5"
-      >
-        <h1 className="text-2xl font-semibold">多悬浮窗管理（M1-T4）</h1>
-        <p className="mt-1 text-xs text-[#8B93A1]">
-          无有效语音数据时锁定自动隐藏；解锁进入编辑态并显示 4 条静态占位成员，支持跨屏拖拽与 300ms 防抖保存。
-        </p>
 
-        <section
-          aria-label="语音悬浮窗控制"
-          className="mt-5 rounded-md border border-white/[0.06] bg-[#2E2E2E] p-4 text-[13px]"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="font-semibold">语音悬浮窗控制</h2>
-            <span className="rounded-full bg-white/[0.07] px-2.5 py-0.5 text-[11px] text-[#D1D5DB]">
-              {!voice?.ready
-                ? "等待页面就绪"
-                : voice.locked
-                  ? voice.actuallyVisible
-                    ? "锁定穿透 · 显示中"
-                    : "锁定穿透 · 无数据自动隐藏"
-                  : "解锁编辑 · 显示占位"}
-            </span>
+      <main className="settings-content">
+        {error && (
+          <div className="settings-banner settings-banner--error" role="alert">
+            {error}
           </div>
-
-          <div className="mt-3 flex flex-wrap gap-2">
-            <button
-              type="button"
-              disabled={controlsDisabled}
-              onClick={() =>
-                void runAction(() =>
-                  invoke<OverlayStateSnapshot>("set_voice_overlay_locked", {
-                    locked: !(voice?.locked ?? true),
-                  }),
-                )
-              }
-              className="rounded bg-[#22C55E] px-3 py-1.5 text-xs font-medium text-[#0B120E] disabled:opacity-50"
-            >
-              {voice?.locked === false ? "锁定穿透" : "解锁编辑"}
-            </button>
-            <button
-              type="button"
-              disabled={controlsDisabled}
-              onClick={() =>
-                void runAction(() =>
-                  invoke<OverlayStateSnapshot>("set_voice_overlay_visible", {
-                    visible: !(voice?.userVisible ?? true),
-                  }),
-                )
-              }
-              className="rounded border border-white/10 bg-white/[0.06] px-3 py-1.5 text-xs text-[#F9FAFB] disabled:opacity-50"
-            >
-              {voice?.userVisible ? "隐藏悬浮窗" : "启用显示"}
-            </button>
-            <button
-              type="button"
-              disabled={controlsDisabled}
-              onClick={() =>
-                void runAction(
-                  () => invoke<OverlayStateSnapshot>("reset_voice_overlay_position"),
-                  "已重置至主屏安全位置 (24, 24)",
-                )
-              }
-              className="rounded border border-white/10 bg-white/[0.06] px-3 py-1.5 text-xs text-[#F9FAFB] disabled:opacity-50"
-            >
-              重置位置
-            </button>
-            <button
-              type="button"
-              disabled={controlsDisabled}
-              onClick={() =>
-                void runAction(
-                  () => invoke<OverlayStateSnapshot>("recover_voice_overlay_topmost"),
-                  "已执行事件驱动置顶恢复",
-                )
-              }
-              className="rounded border border-white/10 bg-white/[0.06] px-3 py-1.5 text-xs text-[#F9FAFB] disabled:opacity-50"
-            >
-              恢复置顶
-            </button>
-            <button
-              type="button"
-              disabled={controlsDisabled}
-              onClick={() => void runLockStress()}
-              className="rounded border border-white/10 bg-white/[0.06] px-3 py-1.5 text-xs text-[#F9FAFB] disabled:opacity-50"
-            >
-              切换 100 次 (W02)
-            </button>
+        )}
+        {notice && (
+          <div className="settings-banner settings-banner--ok" role="status">
+            {notice}
           </div>
-
-          {message && (
-            <p role="status" className="mt-2.5 text-xs text-[#4ADE80]">
-              {message}
-            </p>
-          )}
-          {error && (
-            <p role="alert" className="mt-2.5 text-xs text-[#F87171]">
-              {error}
-            </p>
-          )}
-        </section>
-
-        {voice && (
-          <section
-            aria-label="多屏与原生样式状态"
-            className="mt-4 rounded-md border border-white/[0.06] bg-[#2E2E2E] p-4 text-xs"
-          >
-            <h2 className="text-[13px] font-semibold">实时状态与多屏 DPI</h2>
-            <dl className="mt-3 grid grid-cols-2 gap-x-6 gap-y-2 text-[#D1D5DB]">
-              <div>
-                <dt className="text-[#8B93A1]">所属显示器 / 逻辑坐标</dt>
-                <dd className="font-mono">
-                  {voice.monitorId ?? "默认主屏"} · ({voice.logicalX}, {voice.logicalY})
-                  {voice.fellBackToPrimary ? " · 已主屏回退" : ""}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-[#8B93A1]">物理矩形 / DPI</dt>
-                <dd className="font-mono">
-                  ({voice.physicalX}, {voice.physicalY}) · {voice.width}×{voice.height} ·{" "}
-                  {voice.dpi} DPI
-                </dd>
-              </div>
-              <div>
-                <dt className="text-[#8B93A1]">扩展样式 / 激活次数 / 拖拽移动</dt>
-                <dd className="font-mono">
-                  {voice.exStyle} · 激活 {voice.activations} 次 · 拖拽 {voice.dragMoves} 次
-                </dd>
-              </div>
-              <div>
-                <dt className="text-[#8B93A1]">置顶恢复计数</dt>
-                <dd className="font-mono">
-                  显示 {voice.recoveries.show} · 前台 {voice.recoveries.foreground} · 显示器{" "}
-                  {voice.recoveries.display} · DPI {voice.recoveries.dpi} · 唤醒{" "}
-                  {voice.recoveries.resume} · 手动 {voice.recoveries.manual}
-                </dd>
-              </div>
-            </dl>
-          </section>
         )}
 
-        {snapshot && (
-          <section
-            aria-label="悬浮窗注册表"
-            className="mt-4 rounded-md border border-white/[0.06] bg-[#2E2E2E] p-4 text-xs"
-          >
-            <h2 className="text-[13px] font-semibold">OverlayRegistry（多悬浮窗注册表）</h2>
-            <ul className="mt-2 divide-y divide-white/5">
-              {snapshot.registry.map((entry) => (
-                <li key={entry.id} className="flex items-center justify-between py-2">
-                  <span>
-                    {entry.title} <code className="text-[#8B93A1]">({entry.windowLabel})</code>
-                  </span>
-                  <span className="text-[#8B93A1]">
-                    {entry.implemented
-                      ? entry.windowCreated
-                        ? "已创建独立窗口"
-                        : "已实现"
-                      : "v2.0 预留 · 未创建窗口"}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </section>
+        {page === "connections" && (
+          <ConnectionsPage
+            config={config}
+            sourceStatus={sourceStatus}
+            mockState={mockState}
+            mockBusy={mockBusy}
+            onDataSourceModeChange={(mode: DataSourceMode) =>
+              updateConfig((current) => withDataSourceMode(current, mode))
+            }
+            onPreferredSourceChange={(preferred: PreferredSource) =>
+              updateConfig((current) => withPreferredSource(current, preferred))
+            }
+            onSavePorts={(ts6Port, ts3Port) =>
+              updateConfig((current) => withPorts(current, ts6Port, ts3Port))
+            }
+            onMockPreset={handleMockPreset}
+            onMockScript={handleMockScript}
+            onMockRandom={handleMockRandom}
+            onMockAction={handleMockAction}
+            onMockStop={handleMockStop}
+          />
+        )}
+
+        {page === "voice" && (
+          <VoiceOverlayPage
+            config={config}
+            overlay={overlay}
+            busy={overlayBusy}
+            onSetVisible={handleToggleVisible}
+            onSetLocked={handleToggleLocked}
+            onResetPosition={handleResetPosition}
+            onRecoverTopmost={handleRecoverTopmost}
+            onVoicePatch={(patch: Partial<VoiceOverlayConfig>) =>
+              updateConfig((current) => withVoicePatch(current, patch))
+            }
+          />
+        )}
+
+        {page === "extensions" && <ExtensionsPage config={config} overlay={overlay} />}
+
+        {page === "system" && <SystemPage config={config} />}
+
+        {voiceReady ? null : (
+          <p className="settings-row-desc" aria-live="polite">
+            正在等待语音悬浮窗页面就绪…
+          </p>
         )}
       </main>
     </div>

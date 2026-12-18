@@ -128,3 +128,11 @@
 2. **禁止在说话状态切换时改变 `font-weight` 或增减边框宽度**，确保零布局抖动。
 3. **图标来源规范**：设置界面统一使用 `lucide-react`（线性 2px 描边）；软件主图标与托盘图标使用 `assets/icons/raw/app-icon.jpg` 与 `tray-icon.jpg`（去底转透明 PNG/ICO）；语音悬浮窗 4 个状态图标（含 AFK 离开电脑小人）按 `assets/icons/raw/status-icons-sheet.jpg` 风格代码重绘为 `24×24` `currentColor` 轻量 SVG 组件，禁止混用 Emoji 作为功能图标。
 4. **所有昵称按纯文本渲染**，严禁 `dangerouslySetInnerHTML`。
+
+---
+
+## 变更记录 (Changelog)
+
+| 日期 | 变更简述 |
+| :--- | :--- |
+| 2026-12-18 | 无设计参数变更；记录 M1-T9 已按 §2 Design Tokens、§4 Fluent Dark 设置规格与 §5 lucide-react 2px 图标规范完成主设置窗口四页、底部快捷控制卡与系统托盘接入。 |

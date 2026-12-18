@@ -535,6 +535,9 @@ impl OverlayManager {
     }
 
     fn emit_state(&self, snapshot: &OverlayStateSnapshot) {
+        if let Some(tray) = self.app.try_state::<crate::tray::TrayController>() {
+            tray.sync_overlay(snapshot.voice.locked, snapshot.voice.user_visible);
+        }
         for target in [MAIN, OVERLAY_VOICE] {
             if let Err(error) = self.app.emit_to(target, OVERLAY_STATE_EVENT, snapshot) {
                 tracing::warn!(target, %error, "推送悬浮窗状态事件失败");

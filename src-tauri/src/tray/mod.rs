@@ -1,0 +1,344 @@
+use std::sync::Mutex;
+
+use tauri::{
+    image::Image,
+    menu::{CheckMenuItem, MenuBuilder, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Manager, Wry,
+};
+
+use crate::{domain::DataSourceKind, instance, overlay::OverlayManager, sources::mock::MockEngine};
+
+pub const TRAY_ID: &str = "main-tray";
+pub const TRAY_MENU_TOGGLE_VISIBLE: &str = "tray-toggle-visible";
+pub const TRAY_MENU_TOGGLE_LOCK: &str = "tray-toggle-lock";
+pub const TRAY_MENU_RECOVER_TOPMOST: &str = "tray-recover-topmost";
+pub const TRAY_MENU_OPEN_SETTINGS: &str = "tray-open-settings";
+pub const TRAY_MENU_QUIT: &str = "tray-quit";
+
+const ICON_EDITING: &[u8] = include_bytes!("../../icons/tray-editing.png");
+const ICON_CONNECTED: &[u8] = include_bytes!("../../icons/tray-connected.png");
+const ICON_DISCONNECTED: &[u8] = include_bytes!("../../icons/tray-disconnected.png");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayVisualKind {
+    Editing,
+    Connected,
+    Disconnected,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayVisualState {
+    pub kind: TrayVisualKind,
+    pub icon_bytes: &'static [u8],
+    pub tooltip: &'static str,
+}
+
+/// Priority: editing (amber) > connected (green) > disconnected (gray).
+pub fn resolve_tray_visual_state(locked: bool, active_source: DataSourceKind) -> TrayVisualState {
+    if !locked {
+        return TrayVisualState {
+            kind: TrayVisualKind::Editing,
+            icon_bytes: ICON_EDITING,
+            tooltip: "编辑模式 · 语音悬浮窗已解锁",
+        };
+    }
+    let tooltip = match active_source {
+        DataSourceKind::Mock => "已连入 · Mock 预览中",
+        DataSourceKind::Ts6 => "已连入 · TS6 官方通道",
+        DataSourceKind::Ts3 => "已连入 · TS3 插件通道",
+        DataSourceKind::None => {
+            return TrayVisualState {
+                kind: TrayVisualKind::Disconnected,
+                icon_bytes: ICON_DISCONNECTED,
+                tooltip: "未连接 · 等待语音数据源",
+            };
+        }
+    };
+    TrayVisualState {
+        kind: TrayVisualKind::Connected,
+        icon_bytes: ICON_CONNECTED,
+        tooltip,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayMenuState {
+    pub visible_label: &'static str,
+    pub visible_checked: bool,
+    pub lock_label: &'static str,
+    pub lock_checked: bool,
+}
+
+pub fn tray_menu_state(user_visible: bool, locked: bool) -> TrayMenuState {
+    TrayMenuState {
+        visible_label: if user_visible {
+            "隐藏 语音悬浮窗"
+        } else {
+            "显示 语音悬浮窗"
+        },
+        visible_checked: user_visible,
+        lock_label: if locked {
+            "解锁位置"
+        } else {
+            "锁定穿透"
+        },
+        lock_checked: !locked,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrayRuntimeState {
+    pub locked: bool,
+    pub user_visible: bool,
+    pub active_source: DataSourceKind,
+}
+
+pub struct TrayController {
+    tray: TrayIcon<Wry>,
+    visible_item: CheckMenuItem<Wry>,
+    lock_item: CheckMenuItem<Wry>,
+    runtime: Mutex<TrayRuntimeState>,
+}
+
+impl TrayController {
+    pub fn new(
+        app: &AppHandle,
+        locked: bool,
+        user_visible: bool,
+        active_source: DataSourceKind,
+    ) -> tauri::Result<Self> {
+        let menu_state = tray_menu_state(user_visible, locked);
+        let visual = resolve_tray_visual_state(locked, active_source);
+        let visible_item = CheckMenuItem::with_id(
+            app,
+            TRAY_MENU_TOGGLE_VISIBLE,
+            menu_state.visible_label,
+            true,
+            menu_state.visible_checked,
+            None::<&str>,
+        )?;
+        let lock_item = CheckMenuItem::with_id(
+            app,
+            TRAY_MENU_TOGGLE_LOCK,
+            menu_state.lock_label,
+            true,
+            menu_state.lock_checked,
+            None::<&str>,
+        )?;
+        let recover_item = MenuItem::with_id(
+            app,
+            TRAY_MENU_RECOVER_TOPMOST,
+            "恢复悬浮窗置顶",
+            true,
+            None::<&str>,
+        )?;
+        let open_item =
+            MenuItem::with_id(app, TRAY_MENU_OPEN_SETTINGS, "打开设置", true, None::<&str>)?;
+        let quit_item = MenuItem::with_id(app, TRAY_MENU_QUIT, "退出程序", true, None::<&str>)?;
+        let menu = MenuBuilder::new(app)
+            .item(&visible_item)
+            .item(&lock_item)
+            .item(&recover_item)
+            .separator()
+            .item(&open_item)
+            .item(&quit_item)
+            .build()?;
+
+        let tray = TrayIconBuilder::with_id(TRAY_ID)
+            .icon(Image::from_bytes(visual.icon_bytes)?)
+            .tooltip(visual.tooltip)
+            .menu(&menu)
+            .show_menu_on_left_click(false)
+            .on_tray_icon_event(|tray, event| {
+                let activate = matches!(
+                    event,
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } | TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    }
+                );
+                if activate {
+                    instance::activate_existing_main(tray.app_handle());
+                }
+            })
+            .on_menu_event(|app, event| {
+                let id: &str = event.id().as_ref();
+                handle_menu_event(app, id);
+            })
+            .build(app)?;
+
+        Ok(Self {
+            tray,
+            visible_item,
+            lock_item,
+            runtime: Mutex::new(TrayRuntimeState {
+                locked,
+                user_visible,
+                active_source,
+            }),
+        })
+    }
+
+    pub fn current(&self) -> TrayRuntimeState {
+        self.runtime.lock().map_or(
+            TrayRuntimeState {
+                locked: true,
+                user_visible: true,
+                active_source: DataSourceKind::None,
+            },
+            |guard| *guard,
+        )
+    }
+
+    pub fn sync(&self, locked: bool, user_visible: bool, active_source: DataSourceKind) {
+        match self.runtime.lock() {
+            Ok(mut guard) => {
+                *guard = TrayRuntimeState {
+                    locked,
+                    user_visible,
+                    active_source,
+                };
+            }
+            Err(_) => return,
+        }
+
+        let visual = resolve_tray_visual_state(locked, active_source);
+        let menu = tray_menu_state(user_visible, locked);
+        if let Err(error) = self.visible_item.set_text(menu.visible_label) {
+            tracing::warn!(%error, "更新托盘显隐菜单文案失败");
+        }
+        if let Err(error) = self.visible_item.set_checked(menu.visible_checked) {
+            tracing::warn!(%error, "更新托盘显隐菜单勾选失败");
+        }
+        if let Err(error) = self.lock_item.set_text(menu.lock_label) {
+            tracing::warn!(%error, "更新托盘锁定菜单文案失败");
+        }
+        if let Err(error) = self.lock_item.set_checked(menu.lock_checked) {
+            tracing::warn!(%error, "更新托盘锁定菜单勾选失败");
+        }
+        match Image::from_bytes(visual.icon_bytes) {
+            Ok(image) => {
+                if let Err(error) = self.tray.set_icon(Some(image)) {
+                    tracing::warn!(%error, "更新托盘状态图标失败");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "解码托盘状态图标失败"),
+        }
+        if let Err(error) = self.tray.set_tooltip(Some(visual.tooltip)) {
+            tracing::warn!(%error, "更新托盘提示文案失败");
+        }
+    }
+
+    /// Sync overlay runtime state while keeping the active data source.
+    pub fn sync_overlay(&self, locked: bool, user_visible: bool) {
+        let current = self.current();
+        self.sync(locked, user_visible, current.active_source);
+    }
+
+    /// Sync the active data source while keeping overlay runtime state.
+    pub fn sync_active_source(&self, active_source: DataSourceKind) {
+        let current = self.current();
+        self.sync(current.locked, current.user_visible, active_source);
+    }
+}
+
+fn handle_menu_event(app: &AppHandle, id: &str) {
+    match id {
+        TRAY_MENU_TOGGLE_VISIBLE => {
+            let Some(controller) = app.try_state::<TrayController>() else {
+                return;
+            };
+            let next_visible = !controller.current().user_visible;
+            if let Err(error) = app.state::<OverlayManager>().set_user_visible(next_visible) {
+                tracing::warn!(%error, "托盘切换语音悬浮窗显隐失败");
+            }
+        }
+        TRAY_MENU_TOGGLE_LOCK => {
+            let Some(controller) = app.try_state::<TrayController>() else {
+                return;
+            };
+            let next_locked = !controller.current().locked;
+            if let Err(error) = app.state::<OverlayManager>().set_locked(next_locked) {
+                tracing::warn!(%error, "托盘切换语音悬浮窗锁定状态失败");
+            }
+        }
+        TRAY_MENU_RECOVER_TOPMOST => {
+            if let Err(error) = app.state::<OverlayManager>().recover_topmost() {
+                tracing::warn!(%error, "托盘恢复悬浮窗置顶失败");
+            }
+        }
+        TRAY_MENU_OPEN_SETTINGS => instance::activate_existing_main(app),
+        TRAY_MENU_QUIT => {
+            if let Some(engine) = app.try_state::<MockEngine>() {
+                if let Err(error) = engine.stop() {
+                    tracing::warn!(%error, "退出前停止 Mock 模拟失败");
+                }
+            }
+            app.exit(0);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editing_state_has_highest_priority_over_connected_sources() {
+        for source in [
+            DataSourceKind::None,
+            DataSourceKind::Mock,
+            DataSourceKind::Ts6,
+            DataSourceKind::Ts3,
+        ] {
+            let visual = resolve_tray_visual_state(false, source);
+            assert_eq!(visual.kind, TrayVisualKind::Editing);
+            assert_eq!(visual.icon_bytes, ICON_EDITING);
+            assert!(visual.tooltip.contains("编辑模式"));
+        }
+    }
+
+    #[test]
+    fn locked_connected_source_uses_green_tray_icon() {
+        for (source, suffix) in [
+            (DataSourceKind::Mock, "Mock 预览中"),
+            (DataSourceKind::Ts6, "TS6"),
+            (DataSourceKind::Ts3, "TS3"),
+        ] {
+            let visual = resolve_tray_visual_state(true, source);
+            assert_eq!(visual.kind, TrayVisualKind::Connected);
+            assert_eq!(visual.icon_bytes, ICON_CONNECTED);
+            assert!(visual.tooltip.contains("已连入"));
+            assert!(visual.tooltip.contains(suffix));
+        }
+    }
+
+    #[test]
+    fn locked_without_source_falls_back_to_gray_tray_icon() {
+        let visual = resolve_tray_visual_state(true, DataSourceKind::None);
+        assert_eq!(visual.kind, TrayVisualKind::Disconnected);
+        assert_eq!(visual.icon_bytes, ICON_DISCONNECTED);
+        assert!(visual.tooltip.contains("未连接"));
+    }
+
+    #[test]
+    fn menu_labels_and_check_state_follow_runtime_flags() {
+        let visible_unlocked = tray_menu_state(true, true);
+        assert_eq!(visible_unlocked.visible_label, "隐藏 语音悬浮窗");
+        assert!(visible_unlocked.visible_checked);
+        assert_eq!(visible_unlocked.lock_label, "解锁位置");
+        assert!(!visible_unlocked.lock_checked);
+
+        let hidden_locked = tray_menu_state(false, false);
+        assert_eq!(hidden_locked.visible_label, "显示 语音悬浮窗");
+        assert!(!hidden_locked.visible_checked);
+        assert_eq!(hidden_locked.lock_label, "锁定穿透");
+        assert!(hidden_locked.lock_checked);
+    }
+}

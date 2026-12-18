@@ -1,0 +1,418 @@
+import { expect, test } from "vitest";
+
+import { createDefaultConfig, type AppConfig } from "../../types/config";
+import type { MockRuntimeState } from "../../types/mock";
+import type { VoiceOverlayRuntimeState } from "../../types/overlay";
+import type { SourceStatus } from "../../types/voice";
+import {
+  ACCENT_PRESETS,
+  DATA_SOURCE_MODE_OPTIONS,
+  MOCK_MANUAL_ACTIONS,
+  MOCK_PRESET_BUTTONS,
+  MOCK_SCRIPT_BUTTONS,
+  PREFERRED_SOURCE_OPTIONS,
+  accentCssVariables,
+  clampActivityFeedDurationSec,
+  clampBgOpacity,
+  clampMaxVisibleUsers,
+  clampScale,
+  deriveNavBadges,
+  deriveSharedOverlayStatus,
+  describeMockState,
+  hexToRgb,
+  mockStatusPill,
+  normalizeHexColor,
+  parseOptionalSeed,
+  ts3StatusPill,
+  ts6StatusPill,
+  validatePorts,
+  validatePortText,
+  withDataSourceMode,
+  withPorts,
+  withPreferredSource,
+  withVoicePatch,
+} from "./settingsModel";
+
+function makeSourceStatus(overrides: Partial<SourceStatus> = {}): SourceStatus {
+  return {
+    mode: "auto",
+    activeSource: "none",
+    ts6: { authState: "disconnected", inServer: false, ready: false, lastError: null },
+    ts3: {
+      serverListening: false,
+      pluginConnected: false,
+      pluginAuthenticated: false,
+      inServer: false,
+      ready: false,
+      pluginVersion: null,
+      lastError: null,
+    },
+    mockEnabled: false,
+    ...overrides,
+  };
+}
+
+function makeMockState(overrides: Partial<MockRuntimeState> = {}): MockRuntimeState {
+  return {
+    enabled: false,
+    activePreset: null,
+    activeScript: null,
+    scriptRunning: false,
+    randomRunning: false,
+    randomSeed: null,
+    sessionId: null,
+    scripts: [
+      { id: "s01", name: "S01 · 12 人快速轮流插话", description: "", stepCount: 8 },
+      { id: "showcase", name: "综合演示剧本", description: "", stepCount: 20 },
+    ],
+    ...overrides,
+  };
+}
+
+function makeOverlay(
+  overrides: Partial<VoiceOverlayRuntimeState> = {},
+): VoiceOverlayRuntimeState {
+  return {
+    ready: true,
+    locked: true,
+    userVisible: true,
+    actuallyVisible: false,
+    hasValidData: false,
+    monitorId: null,
+    logicalX: 24,
+    logicalY: 24,
+    physicalX: 32,
+    physicalY: 32,
+    width: 120,
+    height: 80,
+    dpi: 96,
+    fellBackToPrimary: false,
+    bgOpacity: 0.58,
+    scale: 1,
+    accentColor: "#22C55E",
+    align: "left",
+    maxVisibleUsers: 8,
+    activityFeedEnabled: true,
+    activityFeedDurationSec: 4,
+    activations: 0,
+    dragMoves: 0,
+    previousForegroundPreserved: null,
+    recoveries: { show: 0, foreground: 0, display: 0, dpi: 0, resume: 0, manual: 0 },
+    lastRecoveryError: null,
+    exStyle: "0x0",
+    transparent: true,
+    layered: true,
+    toolWindow: true,
+    appWindow: false,
+    noActivate: true,
+    topmost: true,
+    ...overrides,
+  };
+}
+
+test("normalizes and validates #RRGGBB accent colors", () => {
+  expect(normalizeHexColor("#22c55e")).toEqual({ ok: true, value: "#22C55E" });
+  expect(normalizeHexColor("  #aBc123  ")).toEqual({ ok: true, value: "#ABC123" });
+  for (const invalid of ["", "#FFF", "22C55E", "#GGGGGG", "#1234567", "rgb(1,2,3)"]) {
+    const result = normalizeHexColor(invalid);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain("RRGGBB");
+  }
+  expect(hexToRgb("#38BDF8")).toEqual({ r: 56, g: 189, b: 248 });
+  expect(hexToRgb("bad")).toBeNull();
+  expect(accentCssVariables("#38bdf8")).toEqual({
+    accent: "#38BDF8",
+    accentRgb: "56, 189, 248",
+  });
+  expect(accentCssVariables("bad")).toEqual({
+    accent: "#22C55E",
+    accentRgb: "34, 197, 94",
+  });
+});
+
+test("clamps numeric settings into backend-valid ranges", () => {
+  expect(clampMaxVisibleUsers(1)).toBe(3);
+  expect(clampMaxVisibleUsers(99)).toBe(20);
+  expect(clampMaxVisibleUsers(8.4)).toBe(8);
+  expect(clampMaxVisibleUsers(Number.NaN)).toBe(8);
+
+  expect(clampBgOpacity(-1)).toBe(0);
+  expect(clampBgOpacity(1.5)).toBe(0.9);
+  expect(clampBgOpacity(0.584)).toBe(0.58);
+
+  expect(clampScale(0.1)).toBe(0.75);
+  expect(clampScale(3)).toBe(1.5);
+  expect(clampScale(1.234)).toBe(1.23);
+
+  expect(clampActivityFeedDurationSec(1)).toBe(2);
+  expect(clampActivityFeedDurationSec(11)).toBe(10);
+  expect(clampActivityFeedDurationSec(4.6)).toBe(5);
+});
+
+test("validates ports including range and cross-field conflict", () => {
+  expect(validatePortText(" 5899 ")).toEqual({ ok: true, value: 5899 });
+  expect(validatePortText("1024")).toEqual({ ok: true, value: 1024 });
+  expect(validatePortText("65535")).toEqual({ ok: true, value: 65535 });
+
+  expect(validatePortText("1023").ok).toBe(false);
+  expect(validatePortText("65536").ok).toBe(false);
+  expect(validatePortText("").ok).toBe(false);
+  expect(validatePortText("12ab").ok).toBe(false);
+  expect(validatePortText("5899.5").ok).toBe(false);
+
+  expect(validatePorts("5899", "23579")).toEqual({
+    ok: true,
+    ts6Port: 5899,
+    ts3Port: 23579,
+  });
+  const conflict = validatePorts("23579", "23579");
+  expect(conflict).toEqual({ ok: false, error: "TS6 端口与 TS3 Bridge 端口不能相同" });
+  const badTs6 = validatePorts("80", "23579");
+  expect(badTs6.ok).toBe(false);
+  if (!badTs6.ok) expect(badTs6.error).toContain("TS6 端口无效");
+  const badTs3 = validatePorts("5899", "70000");
+  expect(badTs3.ok).toBe(false);
+  if (!badTs3.ok) expect(badTs3.error).toContain("TS3 Bridge 端口无效");
+});
+
+test("parses optional deterministic random seeds", () => {
+  expect(parseOptionalSeed("")).toEqual({ ok: true, value: null });
+  expect(parseOptionalSeed("  42 ")).toEqual({ ok: true, value: 42 });
+  expect(parseOptionalSeed("0")).toEqual({ ok: true, value: 0 });
+  expect(parseOptionalSeed("-1").ok).toBe(false);
+  expect(parseOptionalSeed("abc").ok).toBe(false);
+  expect(parseOptionalSeed("999999999999999999999").ok).toBe(false);
+});
+
+test("builds immutable AppConfig patches without dropping unrelated fields", () => {
+  const base = createDefaultConfig();
+  const snapshot = JSON.stringify(base);
+
+  const withMode = withDataSourceMode(base, "ts6");
+  expect(withMode.dataSource.mode).toBe("ts6");
+  expect(base.dataSource.mode).toBe("auto");
+
+  const withPreferred = withPreferredSource(base, "ts3");
+  expect(withPreferred.dataSource.defaultPreferred).toBe("ts3");
+
+  const withNewPorts = withPorts(base, 6000, 24000);
+  expect(withNewPorts.dataSource).toEqual({
+    ...base.dataSource,
+    ts6Port: 6000,
+    ts3BridgePort: 24000,
+  });
+
+  const withVoice = withVoicePatch(base, {
+    maxVisibleUsers: 10,
+    accentColor: "#A78BFA",
+    align: "right",
+  });
+  expect(withVoice.overlays.voice.maxVisibleUsers).toBe(10);
+  expect(withVoice.overlays.voice.accentColor).toBe("#A78BFA");
+  expect(withVoice.overlays.voice.align).toBe("right");
+  expect(withVoice.overlays.lyrics).toEqual(base.overlays.lyrics);
+  expect(withVoice.system).toEqual(base.system);
+  expect(withVoice.schemaVersion).toBe(base.schemaVersion);
+
+  expect(JSON.stringify(base)).toBe(snapshot);
+  expect(withVoice.overlays.voice).not.toBe(base.overlays.voice);
+});
+
+test("derives status pills for TS6, TS3 and Mock from real source state", () => {
+  const disconnected = makeSourceStatus();
+  expect(ts6StatusPill(disconnected)).toEqual({ label: "未连接", tone: "off" });
+  expect(ts3StatusPill(disconnected)).toEqual({ label: "未连接", tone: "off" });
+
+  expect(
+    ts6StatusPill(
+      makeSourceStatus({
+        ts6: { authState: "awaiting_approval", inServer: false, ready: false, lastError: null },
+      }),
+    ),
+  ).toEqual({ label: "等待授权", tone: "wait" });
+  expect(
+    ts6StatusPill(
+      makeSourceStatus({
+        ts6: { authState: "ready", inServer: true, ready: true, lastError: null },
+      }),
+    ),
+  ).toEqual({ label: "已连入", tone: "ok" });
+  expect(
+    ts6StatusPill(
+      makeSourceStatus({
+        ts6: { authState: "rejected", inServer: false, ready: false, lastError: null },
+      }),
+    ),
+  ).toEqual({ label: "授权被拒绝", tone: "error" });
+  expect(
+    ts6StatusPill(
+      makeSourceStatus({
+        ts6: { authState: "disconnected", inServer: false, ready: false, lastError: "超时" },
+      }),
+    ),
+  ).toEqual({ label: "连接异常", tone: "error" });
+
+  expect(
+    ts3StatusPill(
+      makeSourceStatus({
+        ts3: {
+          serverListening: true,
+          pluginConnected: false,
+          pluginAuthenticated: false,
+          inServer: false,
+          ready: false,
+          pluginVersion: null,
+          lastError: null,
+        },
+      }),
+    ),
+  ).toEqual({ label: "监听中 · 等待插件", tone: "wait" });
+  expect(
+    ts3StatusPill(
+      makeSourceStatus({
+        ts3: {
+          serverListening: true,
+          pluginConnected: true,
+          pluginAuthenticated: true,
+          inServer: true,
+          ready: true,
+          pluginVersion: "1.0.0",
+          lastError: null,
+        },
+      }),
+    ),
+  ).toEqual({ label: "已连入", tone: "ok" });
+
+  expect(mockStatusPill(makeMockState())).toEqual({ label: "未启用", tone: "off" });
+  expect(mockStatusPill(makeMockState({ enabled: true }))).toEqual({
+    label: "运行中",
+    tone: "ok",
+  });
+});
+
+test("describes mock runtime state including script, preset and session", () => {
+  const empty = describeMockState(null);
+  expect(empty.badge).toEqual({ label: "读取中", tone: "off" });
+  expect(empty.sessionLabel).toBe("—");
+
+  const runningScript = describeMockState(
+    makeMockState({
+      enabled: true,
+      activePreset: "preset12",
+      activeScript: "s01",
+      scriptRunning: true,
+      sessionId: "7",
+    }),
+  );
+  expect(runningScript.badge).toEqual({ label: "运行中", tone: "ok" });
+  expect(runningScript.presetLabel).toBe("12 人频道");
+  expect(runningScript.scriptLabel).toContain("S01");
+  expect(runningScript.modeLabel).toBe("固定剧本运行中");
+  expect(runningScript.sessionLabel).toBe("7");
+
+  const random = describeMockState(
+    makeMockState({ enabled: true, activePreset: "preset12", randomRunning: true, randomSeed: 99 }),
+  );
+  expect(random.modeLabel).toContain("99");
+  expect(describeMockState(makeMockState()).modeLabel).toBe("未启用");
+});
+
+test("derives navigation badges from shared runtime state", () => {
+  const badges = deriveNavBadges(makeSourceStatus(), makeMockState(), makeOverlay());
+  expect(badges.connections).toEqual({ label: "未连接", tone: "off" });
+  expect(badges.voice).toEqual({ label: "隐藏", tone: "off" });
+  expect(badges.extensions).toEqual({ label: "预留", tone: "wait" });
+  expect(badges.system).toEqual({ label: "M4", tone: "wait" });
+
+  const mockBadges = deriveNavBadges(
+    makeSourceStatus({ activeSource: "mock", mockEnabled: true }),
+    makeMockState({ enabled: true }),
+    makeOverlay({ locked: false }),
+  );
+  expect(mockBadges.connections).toEqual({ label: "Mock", tone: "ok" });
+  expect(mockBadges.voice).toEqual({ label: "编辑", tone: "wait" });
+
+  const connectedBadges = deriveNavBadges(
+    makeSourceStatus({ activeSource: "ts6" }),
+    makeMockState(),
+    makeOverlay({ actuallyVisible: true, hasValidData: true }),
+  );
+  expect(connectedBadges.connections).toEqual({ label: "已连入", tone: "ok" });
+  expect(connectedBadges.voice).toEqual({ label: "显示中", tone: "ok" });
+
+  expect(deriveNavBadges(null, null, null).voice).toEqual({ label: "等待就绪", tone: "off" });
+});
+
+test("merges overlay snapshot and config into a single shared status model", () => {
+  const config = withVoicePatch(createDefaultConfig(), {
+    accentColor: "#22C55E",
+    visible: false,
+  });
+
+  const fallback = deriveSharedOverlayStatus(null, config);
+  expect(fallback.locked).toBe(true);
+  expect(fallback.userVisible).toBe(false);
+  expect(fallback.accentColor).toBe("#22C55E");
+  expect(fallback.status.tone).toBe("off");
+
+  const snapshot = deriveSharedOverlayStatus(
+    makeOverlay({
+      locked: false,
+      userVisible: false,
+      accentColor: "#38BDF8",
+      actuallyVisible: true,
+    }),
+    config,
+  );
+  expect(snapshot.editing).toBe(true);
+  expect(snapshot.userVisible).toBe(false);
+  expect(snapshot.accentColor).toBe("#38BDF8");
+  expect(snapshot.accentRgb).toBe("56, 189, 248");
+  expect(snapshot.status.label).toContain("编辑模式");
+
+  const hidden = deriveSharedOverlayStatus(
+    makeOverlay({ locked: true, actuallyVisible: false }),
+    config,
+  );
+  expect(hidden.status.label).toContain("自动隐藏");
+  const visible = deriveSharedOverlayStatus(
+    makeOverlay({ locked: true, actuallyVisible: true }),
+    config,
+  );
+  expect(visible.status).toEqual({ label: "锁定穿透 · 显示中", tone: "ok" });
+});
+
+test("exposes complete accent presets and Mock control catalogs", () => {
+  expect(ACCENT_PRESETS.map((item) => item.color)).toEqual([
+    "#22C55E",
+    "#38BDF8",
+    "#A78BFA",
+    "#FB7185",
+    "#FACC15",
+  ]);
+  expect(DATA_SOURCE_MODE_OPTIONS.map((item) => item.value)).toEqual(["auto", "ts6", "ts3"]);
+  expect(PREFERRED_SOURCE_OPTIONS.map((item) => item.value)).toEqual(["ts6", "ts3"]);
+  expect(MOCK_PRESET_BUTTONS.map((item) => item.preset)).toEqual(["preset5", "preset12"]);
+  expect(MOCK_SCRIPT_BUTTONS.map((item) => item.id)).toEqual([
+    "s01",
+    "s02",
+    "s03",
+    "showcase",
+  ]);
+  expect(MOCK_MANUAL_ACTIONS.map((item) => item.action.type)).toEqual([
+    "member11Interrupt",
+    "tenTalkingWithPriority",
+    "toggleWhisper",
+    "memberJoin",
+    "memberLeave",
+    "toggleInputMuted",
+    "toggleOutputMuted",
+    "toggleHardwareDisabled",
+    "toggleAway",
+    "toggleRecording",
+    "togglePrioritySpeaker",
+    "reset",
+  ]);
+  const config: AppConfig = createDefaultConfig();
+  expect(config.overlays.voice.maxVisibleUsers).toBe(8);
+});
