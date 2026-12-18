@@ -58,7 +58,7 @@ function capture({ out, port, clientVersion }) {
           identifier: APP_ID,
           version: '0.1.0',
           name: 'TeamSpeak Overlay M0 Capture',
-          description: 'Local Remote Apps protocol sampling',
+          description: 'TeamSpeak Overlay 本地 Remote Apps 协议采样工具',
           content: { apiKey },
         },
       };

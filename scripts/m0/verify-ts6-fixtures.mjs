@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { APP_ID, CLIENT_VERSION, REDACTED, createRedactor, isObject, parseWire } from './ts6-redact.mjs';
+import { ALLOWED_APP_IDS, CLIENT_VERSION, REDACTED, createRedactor, isObject, parseWire } from './ts6-redact.mjs';
 
 const root = fileURLToPath(new URL('../../docs/fixtures/ts6/', import.meta.url));
 
@@ -46,7 +46,7 @@ function check(header, records) {
           keys(frame, 'type payload');
           assert.equal(frame.type, 'auth');
           keys(frame.payload, 'identifier version name description content');
-          assert.equal(frame.payload.identifier, APP_ID);
+          assert(ALLOWED_APP_IDS.has(frame.payload.identifier));
           keys(frame.payload.content, 'apiKey');
           phase = 'sent';
           break;
@@ -110,6 +110,8 @@ function selfTest() {
   });
   assert.deepEqual(redact({ type: 'clientMoved', payload: { clientId: '18446744073709551615' } }, 'receive'),
     { type: 'clientMoved', payload: { clientId: '2' } });
+  assert.deepEqual(redact({ type: 'connectStatusChanged', payload: { connectionId: 1, status: 4, info: { clientId: 1 } } }, 'receive'),
+    { type: 'connectStatusChanged', payload: { connectionId: 3, status: 4, info: { clientId: 3 } } });
   assert.throws(() => parseFixtureJson('{"uid":"fake-uid","uid":"[REDACTED]"}'));
 }
 
@@ -167,6 +169,7 @@ try {
       throw new Error(`样本 #${index + 1} 无法解析或校验失败。${detail}`);
     }
   }
+  if (!explicit.length) assert(counts.capture > 0);
   console.log(`PASS ${files.length} 份样本（synthetic/smoke ${counts['synthetic/smoke']}，capture ${counts.capture}）`);
 } catch (error) {
   // Parse errors and assertions may include input values. Never print them.

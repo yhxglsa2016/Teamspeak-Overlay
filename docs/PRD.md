@@ -236,7 +236,7 @@ export interface ChannelActivityEvent {
   - **重连退避**：指数退避（1s → 2s → 4s → 上限 8s）并加入 ±20% 随机抖动。
 - **双初始化路径兼容**：
   - **路径 A（TS6 已在服务器，后启动 Overlay）**：从 `auth` 响应中的 `connections`（每项含 `id`、`clientId`、`channelInfos`、`clientInfos`、`properties`、`status`，其中 `clientInfos` 元素字段为 `id`、`channelId`、`properties`）与 `currentConnectionId` 构建初始状态。**M0 TS6 6.0.0 实测注意**：当用户停留在 TS6 设置页时，即使 `connections` 已有活跃服务器连接，`currentConnectionId` 仍可能为 `0`；此时须回退选择 `connections` 中首个活跃连接。
-  - **路径 B（先启动 Overlay，TS6 后进入服务器）**：`auth` 返回空 `connections`，后续通过 `connectStatusChanged`、`channels`、`channelsSubscribed`、`serverPropertiesUpdated`、`channelPropertiesUpdated`、`clientMoved`、`clientPropertiesUpdated` 分阶段完成同步后进入 `Ready`。
+  - **路径 B（先启动 Overlay，TS6 后进入服务器）**：`auth` 返回空 `connections`，后续通过 `connectStatusChanged`、`serverPropertiesUpdated`、`channels`、`clientMoved`、`channelsSubscribed`、`clientPropertiesUpdated` 分阶段完成同步后进入 `Ready`。**M0 TS6 6.0.0 实测注意**：初始成员的 `clientMoved` 事件早于 `channelsSubscribed` 到达（真实顺序为 `channels → clientMoved → channelsSubscribed`），M2 适配器在 `Synchronizing` 阶段必须缓存并应用先到达的 `clientMoved`，严禁丢弃。
 - **宽容解析与防污染规则**：
   - 兼容字段别名并以 M0 TS6 6.0.0 实测样本冻结主映射：`talkStatusChanged` 为 `{ clientId, connectionId, isWhisper, status: 1|0 }`；`clientSelfPropertyUpdated` 省略 `clientId`，载荷为 `{ connectionId, flag, newValue, oldValue }`；`clientPropertiesUpdated.properties` 布尔字段为 `away`、`flagTalking`、`inputDeactivated`、`inputHardware`（`true`=启用）、`inputMuted`、`isPrioritySpeaker`、`isRecording`、`outputHardware`（`true`=启用）、`outputMuted`；`clientMoved` 中频道 ID 为十进制字符串而 `clientId`/`connectionId` 为数字。
   - 初始快照中 `away` / `isRecording` / `prioritySpeaker` 若缺失，默认视为 `false`；增量事件中**字段缺失表示保持原值**，只有明确的 `false` / `0` 才覆盖已有布尔状态。
@@ -485,3 +485,4 @@ export interface ChannelActivityEvent {
 | 日期 | 变更简述 |
 | :--- | :--- |
 | 2026-12-18 | M0 实机验收同步：修订 §3.3（TS6 6.0.0 `identifier` 纯字母与点约束、拒绝授权 `close(1006)` 行为、`currentConnectionId === 0` 回退规则及实测事件字段映射）与 §3.4.4（`package.ini` 统一作者 `yhxglsa2016` 与中文描述）。 |
+| 2026-12-18 | G0 终审修正：更正 §3.3 路径 B 实测事件顺序为 `channels → clientMoved → channelsSubscribed`，明确成员事件早于订阅完成且不可丢弃。 |

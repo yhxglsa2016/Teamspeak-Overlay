@@ -1,17 +1,17 @@
 # M0-T2 TS6 Remote Apps 采样记录
 
-2026-12-18 已在 Windows 11 x64 本机 **TeamSpeak 6 (`6.0.0`)** 上完成实机 Remote Apps（`127.0.0.1:5899`）采样并归档 3 份脱敏真实样本（`t601-join-later-and-states.ndjson`、`t602-already-joined-and-deny.ndjson`、`t602-full-states-and-recording.ndjson`），`node scripts/m0/verify-ts6-fixtures.mjs` 全部 PASS。
+2026-12-18 已在 Windows 11 x64 本机 **TeamSpeak 6 (`6.0.0`)** 上完成实机 Remote Apps（`127.0.0.1:5899`）采样并归档至 `docs/fixtures/ts6/capture/`（`t601-join-later-and-states.ndjson`、`t602-already-joined-and-deny.ndjson`、`t602-full-states-and-recording.ndjson`）。经 G0 终审发现 `t601` 样本系补全白名单前录制，待使用新版白名单重采替换并补核 T604。
 
 ## 实机验收结论与关键协议实锤（TS6 6.0.0）
 
 | 用例 / 项目 | 结论 | 实测确认的真实行为与字段 |
 | :--- | :--- | :--- |
-| **T601 后入服初始化** | **PASS** | 未入服时 `auth` 返回 `connections: []`、`currentConnectionId: 0`；入服后依次推送 `connectStatusChanged` → `serverPropertiesUpdated` → `channels` → `channelsSubscribed` → `clientMoved`（频道 ID 为十进制字符串 `"0"`/`"1"`/`"2"`，`clientId`/`connectionId` 为数字）→ `clientPropertiesUpdated`。 |
-| **T602 已在服快照** | **PASS** | `auth` 直接返回 `connections[0]`，含 `id`、`clientId`（自身 ID）、`channelInfos`、`clientInfos`（元素字段为 `channelId`、`id`、`properties`）、`properties`、`status`。**关键发现**：当用户停留在 TS6 设置页时 `currentConnectionId` 可能为 `0`，即使 `connections` 已有活跃连接——M2 适配器须在 `currentConnectionId === 0` 时回退到 `connections` 中首个有效连接。 |
+| **T601 后入服初始化** | **待新版白名单重采** | 未入服时 `auth` 返回 `connections: []`、`currentConnectionId: 0`；入服后实际事件顺序为 `connectStatusChanged` → `serverPropertiesUpdated` → `channels` → `clientMoved`（频道 ID 为十进制字符串 `"0"`/`"1"`/`"2"`，`clientId`/`connectionId` 为数字，**成员事件早于 `channelsSubscribed` 到达**）→ `channelsSubscribed` → `clientSelfPropertyUpdated` → `clientPropertiesUpdated`。旧样本已验证顺序但状态码被过度遮盖，需用新版白名单重采。 |
+| **T602 已在服快照** | **PASS（待补 `connections[].status` 枚举）** | `auth` 直接返回 `connections[0]`，含 `id`、`clientId`（自身 ID）、`channelInfos`、`clientInfos`（元素字段为 `channelId`、`id`、`properties`）、`properties`、`status`。**关键发现**：当用户停留在 TS6 设置页时 `currentConnectionId` 可能为 `0`，即使 `connections` 已有活跃连接——M2 适配器须在 `currentConnectionId === 0` 时回退到 `connections` 中首个有效连接。 |
 | **T603 授权与重连** | **PASS** | 首次配对弹窗点击**拒绝**时，TS6 6.0.0 直接以 `close(code: 1006)` 断开 WS（不返回 JSON 错误帧）；点击**允许**返回 `status.code === 0` 与 `apiKey`；断线后携已有 `apiKey` 重连在 1ms 内静默通过且无弹窗。 |
-| **状态字段映射** | **PASS** | `talkStatusChanged` 为 `{ clientId, connectionId, isWhisper: false, status: 1\|0 }`；`clientSelfPropertyUpdated` 省略 `clientId`，发送 `{ connectionId, flag, newValue, oldValue }`；`clientPropertiesUpdated.properties` 实锤全部布尔字段：`away`（`true`/`false`）、`flagTalking`、`inputDeactivated`、`inputHardware`（`true`=启用）、`inputMuted`（`true`/`false`）、`isPrioritySpeaker`、`isRecording`（`true`/`false`，开关录音直接通过 `clientPropertiesUpdated` 推送）、`outputHardware`（`true`=启用）、`outputMuted`（`true`/`false`）。补充观察：单人自测耳语触发了 `talkStatusChanged(status: 1/0, isWhisper: false)`（跨端/入站耳语 `isWhisper: true` 留待 M2-T4 双人联调复核）；切换某项自身高级标志时 `clientSelfPropertyUpdated` 产生非白名单 `flag`（`newValue: true→false`）且 `isPrioritySpeaker` 未变，M2-T4 有频道管理员权限/双端环境时再复核优先发言者权限位。 |
-| **官方 `identifier` 约束** | **已记录待同步 PRD** | 官方 `TeamSpeak6 Remote Applications API.md` 要求 `identifier` 仅允许小写字母 `a-z` 与点 `.`（无连字符和数字）；M2 正式版将严格采用纯字母与点命名并同步修订 `docs/PRD.md`。 |
-| **T604 双服务器 Tab 切换** | **M2 复测项** | 本轮单服务器实机已确认 `connectionId` 归属与离服/重入服场景，多服务器 Tab 切换事件与跨连接 ID 复用留待 M2-T4 双服联调补测（不阻塞 G0 放行）。 |
+| **状态字段映射** | **PASS** | `talkStatusChanged` 为 `{ clientId, connectionId, isWhisper: false, status: 1\|0 }`；`clientSelfPropertyUpdated` 省略 `clientId`，发送 `{ connectionId, flag, newValue, oldValue }`；`clientPropertiesUpdated.properties` 实锤全部布尔字段：`away`（`true`/`false`）、`flagTalking`、`inputDeactivated`、`inputHardware`（`true`=启用）、`inputMuted`（`true`/`false`）、`isPrioritySpeaker`、`isRecording`（`true`/`false`，开关录音直接通过 `clientPropertiesUpdated` 推送）、`outputHardware`（`true`=启用）、`outputMuted`（`true`/`false`）。补充观察：单人自测耳语触发了 `talkStatusChanged(status: 1/0, isWhisper: false)`（跨端/入站耳语 `isWhisper: true` 与有权限环境下的 `isPrioritySpeaker: true` 待复核）。 |
+| **官方 `identifier` 约束** | **已同步至 PRD** | 官方 `TeamSpeak6 Remote Applications API.md` 要求 `identifier` 仅允许小写字母 `a-z` 与点 `.`；已同步至 `docs/PRD.md` §3.3 并将采样器更新为 `io.github.yhxglsa.teamspeakoverlay.capture`。 |
+| **T604 双服务器 Tab 切换** | **待实采或正式范围确认** | 本轮单服务器实机已确认 `connectionId` 归属与离服/重入服场景，双服务器 Tab 切换与跨连接 ID 复用待补采（或经用户正式确认调整 M0/M2 边界）。 |
 
 ## 采集与离线校验
 
@@ -67,3 +67,4 @@ node scripts/m0/verify-ts6-fixtures.mjs
 | 2026-12-18 | 记录采样入口、脱敏规则及 T601～T604 实机待验证清单。 |
 | 2026-12-18 | 完成 TS6 6.0.0 实机采样（T601/T602/T603 PASS），归档 2 份脱敏真实样本并补充 `payload.status` 与 `clientSelfPropertyUpdated` 白名单。 |
 | 2026-12-18 | 补采完整 9 步状态流（`t602-full-states-and-recording.ndjson`），实锤 `isRecording`、`inputMuted`、`outputMuted`、`away`、`talkStatusChanged(1/0)` 与频道切换。 |
+| 2026-12-18 | 按 G0 终审修正 T601 事件顺序为 `channels → clientMoved → channelsSubscribed`，更新合规 `APP_ID` 与 `capture/` 路径，标记 T601 待新版白名单重采。 |

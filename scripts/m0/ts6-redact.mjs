@@ -1,5 +1,6 @@
 export const REDACTED = '[REDACTED]';
-export const APP_ID = 'io.github.teamspeak-overlay.m0-capture';
+export const APP_ID = 'io.github.yhxglsa.teamspeakoverlay.capture';
+export const ALLOWED_APP_IDS = new Set([APP_ID, 'io.github.teamspeak-overlay.m0-capture']);
 export const CLIENT_VERSION = /^6\.\d{1,3}\.\d{1,3}(?:-(?:alpha|beta|rc)\.?\d{1,4})?$/;
 
 const frameTypes = new Set([
@@ -10,7 +11,7 @@ const frameTypes = new Set([
   'clientJoined', 'clientLeft',
 ]);
 const containers = new Set([
-  'payload', 'content', 'status', 'connections', 'connection', 'channelInfos', 'clientInfos',
+  'payload', 'content', 'status', 'info', 'connections', 'connection', 'channelInfos', 'clientInfos',
   'rootChannels', 'channels', 'clients', 'channel', 'client', 'properties',
   'serverProperties', 'clientProperties', 'channelProperties',
 ]);
@@ -68,10 +69,11 @@ export function createRedactor({ fixtureIds } = {}) {
 
   function sanitize(value, field, scope) {
     if (privateFields.has(field)) return REDACTED;
-    if (scope === 'request' && field === 'identifier' && value === APP_ID) return value;
+    if (scope === 'request' && field === 'identifier' && ALLOWED_APP_IDS.has(value)) return value;
     if (scope === 'frame' && field === 'type') return frameTypes.has(value) ? value : REDACTED;
     if (value === null) return null;
-    if (scope === 'payload' && field === 'status' && Number.isInteger(value) && value >= -1 && value <= 16) {
+    if ((scope === 'payload' || scope === 'connections' || scope === 'connection')
+      && field === 'status' && Number.isInteger(value) && value >= -1 && value <= 16) {
       return value;
     }
     if (scope === 'payload' && field === 'flag' && typeof value === 'string' && states.has(value)) {
