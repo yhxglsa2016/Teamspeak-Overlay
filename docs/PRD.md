@@ -227,18 +227,18 @@ export interface ChannelActivityEvent {
 
 - **连接地址**：`ws://127.0.0.1:<port>`，默认端口 `5899`（设置页可配）。
 - **前置引导**：需在 TS6 `Settings → Remote Apps` 中启用本地连接；M0 阶段需采集目标 TS6 客户端的脱敏真实协议样本作为 M2 解析与单测基线。
-- **应用标识**：`identifier` 使用项目自有唯一标识（如 `io.github.teamspeak-overlay.client`），禁止使用易被误认为官方应用的 `com.teamspeak.*`。
+- **应用标识**：`identifier` 使用项目自有唯一标识，且须严格遵守 TS6 官方 Remote Apps API 规范——**仅允许小写字母 `a-z` 与点 `.`**（不含连字符 `-` 或数字，例如 `io.github.yhxglsa.teamspeakoverlay`），禁止使用易被误认为官方应用的 `com.teamspeak.*`。
 - **9 态认证与重连状态机**：
   - `Disconnected` → `Connecting` → `Authenticating` → `AwaitingApproval`（禁止在等待期间重复发送授权请求）→ `Authenticated` → `Synchronizing`（等待自身 ID 与当前频道成员完整）→ `Ready`。
-  - `Rejected`（用户拒绝授权或密钥被撤销）：**立即停止自动重复弹窗申请**，在设置页展示状态并提供「重新配对」按钮与 TS6 端撤销旧授权指引。
+  - `Rejected`（用户拒绝授权或密钥被撤销）：**立即停止自动重复弹窗申请**，在设置页展示状态并提供「重新配对」按钮与 TS6 端撤销旧授权指引。（M0 TS6 6.0.0 实测确认：用户点击拒绝时，TS6 会直接以 `close(code: 1006)` 断开 WebSocket 而非下发 JSON 错误帧，因此 `AwaitingApproval` 阶段收到异常断连须判定进入 `Rejected`。）
   - `Incompatible`（协议版本/关键结构不兼容）：保留脱敏诊断信息并在设置页提示。
   - **密钥保留**：认证成功但响应未下发新 `apiKey` 时，保留本地已保存的有效密钥。
   - **重连退避**：指数退避（1s → 2s → 4s → 上限 8s）并加入 ±20% 随机抖动。
 - **双初始化路径兼容**：
-  - **路径 A（TS6 已在服务器，后启动 Overlay）**：从 `auth` 响应中的 `connections` / `currentConnectionId` / `clientInfos` / `channelInfos` 构建初始状态。
+  - **路径 A（TS6 已在服务器，后启动 Overlay）**：从 `auth` 响应中的 `connections`（每项含 `id`、`clientId`、`channelInfos`、`clientInfos`、`properties`、`status`，其中 `clientInfos` 元素字段为 `id`、`channelId`、`properties`）与 `currentConnectionId` 构建初始状态。**M0 TS6 6.0.0 实测注意**：当用户停留在 TS6 设置页时，即使 `connections` 已有活跃服务器连接，`currentConnectionId` 仍可能为 `0`；此时须回退选择 `connections` 中首个活跃连接。
   - **路径 B（先启动 Overlay，TS6 后进入服务器）**：`auth` 返回空 `connections`，后续通过 `connectStatusChanged`、`channels`、`channelsSubscribed`、`serverPropertiesUpdated`、`channelPropertiesUpdated`、`clientMoved`、`clientPropertiesUpdated` 分阶段完成同步后进入 `Ready`。
 - **宽容解析与防污染规则**：
-  - 兼容字段别名（如 `inputMuted` / `input_muted`、`prioritySpeaker` / `isPrioritySpeaker` 等，以 M0 实测样本冻结映射表）。
+  - 兼容字段别名并以 M0 TS6 6.0.0 实测样本冻结主映射：`talkStatusChanged` 为 `{ clientId, connectionId, isWhisper, status: 1|0 }`；`clientSelfPropertyUpdated` 省略 `clientId`，载荷为 `{ connectionId, flag, newValue, oldValue }`；`clientPropertiesUpdated.properties` 布尔字段为 `away`、`flagTalking`、`inputDeactivated`、`inputHardware`（`true`=启用）、`inputMuted`、`isPrioritySpeaker`、`isRecording`、`outputHardware`（`true`=启用）、`outputMuted`；`clientMoved` 中频道 ID 为十进制字符串而 `clientId`/`connectionId` 为数字。
   - 初始快照中 `away` / `isRecording` / `prioritySpeaker` 若缺失，默认视为 `false`；增量事件中**字段缺失表示保持原值**，只有明确的 `false` / `0` 才覆盖已有布尔状态。
   - 缺失 `clientId` 的 `clientSelfPropertyUpdated` 自动绑定到当前连接的 `selfClientId`。
   - 未知 ID / 非法枚举不得凭空创建成员；频道外耳语（非当前频道成员发来）不得把对方写入当前频道成员列表。
@@ -298,10 +298,10 @@ export interface ChannelActivityEvent {
   ```ini
   Name = TeamSpeak Overlay Bridge
   Type = Plugin
-  Author = TeamSpeak Overlay
+  Author = yhxglsa2016
   Version = 1.0.0
   Platforms = win64
-  Description = Streams live talk status and channel events to TeamSpeak Overlay via local TCP.
+  Description = TeamSpeak Overlay 语音悬浮窗桥接插件，通过本地可信 TCP 实时同步语音频道与发言状态。
   ```
 - 设置页提供 `.ts3_plugin` 目录打开按钮，并附带 Windows 未关联 `.ts3_plugin` 时调用 TS3 `package_inst.exe` 的手动安装指引。
 
@@ -477,3 +477,11 @@ export interface ChannelActivityEvent {
 | **S02** | 12 人频道中 10 人同时说话，最大席位 `N = 8`（含 `prioritySpeaker` 插话） | 严格限制 8 行，`prioritySpeaker` 优先可见，底部显示 `+4 人 · 2 说话中` |
 | **S03** | 人数在 `N` 与 `N+1` 间反复进出 | 过渡平稳，无列表整体剧烈跳动 |
 | **A01** | Mock 与真实语音源反复切换 | 清空旧会话与动态条，无残留与虚假进出提示 |
+
+---
+
+## 变更记录 (Changelog)
+
+| 日期 | 变更简述 |
+| :--- | :--- |
+| 2026-12-18 | M0 实机验收同步：修订 §3.3（TS6 6.0.0 `identifier` 纯字母与点约束、拒绝授权 `close(1006)` 行为、`currentConnectionId === 0` 回退规则及实测事件字段映射）与 §3.4.4（`package.ini` 统一作者 `yhxglsa2016` 与中文描述）。 |
