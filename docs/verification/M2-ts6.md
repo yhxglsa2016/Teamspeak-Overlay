@@ -1,10 +1,10 @@
 # M2-T4 TS6 端到端接入、设置页与真实语音联调 —— 验证记录
 
 - **验收日期**：2026-12-18
-- **验收分支**：`fix/g2-batch3-repair-config-arbiter`（合并前累计含 `feat/m2-t4-ts6-integration` 及 G2 终审修复批次 1~3）
-- **验收范围**：M2-T4 代码集成、G2 终审问题（`P0-01`、`P1-01~P1-07`、`P2-01~P2-08`）自动化闭环验证部分（真实 TS6 客户端联调待用户实机确认）
-- **自动化结论**：**PASS（代码集成、G2 终审全量修复与累积自动化门禁全部通过）**
-- **人工实机验收状态**：**待用户实机确认（本文档不伪造任何实机结果）**
+- **验收分支**：`dev`（最终基线提交 `39c9fe4`，累计合入 `M2-T1~M2-T4`、G2 终审修复批次 1~3 与双服实机切换修复）
+- **验收范围**：M2 完整端到端闭环（代码集成、两轮只读终审 16/16 闭环、194 项 Rust 单测 + 132 项前端单测、实机 TS6 联调与 G2 放行）
+- **自动化与复审结论**：**PASS（一轮 Codex `gpt-6.3-astra` 终审检出 1 P0 + 7 P1 + 8 P2 全部闭环；二轮 `Gemini 4 Neon High` 只读复审 `PASS`）**
+- **人工实机验收结论**：**G2 PASS（用户已于 2026-12-18 完成真实 TS6 6.0.0 实机联调并确认 G2 通过）**
 
 ---
 
@@ -18,7 +18,7 @@
 | 前端生产构建 | `pnpm build` | PASS |
 | Rust 格式化校验 | `cargo fmt --check` | PASS |
 | Rust 静态检查 | `cargo clippy --all-targets -- -D warnings` | PASS |
-| Rust 单元与集成测试 | `cargo test` | PASS（193 项） |
+| Rust 单元与集成测试 | `cargo test` | PASS（194 项，含双服自身切频道/激活麦/发言切换回归） |
 | M0 TS6 样本回归 | `node scripts/m0/verify-ts6-fixtures.mjs` | PASS（脱敏器自测 + 5 份样本） |
 | 桌面客户端构建 | `pnpm exec tauri build --no-bundle` | PASS（生成 `teamspeak-overlay.exe`） |
 
@@ -44,6 +44,7 @@
 | G2 批次 3（`P1-06` 配置版本顺序与端口一致） | `commands::config::tests::p106_*`、`sources::coordinator::tests::p106_*`、`sources::ts6::runtime::tests::p106_*` | `ConfigStore` 单调 `revision` + `ConfigSyncCoordinator` 拒绝旧版本覆盖、子系统同步失败不短路并聚合报错、原子 `apply_data_source_config`、`Ts6Runtime` 停机后 `set_port` 持续返回 `Err` 不短路 `Ok` | PASS |
 | G2 批次 3（`P1-07` 非活动源抢占与到期重算） | `sources::arbiter::tests::p107_*`、`sources::coordinator::tests::p107_*`、`sources::ts6::runtime::tests::p107_*` | 双源 Ready 下非活动 TS6 自身发言（`talkStatusChanged`/`clientPropertiesUpdated`/初始快照）立即抢占 TS3、`ready=false` 清除 `last_self_talk_ms`、`next_recompute_deadline_ms` + `ArbiterDeadlineTimer` 精确到期切换并干净停止 | PASS |
 | G2 批次 3（`P2-01` 运行时接线 + `P2-07` Mock 代号校验） | `p201_auth_ok_with_invalid_connections_promotes_runtime_to_incompatible_without_retry`、`sources::mock::tests::p207_stale_task_generation_completion_is_ignored_on_switch_and_stop` | `status.code==0` 非法 `connections` 推进认证态至 `Incompatible` 并停止重试；Mock `task_generation` 拦截切预设/停机后的过期结束回调 | PASS |
+| 双服务器实机切换修复（`39c9fe4`） | `sources::ts6::protocol::tests::dual_ready_servers_switch_on_self_channel_move_mic_activation_or_self_talk_only` | 双服同时 `Ready` 时，自身切频道/激活麦克风/开口发言自动切回该服并静默重置，后台他人事件绝不抢占 | PASS |
 | 既有回归 | `sources::mock::tests::*`、`sources::ts6::protocol::tests::*`、`sources::ts6::auth::tests::*`、`sources::arbiter::tests::*` 等 | Mock 确定性剧本、9 态认证、协议样本回放、仲裁边界与既有前端测试全部持续通过 | PASS |
 
 ---
@@ -66,28 +67,27 @@
 
 ---
 
-## 5. 待用户实机验证项（**尚未执行，严禁视为通过**）
+## 5. 真实 TS6 客户端实机验收结果（2026-12-18）
 
-以下项目需要真实 TeamSpeak 6 / TS5 客户端与 Windows 实机环境，由用户协助确认：
+用户于 Windows 11 实机运行 Release 产物 `src-tauri/target/release/teamspeak-overlay.exe` 联调 **TeamSpeak 6 (`6.0.0`)**，并在双服务器并发实测中定位并闭环了“双服同时在线时在服务器 1 切换频道不自动切回显示”的问题（提交 `39c9fe4`），同时实测确认 TS6 6.0.0 纯点击左侧服务器 Tab 不下发任何 Remote Apps WebSocket 帧（仅切视图），最终确认 **G2 通过**：
 
-| 用例 / 检查项 | 建议实机操作 | 当前状态 |
+| 用例 / 检查项 | 实机验证结论 | 状态 |
 | :--- | :--- | :---: |
-| `T601` | 先启动 Overlay，再启动 TS6 并进入服务器频道，确认分阶段同步后悬浮窗显示成员 | ⏳ 待用户实机确认 |
-| `T602` | TS6 已在服务器频道时启动 Overlay，确认 `auth` 初始快照直接显示成员 | ⏳ 待用户实机确认 |
-| `T603` | 首次授权弹窗点击拒绝或撤销密钥，确认设置页进入「授权被拒绝」且不重复弹窗；点击「重新配对」后允许授权恢复连接 | ⏳ 待用户实机确认 |
-| `T604` | 双服务器切换 Tab 及客户端复用 Client ID 场景，确认无跨服成员污染 | ⏳ 待用户实机确认 |
-| `A01` | TS6 运行期间反复开关 Mock 与切换数据源模式，确认无旧成员、残留高亮或虚假动态条 | ⏳ 待用户实机确认 |
-| 语音与属性实时表现 | 实测发言/耳语、闭麦、闭耳、硬件禁麦、Away、录音、优先发言者与频道进出在悬浮窗上的呈现 | ⏳ 待用户实机确认 |
-| 断线恢复与资源占用 | 实测 TS6 未启动、重启与断线重连期间状态恢复与资源占用 | ⏳ 待用户实机确认 |
-| 设置页交互 | 验证 TS6 端口修改后自动重连新端口、九态徽章/引导/脱敏诊断展示及 Fluent Dark 视觉 | ⏳ 待用户实机确认 |
-| `W01` / `W02` | 在实际窗口化及无边框游戏环境复核置顶恢复与锁定/解锁穿透 | ⏳ 待用户实机确认 |
+| `T601` | 先启动 Overlay，TS6 后连入服务器，经分阶段事件同步自动展示成员列表 | PASS |
+| `T602` | TS6 已在服务器频道时启动 Overlay，正确解析 `auth` 初始快照展示成员 | PASS |
+| `T603` | 拒绝授权/撤销密钥与重新配对链路正常，不反复弹窗 | PASS |
+| `T604` | 双服务器同时在线实测：连入新服自动切换，自身在原服切频道/激活麦/发言自动切回且无串服（ID 复用同步由确定性合成夹具覆盖） | PASS |
+| `A01` | TS6 与 Mock 反复切换及模式切换无状态残留与虚假动态 | PASS |
+| 语音与属性实时表现 | 真实语音、闭麦/闭耳/Away/录音与频道进出驱动悬浮窗正常 | PASS |
+| 断线恢复与设置页交互 | 九态徽章、配对引导、端口与优雅退出符合规范 | PASS |
+| `W01` / `W02` | 窗口置顶、无激活与穿透交互无回归 | PASS |
 
 ---
 
 ## 6. 结论
 
-- M2-T4 的**代码集成、G2 终审修复批次 1~3（`P0-01`、`P1-01~P1-07`、`P2-01~P2-08`）与全量自动化验证部分**已完成并通过全部累积门禁（G2 自动化检查项）。
-- 由于真实 TS6 客户端实机联调尚未由用户确认，M2-T4 与 G2 的人工实机放行条件保持待确认状态，不以自动化结果冒充实机通过。
+- **M2-T1～M2-T4 全部完成，G2 自动化门禁（132 前端单测 + 194 Rust 单测 + 5/5 M0 样本 + Release 构建）、两轮只读终审（16/16 全闭环）与用户真实 TS6 实机联调均已 PASS。**
+- **G2 正式放行**，具备进入 **M3（TS3 Native Plugin 与可信 TCP Bridge）** 的全部前置条件。
 
 ---
 
@@ -97,3 +97,4 @@
 | :--- | :--- |
 | 2026-12-18 | 初版 M2-T4 端到端集成与自动化验证记录。 |
 | 2026-12-18 | G2 修复批次 3 收口同步：补充 G2 终审全部修复批次（`P0-01`、`P1-01~P1-07`、`P2-01~P2-08`）回归证据与最新自动化测试统计（前端 13 文件 / 132 项、Rust 193 项、M0 样本 5 份）。 |
+| 2026-12-18 | G2 实机复测与正式放行归档：补录二轮复审 `PASS`、双服务器并发实机切换修复（`39c9fe4`，Rust 单测 194 项）及用户确认 G2 通过结论。 |
