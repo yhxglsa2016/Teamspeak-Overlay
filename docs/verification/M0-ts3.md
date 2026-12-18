@@ -6,7 +6,7 @@
 | --- | --- |
 | CMake | 最低 3.25。本次使用 Visual Studio 随附的 4.3.1-msvc1；使用 Visual Studio 18 生成器时需 CMake 4.2 或更新版本。 |
 | MSVC | Visual Studio Build Tools 2026 18.11.3，v145 工具集 14.51.36231，`cl.exe` 19.51.36260.0。 |
-| 构建配置 | Windows SDK 10.0.26100.0，x64 Release，`/std:c++17 /MT /W4 /EHsc`。 |
+| 构建配置 | Windows SDK 10.0.26100.0，x64 Release，`/std:c++17 /MT /W4 /EHsc /utf-8`。 |
 | SDK | 官方 TS3 Client Plugin SDK 发布标签 `26`。完整提交为 `b2f4b8e574d13c584ba8cae0c5ab6e1a0c3048e6`。 |
 | SDK 归档 SHA-256 | `b1a2885207aa1f4768956ca7965a66ea86f0af1878f31dfddefb5fa274bb5dc4`。 |
 | SDK 头文件组 SHA-256 | `9b20c293120a037ef882d469628a9419c1c14d8808c2ccfab31d836eb783d165`。按 CMake 中的顺序将七个头文件的换行归一为 LF，各算一次 SHA-256，再拼接小写十六进制摘要并计算 SHA-256。 |
@@ -36,7 +36,26 @@ cmake -S ts3-plugin -B ts3-plugin/build -A x64 "-DTS3_SDK_DIR=C:/path/to/ts3clie
 
 ## TS3 3.6.x Windows x64 实机验收
 
-当前结果为待用户实测。验收前在 TS3 的「关于」页面确认客户端版本和 x64 架构，准备自动打包生成的 `ts_overlay_bridge.ts3_plugin`。
+### 实机环境与结论（PASS）
+
+- **操作系统**：`Windows 11 (26300) x64`
+- **TS3 客户端**：`TeamSpeak Client 3.6.2 (2023-09-20 09:48:13) 64bit`
+- **元信息确认**：安装器及「我的扩展」页面中作者 `yhxglsa2016` 与中文描述显示正常，无乱码。
+- **验收结果**：安装、启用、禁用、再启用、卸载与重新安装/重载全部 **PASS**，全程无 API 版本告警、无加载报错、宿主无卡死或崩溃。
+
+#### 脱敏日志证据（UTC 时间戳，已剔除服务器地址/昵称/UID）
+
+| 阶段 | 结果 | 脱敏日志与文件证据 |
+| --- | --- | --- |
+| 安装 | PASS | `package_inst.exe` 将 `ts_overlay_bridge_win64.dll`（117,248 字节）释放至 `%APPDATA%\TS3Client\plugins\`。 |
+| 启动加载（T301 基础项） | PASS | `07:05:25.478 Loading plugin: ts_overlay_bridge_win64.dll` → `07:05:25.498 TeamSpeak Overlay Bridge \| M0 plugin initialized` |
+| 禁用与再启用（T302 基础项） | PASS | `07:05:34.930 M0 plugin shut down` → `07:05:35.735 M0 plugin initialized` → `07:05:37.067 M0 plugin shut down` → `07:05:37.762 M0 plugin initialized` |
+| 卸载 | PASS | `07:06:07.067 M0 plugin shut down` → `07:06:07.732 Addons \| Successfully uninstalled TeamSpeak Overlay Bridge` |
+| 重新安装与重载 | PASS | 卸载后重新安装 `ts_overlay_bridge.ts3_plugin` 成功释放 DLL（`15:06:17` 本地时间），并在连续卸载/重载循环中（`06:49:54`→`06:50:06`、`07:03:02`→`07:03:22`）均正常记录 `Loading plugin` 与 `M0 plugin initialized`。 |
+
+### 复测步骤参考
+
+验收前在 TS3 的「关于」页面确认客户端版本和 x64 架构，准备自动打包生成的 `ts_overlay_bridge.ts3_plugin`。
 
 1. **安装**。退出 TS3，双击安装包，确认安装器显示 `TeamSpeak Overlay Bridge`、版本 `1.0.0` 并完成安装。文件未关联时，可将 TS3 安装目录中的安装器路径替换到下列命令中，再执行。 [TeamSpeak 社区安装指引](https://community.teamspeak.com/t/how-can-i-install-a-ts3plugin/19403)
 
@@ -58,3 +77,4 @@ M0 的 T301/T302 只验收基础加载与卸载。已在频道时生成完整快
 | 日期 | 变更简述 |
 | --- | --- |
 | 2026-12-18 | 记录 SDK 锁定值、自动化检查结果及 TS3 3.6.x 实机装卸步骤。 |
+| 2026-12-18 | 补录 TS3 3.6.2 x64 实机安装、启用、禁用、卸载与重载 PASS 证据，并同步 `/utf-8` 构建选项。 |
