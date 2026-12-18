@@ -10,9 +10,10 @@ use thiserror::Error;
 use crate::{
     domain::{
         ChannelActivityEvent, ChannelMember, DataSourceKind, DecimalId, SourceStatus, SyncState,
-        TalkStatus, VoiceDeltaEvent, VoiceSnapshot,
+        TalkStatus, VoiceDeltaEvent, VoiceDeltaKind, VoiceSnapshot,
     },
-    voice::{MemberChange, SessionReset, StoreError, VoiceEvent, VoiceStateStore},
+    sources::coordinator::SourceCoordinator,
+    voice::{MemberChange, StoreError, VoiceEvent, VoiceStateStore},
 };
 
 use super::scripts::{
@@ -346,15 +347,20 @@ impl EngineShared {
 }
 
 pub struct MockEngine {
-    store: Arc<VoiceStateStore>,
+    coordinator: Arc<SourceCoordinator>,
     op_lock: Mutex<()>,
     shared: Arc<EngineShared>,
 }
 
 impl MockEngine {
     pub fn new(store: Arc<VoiceStateStore>) -> Self {
+        Self::with_coordinator(Arc::new(SourceCoordinator::new(store)))
+    }
+
+    /// 在独立仲裁器中运行 Mock（供单元测试与离线回放使用）。
+    pub fn with_coordinator(coordinator: Arc<SourceCoordinator>) -> Self {
         Self {
-            store,
+            coordinator,
             op_lock: Mutex::new(()),
             shared: Arc::new(EngineShared {
                 inner: Mutex::new(Inner::default()),
@@ -367,8 +373,19 @@ impl MockEngine {
     where
         F: Fn(MockRuntimeState) + Send + Sync + 'static,
     {
+        Self::with_coordinator_and_state_callback(Arc::new(SourceCoordinator::new(store)), callback)
+    }
+
+    /// 与 TS6 运行时共享同一个 [`SourceCoordinator`] 的正式入口。
+    pub fn with_coordinator_and_state_callback<F>(
+        coordinator: Arc<SourceCoordinator>,
+        callback: F,
+    ) -> Self
+    where
+        F: Fn(MockRuntimeState) + Send + Sync + 'static,
+    {
         Self {
-            store,
+            coordinator,
             op_lock: Mutex::new(()),
             shared: Arc::new(EngineShared {
                 inner: Mutex::new(Inner::default()),
@@ -503,7 +520,7 @@ impl MockEngine {
         self.stop_active_task()?;
         let members = preset_members(preset);
         let channel_name = channel_name_for_count(members.len());
-        let ready = begin_mock_session(&self.store, members, &channel_name, now)?;
+        let ready = begin_mock_session(self.coordinator.as_ref(), members, &channel_name, now)?;
         let mut inner = self.lock_inner()?;
         inner.enabled = true;
         inner.active_preset = Some(preset);
@@ -525,11 +542,11 @@ impl MockEngine {
         let definition = script_definition_for(script_id, max_visible_users);
         let members = script_initial_members_for(script_id, max_visible_users);
         let channel_name = script_channel_name(script_id, members.len());
-        let ready = begin_mock_session(&self.store, members, &channel_name, now)?;
+        let ready = begin_mock_session(self.coordinator.as_ref(), members, &channel_name, now)?;
         let task_id = self.allocate_task_id()?;
         let cancel = Arc::new((Mutex::new(false), Condvar::new()));
         let handle = match spawn_script_thread(
-            Arc::clone(&self.store),
+            Arc::clone(&self.coordinator),
             ready.session_id,
             definition.steps,
             Arc::clone(&cancel),
@@ -539,7 +556,7 @@ impl MockEngine {
         ) {
             Ok(handle) => handle,
             Err(error) => {
-                let _ = invalidate_mock_session(&self.store, now);
+                let _ = invalidate_mock_session(self.coordinator.as_ref(), now);
                 return Err(error);
             }
         };
@@ -567,7 +584,7 @@ impl MockEngine {
         self.stop_active_task()?;
         let members = preset_members(MockPreset::Preset12);
         let channel_name = channel_name_for_count(members.len());
-        let ready = begin_mock_session(&self.store, members, &channel_name, now)?;
+        let ready = begin_mock_session(self.coordinator.as_ref(), members, &channel_name, now)?;
         let actual_seed = seed.unwrap_or_else(|| {
             let raw = unix_ms()
                 .wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -578,14 +595,14 @@ impl MockEngine {
         let task_id = self.allocate_task_id()?;
         let cancel = Arc::new((Mutex::new(false), Condvar::new()));
         let handle = match spawn_random_thread(
-            Arc::clone(&self.store),
+            Arc::clone(&self.coordinator),
             ready.session_id,
             actual_seed,
             Arc::clone(&cancel),
         ) {
             Ok(handle) => handle,
             Err(error) => {
-                let _ = invalidate_mock_session(&self.store, now);
+                let _ = invalidate_mock_session(self.coordinator.as_ref(), now);
                 return Err(error);
             }
         };
@@ -612,7 +629,7 @@ impl MockEngine {
         };
         self.stop_active_task()?;
         if was_active {
-            invalidate_mock_session(&self.store, now)?;
+            invalidate_mock_session(self.coordinator.as_ref(), now)?;
         }
         let mut inner = self.lock_inner()?;
         inner.enabled = false;
@@ -640,7 +657,7 @@ impl MockEngine {
             }
             inner.session_id.ok_or(MockError::NotActive)?
         };
-        ready_snapshot(&self.store, session_id)
+        ready_snapshot(self.coordinator.as_ref(), session_id)
     }
 
     fn ensure_twelve_channel(&self, now: u64) -> Result<VoiceSnapshot, MockError> {
@@ -650,14 +667,19 @@ impl MockEngine {
                 .enabled
                 .then_some(inner.session_id)
                 .flatten()
-                .and_then(|session_id| ready_snapshot(&self.store, session_id).ok())
+                .and_then(|session_id| ready_snapshot(self.coordinator.as_ref(), session_id).ok())
                 .filter(has_standard_twelve_members)
         };
         if let Some(snapshot) = existing {
             return Ok(snapshot);
         }
         let members = preset_members(MockPreset::Preset12);
-        let ready = begin_mock_session(&self.store, members, &channel_name_for_count(12), now)?;
+        let ready = begin_mock_session(
+            self.coordinator.as_ref(),
+            members,
+            &channel_name_for_count(12),
+            now,
+        )?;
         let mut inner = self.lock_inner()?;
         inner.enabled = true;
         inner.active_preset = Some(MockPreset::Preset12);
@@ -686,7 +708,7 @@ impl MockEngine {
                 member_id: target_id,
             }
         };
-        apply_op(&self.store, snapshot.session_id, &op, now)?;
+        apply_op(self.coordinator.as_ref(), snapshot.session_id, &op, now)?;
         self.clear_script_runtime()?;
         let inner = self.lock_inner()?;
         Ok(self.build_state(&inner))
@@ -701,7 +723,7 @@ impl MockEngine {
         for member in &snapshot.members {
             if member.id != priority_id && member.priority_speaker {
                 apply_op(
-                    &self.store,
+                    self.coordinator.as_ref(),
                     session_id,
                     &MockStepOp::SetPrioritySpeaker {
                         member_id: member.id.clone(),
@@ -712,7 +734,7 @@ impl MockEngine {
             }
             if !target_ids.contains(&member.id) && member.talk_status != TalkStatus::Silent {
                 apply_op(
-                    &self.store,
+                    self.coordinator.as_ref(),
                     session_id,
                     &MockStepOp::StopTalk {
                         member_id: member.id.clone(),
@@ -722,7 +744,7 @@ impl MockEngine {
             }
         }
         apply_op(
-            &self.store,
+            self.coordinator.as_ref(),
             session_id,
             &MockStepOp::SetPrioritySpeaker {
                 member_id: priority_id,
@@ -732,7 +754,7 @@ impl MockEngine {
         )?;
         for member_id in target_ids {
             apply_op(
-                &self.store,
+                self.coordinator.as_ref(),
                 session_id,
                 &MockStepOp::StartTalk { member_id },
                 now,
@@ -762,7 +784,7 @@ impl MockEngine {
         } else {
             MockStepOp::StartWhisper { member_id }
         };
-        apply_op(&self.store, session_id, &op, now)?;
+        apply_op(self.coordinator.as_ref(), session_id, &op, now)?;
         self.clear_script_runtime()?;
         let inner = self.lock_inner()?;
         Ok(self.build_state(&inner))
@@ -785,7 +807,7 @@ impl MockEngine {
             .find(|item| item.id == member_id)
             .ok_or(MockError::UnknownMember)?;
         let op = make_op(member_id, !current(member));
-        apply_op(&self.store, session_id, &op, now)?;
+        apply_op(self.coordinator.as_ref(), session_id, &op, now)?;
         self.clear_script_runtime()?;
         let inner = self.lock_inner()?;
         Ok(self.build_state(&inner))
@@ -821,7 +843,7 @@ impl MockEngine {
             return Err(MockError::MemberExists);
         }
         apply_op(
-            &self.store,
+            self.coordinator.as_ref(),
             session_id,
             &MockStepOp::MemberJoin {
                 member_id,
@@ -860,7 +882,7 @@ impl MockEngine {
                 .ok_or(MockError::NotActive)?,
         };
         apply_op(
-            &self.store,
+            self.coordinator.as_ref(),
             session_id,
             &MockStepOp::MemberLeave {
                 member_id,
@@ -914,7 +936,7 @@ pub fn run_script_deterministically_for(
 ) -> Result<MockRunTrace, MockError> {
     let events = Arc::new(Mutex::new(Vec::<TraceEvent>::new()));
     let sink = Arc::clone(&events);
-    let store = VoiceStateStore::new(move |event| {
+    let store = Arc::new(VoiceStateStore::new(move |event| {
         let recorded = match event {
             VoiceEvent::Snapshot { snapshot, .. } => TraceEvent::Snapshot(snapshot.clone()),
             VoiceEvent::Delta { delta, .. } => TraceEvent::Delta(delta.clone()),
@@ -924,18 +946,19 @@ pub fn run_script_deterministically_for(
         if let Ok(mut guard) = sink.lock() {
             guard.push(recorded);
         }
-    });
+    }));
+    let coordinator = SourceCoordinator::new(Arc::clone(&store));
 
     let members = script_initial_members_for(script_id, max_visible_users);
     let channel_name = script_channel_name(script_id, members.len());
-    let ready = begin_mock_session(&store, members, &channel_name, base_ts_ms)?;
+    let ready = begin_mock_session(&coordinator, members, &channel_name, base_ts_ms)?;
     let mut timestamp_ms = base_ts_ms;
     for step in script_definition_for(script_id, max_visible_users).steps {
         timestamp_ms = timestamp_ms.saturating_add(step.delay_ms);
-        apply_op(&store, ready.session_id, &step.op, timestamp_ms)?;
+        apply_op(&coordinator, ready.session_id, &step.op, timestamp_ms)?;
     }
 
-    let final_snapshot = store.snapshot()?;
+    let final_snapshot = coordinator.snapshot()?;
     let recorded = events.lock().map_err(|_| MockError::Unavailable)?;
     let mut trace = MockRunTrace {
         final_snapshot,
@@ -943,7 +966,11 @@ pub fn run_script_deterministically_for(
     };
     for event in recorded.iter() {
         match event {
-            TraceEvent::Snapshot(snapshot) => trace.snapshots.push(snapshot.clone()),
+            TraceEvent::Snapshot(snapshot) => {
+                if snapshot.source != DataSourceKind::None {
+                    trace.snapshots.push(snapshot.clone());
+                }
+            }
             TraceEvent::Delta(delta) => trace.deltas.push(delta.clone()),
             TraceEvent::Activity(activity) => trace.activities.push(activity.clone()),
             TraceEvent::Status(status) => trace.source_statuses.push(status.clone()),
@@ -960,10 +987,10 @@ enum TraceEvent {
 }
 
 fn ready_snapshot(
-    store: &VoiceStateStore,
+    coordinator: &SourceCoordinator,
     session_id: DecimalId,
 ) -> Result<VoiceSnapshot, MockError> {
-    let snapshot = store.snapshot()?;
+    let snapshot = coordinator.snapshot()?;
     if snapshot.session_id != session_id
         || snapshot.source != DataSourceKind::Mock
         || snapshot.sync_state != SyncState::Ready
@@ -974,59 +1001,106 @@ fn ready_snapshot(
 }
 
 fn begin_mock_session(
-    store: &VoiceStateStore,
+    coordinator: &SourceCoordinator,
     members: Vec<ChannelMember>,
     channel_name: &str,
     now_ms: u64,
 ) -> Result<VoiceSnapshot, MockError> {
-    let syncing = store.reset_session(SessionReset::Syncing(DataSourceKind::Mock), now_ms)?;
+    let session_id = coordinator.activate_mock_at(true, now_ms)?;
     let snapshot = VoiceSnapshot {
-        session_id: syncing.session_id,
+        session_id,
         source: DataSourceKind::Mock,
         connection_id: Some(DecimalId(MOCK_CONNECTION_ID)),
         self_client_id: Some(DecimalId(MOCK_SELF_CLIENT_ID)),
         sync_state: SyncState::Ready,
-        revision: syncing.revision,
+        revision: 0,
         server_name: Some("TeamSpeak Overlay Mock".to_string()),
         channel_id: Some(DecimalId(MOCK_CHANNEL_ID)),
         channel_name: Some(channel_name.to_string()),
         members,
         updated_at_ms: now_ms,
     };
-    let ready = store
-        .replace_snapshot(snapshot)?
-        .ok_or(MockError::SessionLost)?;
-    let mut status = store.source_status()?;
-    status.active_source = DataSourceKind::Mock;
-    status.mock_enabled = true;
-    store.update_source_status(status)?;
-    Ok(ready)
+    let accepted =
+        coordinator.submit_snapshot_at(DataSourceKind::Mock, snapshot.clone(), now_ms)?;
+    if !accepted {
+        return Err(MockError::SessionLost);
+    }
+    Ok(snapshot)
 }
 
-fn invalidate_mock_session(store: &VoiceStateStore, now_ms: u64) -> Result<(), MockError> {
-    let _ = store.reset_session(SessionReset::Invalidated, now_ms)?;
-    let mut status = store.source_status()?;
-    status.active_source = DataSourceKind::None;
-    status.mock_enabled = false;
-    store.update_source_status(status)?;
+fn invalidate_mock_session(coordinator: &SourceCoordinator, now_ms: u64) -> Result<(), MockError> {
+    let _ = coordinator.deactivate_mock_at(now_ms)?;
     Ok(())
 }
 
+fn apply_member_change(
+    coordinator: &SourceCoordinator,
+    session_id: DecimalId,
+    change: MemberChange,
+    now_ms: u64,
+) -> Result<bool, MockError> {
+    let (kind, member_id, member, patch, reason) = match change {
+        MemberChange::Upsert { member, reason } => {
+            let member_id = member.id.clone();
+            (
+                VoiceDeltaKind::MemberUpdated,
+                member_id,
+                Some(member),
+                None,
+                Some(reason),
+            )
+        }
+        MemberChange::Remove { member_id, reason } => (
+            VoiceDeltaKind::MemberLeft,
+            member_id,
+            None,
+            None,
+            Some(reason),
+        ),
+        MemberChange::Update { member_id, patch } => (
+            VoiceDeltaKind::MemberUpdated,
+            member_id,
+            None,
+            Some(patch),
+            None,
+        ),
+    };
+    let delta = VoiceDeltaEvent {
+        session_id,
+        revision: 0,
+        sequence: 0,
+        kind,
+        member_id,
+        patch,
+        member,
+        timestamp_ms: now_ms,
+    };
+    Ok(coordinator.submit_delta_at(DataSourceKind::Mock, delta, reason, now_ms)?)
+}
+
 fn apply_op(
-    store: &VoiceStateStore,
+    coordinator: &SourceCoordinator,
     session_id: DecimalId,
     op: &MockStepOp,
     now_ms: u64,
 ) -> Result<bool, MockError> {
     match op {
-        MockStepOp::StartTalk { member_id } => {
-            set_talk(store, session_id, member_id, TalkStatus::Talking, now_ms)
-        }
-        MockStepOp::StartWhisper { member_id } => {
-            set_talk(store, session_id, member_id, TalkStatus::Whispering, now_ms)
-        }
+        MockStepOp::StartTalk { member_id } => set_talk(
+            coordinator,
+            session_id,
+            member_id,
+            TalkStatus::Talking,
+            now_ms,
+        ),
+        MockStepOp::StartWhisper { member_id } => set_talk(
+            coordinator,
+            session_id,
+            member_id,
+            TalkStatus::Whispering,
+            now_ms,
+        ),
         MockStepOp::StopTalk { member_id } => {
-            update_member(store, session_id, member_id, now_ms, |member| {
+            update_member(coordinator, session_id, member_id, now_ms, |member| {
                 if member.talk_status == TalkStatus::Silent {
                     return false;
                 }
@@ -1037,7 +1111,7 @@ fn apply_op(
             })
         }
         MockStepOp::SetInputMuted { member_id, value } => {
-            update_member(store, session_id, member_id, now_ms, |member| {
+            update_member(coordinator, session_id, member_id, now_ms, |member| {
                 if member.input_muted == *value {
                     return false;
                 }
@@ -1046,7 +1120,7 @@ fn apply_op(
             })
         }
         MockStepOp::SetOutputMuted { member_id, value } => {
-            update_member(store, session_id, member_id, now_ms, |member| {
+            update_member(coordinator, session_id, member_id, now_ms, |member| {
                 if member.output_muted == *value {
                     return false;
                 }
@@ -1055,7 +1129,7 @@ fn apply_op(
             })
         }
         MockStepOp::SetHardwareDisabled { member_id, value } => {
-            update_member(store, session_id, member_id, now_ms, |member| {
+            update_member(coordinator, session_id, member_id, now_ms, |member| {
                 if member.input_hardware_disabled == *value {
                     return false;
                 }
@@ -1064,7 +1138,7 @@ fn apply_op(
             })
         }
         MockStepOp::SetAway { member_id, value } => {
-            update_member(store, session_id, member_id, now_ms, |member| {
+            update_member(coordinator, session_id, member_id, now_ms, |member| {
                 if member.away == *value {
                     return false;
                 }
@@ -1073,7 +1147,7 @@ fn apply_op(
             })
         }
         MockStepOp::SetRecording { member_id, value } => {
-            update_member(store, session_id, member_id, now_ms, |member| {
+            update_member(coordinator, session_id, member_id, now_ms, |member| {
                 if member.is_recording == *value {
                     return false;
                 }
@@ -1082,7 +1156,7 @@ fn apply_op(
             })
         }
         MockStepOp::SetPrioritySpeaker { member_id, value } => {
-            update_member(store, session_id, member_id, now_ms, |member| {
+            update_member(coordinator, session_id, member_id, now_ms, |member| {
                 if member.priority_speaker == *value {
                     return false;
                 }
@@ -1094,7 +1168,7 @@ fn apply_op(
             member_id,
             nickname,
         } => {
-            let snapshot = ready_snapshot(store, session_id)?;
+            let snapshot = ready_snapshot(coordinator, session_id)?;
             if snapshot
                 .members
                 .iter()
@@ -1118,39 +1192,39 @@ fn apply_op(
                 avatar_hash: None,
                 avatar_url: None,
             };
-            let delta = store.apply_delta(
+            apply_member_change(
+                coordinator,
                 session_id,
                 MemberChange::Upsert {
                     member,
                     reason: "mock_join".to_string(),
                 },
                 now_ms,
-            )?;
-            Ok(delta.is_some())
+            )
         }
         MockStepOp::MemberLeave { member_id, reason } => {
-            let _ = get_member(store, session_id, member_id)?;
-            let delta = store.apply_delta(
+            let _ = get_member(coordinator, session_id, member_id)?;
+            apply_member_change(
+                coordinator,
                 session_id,
                 MemberChange::Remove {
                     member_id: member_id.clone(),
                     reason: reason.clone(),
                 },
                 now_ms,
-            )?;
-            Ok(delta.is_some())
+            )
         }
     }
 }
 
 fn set_talk(
-    store: &VoiceStateStore,
+    coordinator: &SourceCoordinator,
     session_id: DecimalId,
     member_id: &str,
     status: TalkStatus,
     now_ms: u64,
 ) -> Result<bool, MockError> {
-    update_member(store, session_id, member_id, now_ms, |member| {
+    update_member(coordinator, session_id, member_id, now_ms, |member| {
         member.talk_status = status;
         member.talk_started_at_ms = Some(now_ms);
         true
@@ -1158,11 +1232,11 @@ fn set_talk(
 }
 
 fn get_member(
-    store: &VoiceStateStore,
+    coordinator: &SourceCoordinator,
     session_id: DecimalId,
     member_id: &str,
 ) -> Result<ChannelMember, MockError> {
-    let snapshot = ready_snapshot(store, session_id)?;
+    let snapshot = ready_snapshot(coordinator, session_id)?;
     snapshot
         .members
         .into_iter()
@@ -1171,25 +1245,25 @@ fn get_member(
 }
 
 fn update_member(
-    store: &VoiceStateStore,
+    coordinator: &SourceCoordinator,
     session_id: DecimalId,
     member_id: &str,
     now_ms: u64,
     mutate: impl FnOnce(&mut ChannelMember) -> bool,
 ) -> Result<bool, MockError> {
-    let mut member = get_member(store, session_id, member_id)?;
+    let mut member = get_member(coordinator, session_id, member_id)?;
     if !mutate(&mut member) {
         return Ok(false);
     }
-    let delta = store.apply_delta(
+    apply_member_change(
+        coordinator,
         session_id,
         MemberChange::Upsert {
             member,
             reason: "mock_update".to_string(),
         },
         now_ms,
-    )?;
-    Ok(delta.is_some())
+    )
 }
 
 fn resolve_member_id(
@@ -1215,7 +1289,7 @@ fn resolve_member_id(
 }
 
 fn spawn_script_thread(
-    store: Arc<VoiceStateStore>,
+    coordinator: Arc<SourceCoordinator>,
     session_id: DecimalId,
     steps: Vec<MockScriptStep>,
     cancel: Arc<(Mutex<bool>, Condvar)>,
@@ -1226,7 +1300,7 @@ fn spawn_script_thread(
     thread::Builder::new()
         .name(format!("mock-script-{}", script_id.as_str()))
         .spawn(move || {
-            let completed = script_loop(store, session_id, steps, cancel);
+            let completed = script_loop(coordinator, session_id, steps, cancel);
             if completed {
                 if let Some(shared) = shared.upgrade() {
                     shared.finish_script_task(task_id);
@@ -1237,7 +1311,7 @@ fn spawn_script_thread(
 }
 
 fn script_loop(
-    store: Arc<VoiceStateStore>,
+    coordinator: Arc<SourceCoordinator>,
     session_id: DecimalId,
     steps: Vec<MockScriptStep>,
     cancel: Arc<(Mutex<bool>, Condvar)>,
@@ -1247,7 +1321,7 @@ fn script_loop(
             return false;
         }
         let now = unix_ms();
-        match apply_op(&store, session_id, &step.op, now) {
+        match apply_op(&coordinator, session_id, &step.op, now) {
             Ok(_) => {}
             Err(MockError::NotActive) => return false,
             Err(error) => {
@@ -1259,19 +1333,19 @@ fn script_loop(
 }
 
 fn spawn_random_thread(
-    store: Arc<VoiceStateStore>,
+    coordinator: Arc<SourceCoordinator>,
     session_id: DecimalId,
     seed: u64,
     cancel: Arc<(Mutex<bool>, Condvar)>,
 ) -> Result<JoinHandle<()>, MockError> {
     thread::Builder::new()
         .name("mock-random".to_string())
-        .spawn(move || random_loop(store, session_id, seed, cancel))
+        .spawn(move || random_loop(coordinator, session_id, seed, cancel))
         .map_err(MockError::ThreadSpawn)
 }
 
 fn random_loop(
-    store: Arc<VoiceStateStore>,
+    coordinator: Arc<SourceCoordinator>,
     session_id: DecimalId,
     seed: u64,
     cancel: Arc<(Mutex<bool>, Condvar)>,
@@ -1282,7 +1356,7 @@ fn random_loop(
         if wait_for_cancel(&cancel, Duration::from_millis(delay_ms)) {
             return;
         }
-        let snapshot = match store.snapshot() {
+        let snapshot = match coordinator.snapshot() {
             Ok(snapshot) => snapshot,
             Err(_) => return,
         };
@@ -1296,7 +1370,7 @@ fn random_loop(
             continue;
         };
         let now = unix_ms();
-        match apply_op(&store, session_id, &op, now) {
+        match apply_op(&coordinator, session_id, &op, now) {
             Ok(_) => {}
             Err(MockError::NotActive) => return,
             Err(error) => {

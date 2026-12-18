@@ -4,14 +4,17 @@ use serde_json::Value;
 use tauri::{State, WebviewWindow};
 
 use crate::{
-    config::{AppConfig, AppConfigPatch, ConfigError, ConfigStore},
+    config::{
+        AppConfig, AppConfigPatch, ConfigError, ConfigStore, PreferredSource as ConfigPreferred,
+    },
     domain::DataSourceMode,
     overlay::OverlayManager,
-    voice::VoiceStateStore,
+    sources::{coordinator::SourceCoordinator, status::PreferredSource, ts6::runtime::Ts6Runtime},
     window_auth::{WindowAccessDenied, WindowRole},
 };
 
 type ConfigState = Result<ConfigStore, ConfigError>;
+type Ts6RuntimeState = Option<Arc<Ts6Runtime>>;
 
 fn available(store: &ConfigState) -> Result<&ConfigStore, String> {
     store.as_ref().map_err(ToString::to_string)
@@ -47,19 +50,38 @@ pub fn get_config(
     available(&store)?.get().map_err(|error| error.to_string())
 }
 
+fn preferred_from_config(preferred: ConfigPreferred) -> PreferredSource {
+    match preferred {
+        ConfigPreferred::Ts6 => PreferredSource::Ts6,
+        ConfigPreferred::Ts3 => PreferredSource::Ts3,
+    }
+}
+
 fn apply_runtime_sync(
     config: &AppConfig,
     overlay: &OverlayManager,
-    voice: &Arc<VoiceStateStore>,
+    coordinator: &SourceCoordinator,
+    runtime: Option<&Ts6Runtime>,
 ) -> Result<(), String> {
     let next_voice = config.overlays.voice.clone();
     let next_source_mode: DataSourceMode = config.data_source.mode.into();
+    let next_preferred = preferred_from_config(config.data_source.default_preferred);
     overlay
         .sync_from_config(next_voice)
         .map_err(|error| format!("配置已保存，但同步悬浮窗状态失败：{error}"))?;
-    voice
-        .set_source_mode(next_source_mode)
+    coordinator
+        .set_mode(next_source_mode)
         .map_err(|error| format!("配置已保存，但同步数据源模式失败：{error}"))?;
+    coordinator
+        .set_default_preferred(next_preferred)
+        .map_err(|error| format!("配置已保存，但同步默认优先源失败：{error}"))?;
+    if let Some(runtime) = runtime {
+        if runtime.port() != config.data_source.ts6_port {
+            runtime
+                .set_port(config.data_source.ts6_port)
+                .map_err(|error| format!("配置已保存，但切换 TS6 端口失败：{error}"))?;
+        }
+    }
     Ok(())
 }
 
@@ -68,7 +90,8 @@ pub fn update_config(
     window: WebviewWindow,
     store: State<'_, ConfigState>,
     overlay: State<'_, OverlayManager>,
-    voice: State<'_, Arc<VoiceStateStore>>,
+    coordinator: State<'_, Arc<SourceCoordinator>>,
+    runtime: State<'_, Ts6RuntimeState>,
     config: Value,
 ) -> Result<(), String> {
     require_full_config_access(window.label())?;
@@ -76,7 +99,7 @@ pub fn update_config(
     available(&store)?
         .update(config.clone())
         .map_err(|error| error.to_string())?;
-    apply_runtime_sync(&config, &overlay, &voice)
+    apply_runtime_sync(&config, &overlay, &coordinator, runtime.as_deref())
 }
 
 #[tauri::command]
@@ -84,7 +107,8 @@ pub fn patch_config(
     window: WebviewWindow,
     store: State<'_, ConfigState>,
     overlay: State<'_, OverlayManager>,
-    voice: State<'_, Arc<VoiceStateStore>>,
+    coordinator: State<'_, Arc<SourceCoordinator>>,
+    runtime: State<'_, Ts6RuntimeState>,
     patch: Value,
 ) -> Result<AppConfig, String> {
     require_full_config_access(window.label())?;
@@ -92,7 +116,7 @@ pub fn patch_config(
     let merged = available(&store)?
         .apply_patch(patch)
         .map_err(|error| error.to_string())?;
-    apply_runtime_sync(&merged, &overlay, &voice)?;
+    apply_runtime_sync(&merged, &overlay, &coordinator, runtime.as_deref())?;
     Ok(merged)
 }
 

@@ -229,6 +229,8 @@ export interface ChannelActivityEvent {
 4. 若两端均未就绪：`activeSource = "none"`，向语音悬浮窗发送空快照。
 
 > **内部接入模型（M2-T3）**：`src-tauri/src/sources/status.rs` 统一定义 `SourceSnapshotInput` / `SourceDeltaInput` / `SourceActivityInput`、`SourceStatusUpdate` 与就绪状态聚合辅助函数；`src-tauri/src/sources/arbiter.rs` 提供 `SourceArbiter` 与 `SourceResyncRequest`。快照、增量与进出动态必须携带当前仲裁会话的 `session_id` 与匹配 `source`，来自非活动源或过期源会话的输入一律丢弃且不污染 `VoiceStateStore`。自动仲裁中 `30_000ms` 自身发言窗口含边界（`<= 30_000ms`），`10_000ms` 活动源保持期在边界处解除；就绪源可通过 `report_self_talk` 独立上报自身真实发言（`Talking` / `Whispering`）以立即抢占。切换活动源、会话重置（含应用启动、自己切频道、服务器 Tab 切换、断线重连、客户端断开服务器、Mock 开关）或关闭 Mock 时，仲裁器返回对应真实源的完整快照重同步请求。
+>
+> **M2-T4 运行时接线**：`src-tauri/src/sources/coordinator.rs` 的 `SourceCoordinator` 将 TS6 运行时、Mock 引擎与配置变更统一收口到同一个 `SourceArbiter`，所有状态更新、快照/增量提交与会话重置串行执行；仲裁器产生的重同步请求通过非阻塞回调派发回 TS6 运行时，回调不得重入协调器。Mock 开启/重启始终通过仲裁器分配全新 Mock 会话，关闭后立即恢复原仲裁模式并向已就绪 TS6 派发携带全新 `session_id` 的静默完整快照重同步（不生成进出动态）；Mock 接管期间后台 TS6 事件由仲裁器丢弃。修改配置 `dataSource.mode` / `defaultPreferred` 时立即通知仲裁器重算（手动选择未就绪源展示空状态且不回退），修改 `dataSource.ts6Port` 时自动重启 TS6 适配器连接到新端口。
 
 ---
 
@@ -244,6 +246,7 @@ export interface ChannelActivityEvent {
   - **密钥保留**：认证成功但响应未下发新 `apiKey` 时，保留本地已保存的有效密钥。
   - **重连退避**：指数退避（1s → 2s → 4s → 上限 8s）并加入 ±20% 随机抖动。
   - **M2-T1 实现约定**：`apiKey` 仅由 Rust 保存于 `%APPDATA%\TeamSpeakOverlay\ts6_apikey.dpapi`（Windows CurrentUser DPAPI 加密 + 临时文件同步 + Windows 原子替换，文件损坏时认证层清理后按首次配对恢复，密钥不落 `config.json`、不下发前端且全级别日志不输出明文）；认证成功响应中的 `apiKey` 在向下游协议解析转发前移除。`Authenticated` 仅表示授权成功，频道同步由 M2-T2/M2-T4 显式推进 `Synchronizing` → `Ready`。`Repair`（重新配对）清除旧密钥并以空 `apiKey` 立即重连；`AwaitingApproval` 期间任何异常断连或等待超时、以及显式拒绝/撤销错误均进入 `Rejected` 并停止自动重试。本地 WebSocket 仅允许 `ws://127.0.0.1:<port>`，默认连接超时 5s、认证响应超时 180s（可注入配置），退避抖动源可注入以便确定性测试。
+  - **M2-T4 运行时实现约定**：应用在单实例初始化完成后自动创建 `Ts6Runtime`（使用 `config.data_source.ts6_port` 与 DPAPI `Ts6ApiKeyStore`；密钥存储不可用或适配器启动失败仅记录脱敏告警，不阻塞离线 Mock 体验）。认证监督器转发的脱敏 `auth` 帧与后续业务帧送入 `Ts6Session` 解析，按会话就绪情况推进认证状态机在 `Authenticated → Synchronizing → Ready` 之间迁移；`Ts6Status.auth_state` 映射九态，`in_server` 表示当前连接已入服（存在当前频道或已就绪），`ready` 仅在当前连接完整同步后为 `true`。认证/传输断连、拒绝、不兼容或重新配对时同步调用 `Ts6Session::disconnect` 重置协议状态并提交 `ready=false`；自己切频道、服务器 Tab 切换与客户端断开服务器分别通过仲裁器对应重置入口建立新 `session_id` 并静默重同步。`repair_ts6_pairing` 仅允许 `main` 窗口调用，清除 DPAPI 密钥并立即重连配对。`Ts6Runtime` 停止时优雅收敛认证与 WebSocket 任务并向仲裁器提交 `ready=false`；应用退出时先停止 TS6 运行时与 Mock 引擎。
 - **双初始化路径兼容**：
   - **路径 A（TS6 已在服务器，后启动 Overlay）**：从 `auth` 响应中的 `connections`（每项含 `id`、`clientId`、`channelInfos`、`clientInfos`、`properties`、`status`；实测已连接状态为 `status === 4`，其中 `clientInfos` 元素字段为 `id`、`channelId`、`properties`）与 `currentConnectionId` 构建初始状态。**M0 TS6 6.0.0 实测注意**：当用户停留在 TS6 设置页时，即使 `connections` 已有 `status === 4` 的活跃服务器连接，`currentConnectionId` 仍可能为 `0`；此时须回退选择 `connections` 中首个 `status === 4` 的活跃连接。
   - **路径 B（先启动 Overlay，TS6 后进入服务器）**：`auth` 返回空 `connections`，后续通过 `connectStatusChanged`（实测 `status`: `1` 连接中 → `2` 已连接并携带 `info.clientId` 作为 `selfClientId` → `3` 建立中 → `4` 已就绪，`0` 断开）、`serverPropertiesUpdated`、`channels`、`clientMoved`、`channelsSubscribed`、`clientPropertiesUpdated` 分阶段完成同步后进入 `Ready`。**M0 TS6 6.0.0 实测注意**：初始成员的 `clientMoved` 事件早于 `channelsSubscribed` 到达（真实顺序为 `channels → clientMoved → channelsSubscribed`，双服务器实测均一致），M2 适配器在 `Synchronizing` 阶段必须缓存并应用先到达的 `clientMoved`，严禁丢弃；多服务器并发连接时各事件均显式携带 `connectionId`，须按 `connectionId` 严格隔离状态。
@@ -435,12 +438,15 @@ export interface ChannelActivityEvent {
   - 配置 IPC 中，`main` 可调用 `get_config`、`update_config({ config })` 读取及完整替换配置，或调用 `patch_config({ patch })` 仅提交字段级补丁并获取合并后的最新完整配置（`patch_config` 同样仅限 `main`）。两窗口均可调用 `save_voice_overlay_position({ position: { x, y, monitorId } })`，此命令只保存语音窗逻辑坐标与显示器标识。完整配置、补丁与位置对象均拒绝未知字段，补丁额外拒绝 `locked`、密钥与运行态坐标/显隐字段。
 
 > M1-T4 起由 `OverlayManager` 与 `OverlayRegistry` 统一管理窗口生命周期：仅创建 `main` 与 `overlay-voice`（`overlay-lyrics` 仅作预留登记，不创建窗口）。语音悬浮窗隐藏创建并默认锁定，前端确认文档透明后调用 `overlay_ready`；锁定且无有效数据时自动隐藏，解锁编辑态显示 4 条静态占位成员并支持无激活拖拽与快捷锁定。其余模块按里程碑接入。
+>
+> M2-T4 起新增 `repair_ts6_pairing` 命令并仅限 `main` 窗口调用（在 `capabilities/main.json`、`build.rs`、`lib.rs` 权限测试与命令内 `window_auth` 鉴权保持一致）；`update_config` / `patch_config` 保存配置后通过 `SourceCoordinator` 立即应用模式、默认优先源与 TS6 端口变更；`shutdown_app` 退出前先停止 TS6 运行时适配器与 Mock 引擎，确保后台异步任务与线程干净退出。
 
 ### 6.2 设置界面与系统托盘
 - **设置页模块**：连接与数据源（TS6 状态与配对、TS3 状态/端口/插件安装指引、Mock 预览面板）、语音悬浮窗（显隐/锁定/重置位置、最大人数 `N`、动态条设置、外观与对齐）、扩展悬浮窗（v2.0 歌词占位卡片）、通用与系统（开机自启、关闭最小化到托盘、默认禁用的快捷键录制、结构化分级轮转日志与一键打开目录）。
 - **Mock 模拟预览**：通过统一 `VoiceStateStore` 分发快照、增量与动态事件，支持**可重复的固定测试剧本** `s01`（12 人频道快速轮流插话）、`s02`（12 人频道 10 人同时发言与满席优先发言者插话）、`s03`（人数在 `N` 与 `N+1` 之间反复进出，`N` 取当前配置 `overlays.voice.maxVisibleUsers` 并钳位至 `3..=20`，`N = 8` 保持经典行为，同一 `(script, N)` 重复执行完全确定，成员命名池扩至 22 人）与 `showcase`（综合状态演示），支持显式 `seed` 的确定性随机模拟（自动生成种子限制在 JavaScript 安全整数 `1..=9007199254740991` 内，界面展示的种子可原样复现），以及手动快捷控制（加载 5 人/12 人预设、第 11 人插话开关、10 人同时发言含优先发言者、耳语切换、成员进出频道、闭麦、闭耳、硬件禁用、Away、录音、优先发言者开关与重置）。固定 12 人手动动作会校验标准成员 ID 集合（`mock:1:1001`～`mock:1:1012`）是否完整，任一缺失时先原子切回标准 12 人预设再执行，避免半途 `UnknownMember` 与部分状态污染。开启、切换、关闭或重置 Mock 时均先终止旧模拟任务再触发会话重置，旧任务不得向新会话泄漏增量或动态事件；固定剧本线程自然跑完最后一步后立即清除运行中标记并向 `main` 定向推送 `mock://state` 事件刷新 Mock 面板。Mock 控制命令 `get_mock_state`、`start_mock_preset`、`run_mock_script`（可选 `maxVisibleUsers`，缺省读取后端当前配置 `N`）、`start_mock_random`、`trigger_mock_action`、`stop_mock` 仅允许 `main` 窗口调用。
 - **系统托盘**：左键/双击唤起设置页；右键菜单提供「显示/隐藏 语音悬浮窗」「解锁位置/锁定穿透」「恢复悬浮窗置顶」「打开设置」「退出程序（释放监听与热键、保存配置）」。
 - **当前实现（M1-T9）**：`main` 设置窗口按 UI Spec §4 提供「连接与数据源 / 语音悬浮窗 / 扩展悬浮窗 / 通用与系统」四页与底部快捷控制卡；`src-tauri/src/tray/` 在单实例插件之后创建唯一系统托盘，图标按「编辑态琥珀 > 已连入绿 > 未连接灰」切换，并通过 `OverlayManager` / `VoiceStateStore` 与设置页共享同一运行状态。TS6、TS3 卡片展示真实 `SourceStatus` 与端口配置，系统能力保留禁用设置行与接入位，不伪造连接状态或成功提示；退出托盘菜单先停止 Mock 模拟线程再退出进程。
+- **M2-T4 设置页接线**：「连接与数据源」页实时展示当前活动数据源、TS6 九态认证徽章、在服/同步就绪状态、脱敏 `lastError`（如有）与逐态中文引导：未连接/连接中提示在 TS6 `Settings → Remote Apps` 启用本地连接；等待授权提示前往 TS6 客户端弹窗点击允许；`Rejected` 醒目提示授权被拒绝或密钥已撤销且已停止自动重试，提供「重新配对」按钮并附 TS6 端 `Settings → Remote Apps` 撤销旧授权指引；`Incompatible` 展示协议不兼容与脱敏诊断信息；`Authenticated`/`Synchronizing`/`Ready` 区分授权成功待入服/同步中与已就绪并支持随时重新配对。TS3 仍保持未接入占位状态，不伪造连接成功。
 
 ---
 
@@ -523,3 +529,4 @@ export interface ChannelActivityEvent {
 | 2026-12-18 | M2-T1 同步：§3.3 补充 TS6 DPAPI 密钥文件路径与原子替换、认证响应 `apiKey` 转发前移除、`Authenticated` 与 `Synchronizing → Ready` 分离、`Repair` 清钥重新配对、异常断连/超时进入 `Rejected`、连接/认证超时默认值及可注入抖动约定。 |
 | 2026-12-18 | M2-T2 同步：§3.3 补充归档脱敏样本 `connections[].status` 被遮蔽时的活跃快照回退容错、未知/遮蔽事件忽略规则，以及多连接并发当前连接跟踪、就绪切换、断线回退与静默重置/仅 Ready 生成进出动态的会话状态机约定。 |
 | 2026-12-18 | §3.2 补充 M2-T3 数据源输入模型（`sources::status`）、`SourceArbiter` 会话隔离与重同步请求、`30_000ms`/`10_000ms` 时间边界及 `report_self_talk` 抢占语义。 |
+| 2026-12-18 | M2-T4 同步：§3.2 补充 `SourceCoordinator` 统一协调、Mock 经仲裁器接管与关闭静默重同步、配置模式/端口动态生效；§3.3 补充 `Ts6Runtime` 自动启动、认证帧送会话解析与 `Synchronizing → Ready` 推进、断连重置、重新配对与优雅停止约定；§6.1 补充 `repair_ts6_pairing` 仅主窗口权限及退出清理；§6.2 补充连接与数据源页九态徽章/引导/重新配对/活动源展示与 TS3 占位说明。 |

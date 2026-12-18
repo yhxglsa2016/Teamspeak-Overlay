@@ -21,6 +21,12 @@ use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use thiserror::Error;
 use window_auth::{MAIN, OVERLAY_VOICE};
 
+use crate::sources::{
+    coordinator::SourceCoordinator,
+    status::PreferredSource,
+    ts6::{auth::Ts6AuthConfig, runtime::Ts6Runtime},
+};
+
 #[derive(Default)]
 struct ShutdownState(AtomicBool);
 
@@ -32,6 +38,11 @@ pub(crate) fn shutdown_app(app: &AppHandle) {
     }
     if let Some(overlay) = app.try_state::<overlay::OverlayManager>() {
         overlay.flush_pending_drag_save();
+    }
+    if let Some(runtime) = app.try_state::<Option<Arc<Ts6Runtime>>>() {
+        if let Some(runtime) = runtime.as_ref() {
+            tauri::async_runtime::block_on(runtime.shutdown());
+        }
     }
     if let Some(engine) = app.try_state::<sources::mock::MockEngine>() {
         if let Err(error) = engine.stop() {
@@ -70,6 +81,10 @@ pub fn run() -> Result<(), StartupError> {
 
             let initial_source_mode: domain::DataSourceMode =
                 initial_config.data_source.mode.into();
+            let initial_preferred = match initial_config.data_source.default_preferred {
+                config::PreferredSource::Ts6 => PreferredSource::Ts6,
+                config::PreferredSource::Ts3 => PreferredSource::Ts3,
+            };
             let initial_voice = initial_config.overlays.voice;
             let initial_voice_visible = initial_voice.visible;
             let overlay_manager = overlay::OverlayManager::new(app.handle().clone(), initial_voice);
@@ -102,18 +117,55 @@ pub fn run() -> Result<(), StartupError> {
             if let Err(error) = voice_store.set_source_mode(initial_source_mode) {
                 tracing::warn!(%error, "初始化数据源模式到语音状态存储失败");
             }
-            app.manage(Arc::clone(&voice_store));
-            let mock_event_handle = app.handle().clone();
-            app.manage(sources::mock::MockEngine::with_state_callback(
-                voice_store,
-                move |state| {
-                    if let Err(error) =
-                        mock_event_handle.emit_to(MAIN, sources::mock::MOCK_STATE_EVENT, &state)
-                    {
-                        tracing::warn!(%error, "推送 Mock 状态事件失败");
-                    }
-                },
+            let coordinator = Arc::new(SourceCoordinator::with_options(
+                Arc::clone(&voice_store),
+                initial_source_mode,
+                initial_preferred,
             ));
+            if let Err(error) = coordinator.initialize() {
+                tracing::warn!(%error, "初始化多源仲裁器失败");
+            }
+            app.manage(Arc::clone(&coordinator));
+            app.manage(Arc::clone(&voice_store));
+
+            let ts6_runtime: Option<Arc<Ts6Runtime>> =
+                match crate::security::Ts6ApiKeyStore::open_app_data() {
+                    Ok(key_store) => {
+                        let async_handle = tauri::async_runtime::handle();
+                        let tokio_handle = async_handle.inner().clone();
+                        let _entered = tokio_handle.enter();
+                        let auth_config = Ts6AuthConfig {
+                            port: initial_config.data_source.ts6_port,
+                            ..Default::default()
+                        };
+                        match Ts6Runtime::spawn(Arc::clone(&coordinator), auth_config, key_store) {
+                            Ok(runtime) => Some(Arc::new(runtime)),
+                            Err(error) => {
+                                tracing::warn!(%error, "TS6 运行时适配器启动失败");
+                                None
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "打开 TS6 授权密钥存储失败，跳过 TS6 自动连接");
+                        None
+                    }
+                };
+            app.manage(ts6_runtime);
+
+            let mock_event_handle = app.handle().clone();
+            app.manage(
+                sources::mock::MockEngine::with_coordinator_and_state_callback(
+                    Arc::clone(&coordinator),
+                    move |state| {
+                        if let Err(error) =
+                            mock_event_handle.emit_to(MAIN, sources::mock::MOCK_STATE_EVENT, &state)
+                        {
+                            tracing::warn!(%error, "推送 Mock 状态事件失败");
+                        }
+                    },
+                ),
+            );
 
             let window = app
                 .get_webview_window(OVERLAY_VOICE)
@@ -163,6 +215,7 @@ pub fn run() -> Result<(), StartupError> {
             commands::mock::start_mock_random,
             commands::mock::trigger_mock_action,
             commands::mock::stop_mock,
+            commands::ts6::repair_ts6_pairing,
         ])
         .run(tauri::generate_context!())
         .map_err(StartupError::Runtime)
@@ -219,7 +272,8 @@ mod tests {
                 "allow-run-mock-script",
                 "allow-start-mock-random",
                 "allow-trigger-mock-action",
-                "allow-stop-mock"
+                "allow-stop-mock",
+                "allow-repair-ts6-pairing"
             ])
         );
         assert_eq!(

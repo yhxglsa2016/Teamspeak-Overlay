@@ -3,7 +3,7 @@ import { expect, test } from "vitest";
 import { createDefaultConfig, type AppConfig, type VoiceOverlayConfig } from "../../types/config";
 import type { MockRuntimeState } from "../../types/mock";
 import type { VoiceOverlayRuntimeState } from "../../types/overlay";
-import type { SourceStatus } from "../../types/voice";
+import type { SourceStatus, Ts6AuthState } from "../../types/voice";
 import {
   ACCENT_PRESETS,
   CONFIG_PATCH_DEBOUNCE_MS,
@@ -13,6 +13,9 @@ import {
   MOCK_PRESET_BUTTONS,
   MOCK_SCRIPT_BUTTONS,
   PREFERRED_SOURCE_OPTIONS,
+  TS6_REPAIR_BUSY_LABEL,
+  TS6_REPAIR_BUTTON_LABEL,
+  TS6_REVOKE_GUIDANCE,
   accentCssVariables,
   applyConfigPatch,
   clampActivityFeedDurationSec,
@@ -23,7 +26,9 @@ import {
   createVoicePatch,
   deriveNavBadges,
   deriveSharedOverlayStatus,
+  describeActiveSource,
   describeMockState,
+  describeTs6Status,
   hexToRgb,
   mergeConfigPatch,
   mockStatusPill,
@@ -390,7 +395,14 @@ test("derives status pills for TS6, TS3 and Mock from real source state", () => 
         ts6: { authState: "disconnected", inServer: false, ready: false, lastError: "超时" },
       }),
     ),
-  ).toEqual({ label: "连接异常", tone: "error" });
+  ).toEqual({ label: "未连接", tone: "off" });
+  expect(
+    ts6StatusPill(
+      makeSourceStatus({
+        ts6: { authState: "ready", inServer: false, ready: false, lastError: null },
+      }),
+    ),
+  ).toEqual({ label: "已授权 · 等待入服", tone: "wait" });
 
   expect(
     ts3StatusPill(
@@ -428,6 +440,174 @@ test("derives status pills for TS6, TS3 and Mock from real source state", () => 
     label: "运行中",
     tone: "ok",
   });
+});
+
+test("describes all nine TS6 auth states with badges guidance and repair state", () => {
+  const cases: {
+    authState: Ts6AuthState;
+    inServer: boolean;
+    ready: boolean;
+    label: string;
+    tone: "ok" | "wait" | "off" | "error";
+    keyword: string;
+  }[] = [
+    {
+      authState: "disconnected",
+      inServer: false,
+      ready: false,
+      label: "未连接",
+      tone: "off",
+      keyword: "Remote Apps",
+    },
+    {
+      authState: "connecting",
+      inServer: false,
+      ready: false,
+      label: "连接中",
+      tone: "wait",
+      keyword: "Settings → Remote Apps",
+    },
+    {
+      authState: "authenticating",
+      inServer: false,
+      ready: false,
+      label: "认证中",
+      tone: "wait",
+      keyword: "身份认证",
+    },
+    {
+      authState: "awaiting_approval",
+      inServer: false,
+      ready: false,
+      label: "等待授权",
+      tone: "wait",
+      keyword: "「允许」",
+    },
+    {
+      authState: "authenticated",
+      inServer: false,
+      ready: false,
+      label: "已授权",
+      tone: "wait",
+      keyword: "授权成功",
+    },
+    {
+      authState: "synchronizing",
+      inServer: true,
+      ready: false,
+      label: "同步中",
+      tone: "wait",
+      keyword: "同步",
+    },
+    {
+      authState: "ready",
+      inServer: true,
+      ready: true,
+      label: "已连入",
+      tone: "ok",
+      keyword: "同步完成",
+    },
+    {
+      authState: "rejected",
+      inServer: false,
+      ready: false,
+      label: "授权被拒绝",
+      tone: "error",
+      keyword: "已停止自动重试",
+    },
+    {
+      authState: "incompatible",
+      inServer: false,
+      ready: false,
+      label: "协议不兼容",
+      tone: "error",
+      keyword: "不兼容",
+    },
+  ];
+
+  for (const item of cases) {
+    const status = makeSourceStatus({
+      ts6: {
+        authState: item.authState,
+        inServer: item.inServer,
+        ready: item.ready,
+        lastError: null,
+      },
+    });
+    const details = describeTs6Status(status);
+    expect(details.pill).toEqual({ label: item.label, tone: item.tone });
+    expect(details.guidance).toContain(item.keyword);
+    expect(details.inServer).toBe(item.inServer);
+    expect(details.ready).toBe(item.ready);
+    expect(details.lastError).toBeNull();
+    expect(details.repair).toEqual({
+      label: TS6_REPAIR_BUTTON_LABEL,
+      disabled: false,
+      showRevokeHint: item.authState === "rejected",
+    });
+  }
+
+  const readySyncing = describeTs6Status(
+    makeSourceStatus({
+      ts6: { authState: "ready", inServer: true, ready: false, lastError: null },
+    }),
+  );
+  expect(readySyncing.pill).toEqual({ label: "已授权 · 同步中", tone: "wait" });
+
+  const rejected = describeTs6Status(
+    makeSourceStatus({
+      ts6: {
+        authState: "rejected",
+        inServer: false,
+        ready: false,
+        lastError: "授权被撤销",
+      },
+    }),
+    true,
+  );
+  expect(rejected.lastError).toBe("授权被撤销");
+  expect(rejected.repair).toEqual({
+    label: TS6_REPAIR_BUSY_LABEL,
+    disabled: true,
+    showRevokeHint: true,
+  });
+  expect(TS6_REVOKE_GUIDANCE).toContain("Settings → Remote Apps");
+
+  const loading = describeTs6Status(null);
+  expect(loading.pill).toEqual({ label: "读取中", tone: "off" });
+  expect(loading.inServer).toBeNull();
+  expect(loading.ready).toBeNull();
+  expect(loading.repair).toEqual({
+    label: TS6_REPAIR_BUTTON_LABEL,
+    disabled: true,
+    showRevokeHint: false,
+  });
+});
+
+test("describes active data source independently from TS6 auth state", () => {
+  expect(describeActiveSource(null)).toMatchObject({
+    kind: "none",
+    label: "读取中",
+    tone: "off",
+  });
+  expect(
+    describeActiveSource(makeSourceStatus({ activeSource: "ts6" })),
+  ).toMatchObject({ kind: "ts6", label: "TS6 官方通道", tone: "ok" });
+  expect(
+    describeActiveSource(makeSourceStatus({ activeSource: "ts3" })),
+  ).toMatchObject({ kind: "ts3", label: "TS3 自制插件", tone: "ok" });
+  expect(
+    describeActiveSource(makeSourceStatus({ activeSource: "mock", mockEnabled: true })),
+  ).toMatchObject({ kind: "mock", label: "Mock 模拟预览", tone: "ok" });
+  const none = describeActiveSource(
+    makeSourceStatus({
+      activeSource: "none",
+      mode: "ts3",
+      ts6: { authState: "ready", inServer: true, ready: true, lastError: null },
+    }),
+  );
+  expect(none).toMatchObject({ kind: "none", label: "无活动数据源", tone: "off" });
+  expect(none.detail).toContain("不会回退");
 });
 
 test("describes mock runtime state including script, preset and session", () => {

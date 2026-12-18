@@ -22,6 +22,7 @@
     "allow-run-mock-script",
     "allow-start-mock-random",
     "allow-trigger-mock-action",
-    "allow-stop-mock"
+    "allow-stop-mock",
+    "allow-repair-ts6-pairing"
   ]
 }

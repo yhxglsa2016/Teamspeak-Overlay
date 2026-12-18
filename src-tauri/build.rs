@@ -22,6 +22,7 @@ fn main() -> tauri_build::Result<()> {
             "start_mock_random",
             "trigger_mock_action",
             "stop_mock",
+            "repair_ts6_pairing",
         ]),
     ))
 }

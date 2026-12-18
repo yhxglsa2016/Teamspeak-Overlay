@@ -15,7 +15,8 @@ use thiserror::Error;
 
 use model::SCHEMA_VERSION;
 pub use model::{
-    AppConfig, AppConfigPatch, OverlayAlign, VoiceOverlayConfig, VoiceOverlayPosition,
+    AppConfig, AppConfigPatch, OverlayAlign, PreferredSource, VoiceOverlayConfig,
+    VoiceOverlayPosition,
 };
 use persistence::{backup_corrupt, write_atomic};
 

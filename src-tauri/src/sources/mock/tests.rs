@@ -464,22 +464,28 @@ fn start_preset_and_load_preset_actions_reset_sessions_and_status() {
 
     {
         let recorded = events.lock().unwrap();
-        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded.len(), 4);
         assert!(matches!(
             &recorded[0],
+            RecordedEvent::Snapshot(snapshot)
+                if snapshot.source == DataSourceKind::None
+                    && snapshot.sync_state == SyncState::Invalidated
+        ));
+        assert!(matches!(
+            &recorded[1],
             RecordedEvent::Snapshot(snapshot)
                 if snapshot.sync_state == SyncState::Syncing
                     && snapshot.source == DataSourceKind::Mock
         ));
         assert!(matches!(
-            &recorded[1],
-            RecordedEvent::Snapshot(snapshot)
-                if snapshot.sync_state == SyncState::Ready && snapshot.members.len() == 5
-        ));
-        assert!(matches!(
             &recorded[2],
             RecordedEvent::Status(status)
                 if status.mock_enabled && status.active_source == DataSourceKind::Mock
+        ));
+        assert!(matches!(
+            &recorded[3],
+            RecordedEvent::Snapshot(snapshot)
+                if snapshot.sync_state == SyncState::Ready && snapshot.members.len() == 5
         ));
     }
 

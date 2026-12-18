@@ -67,6 +67,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
   const [mockState, setMockState] = useState<MockRuntimeState | null>(null);
   const [page, setPage] = useState<SettingsPage>("connections");
   const [mockBusy, setMockBusy] = useState(false);
+  const [ts6RepairBusy, setTs6RepairBusy] = useState(false);
   const [overlayBusy, setOverlayBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -326,6 +327,24 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
     void runMockCommand("stop_mock");
   }
 
+  async function handleRepairTs6Pairing() {
+    setTs6RepairBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await invoke("repair_ts6_pairing");
+      setNotice("已清除本地授权密钥并发起重新配对，请在 TS6 客户端弹窗中点击「允许」");
+      void invoke<SourceStatus>("get_source_status").then(
+        (status) => setSourceStatus(status),
+        () => undefined,
+      );
+    } catch (cause) {
+      setError(describeError(cause));
+    } finally {
+      setTs6RepairBusy(false);
+    }
+  }
+
   if (!config) {
     return (
       <div className="settings-root">
@@ -423,6 +442,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
             sourceStatus={sourceStatus}
             mockState={mockState}
             mockBusy={mockBusy}
+            ts6RepairBusy={ts6RepairBusy}
             onDataSourceModeChange={(mode: DataSourceMode) =>
               updateConfigPatch(createDataSourcePatch({ mode }))
             }
@@ -432,6 +452,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
             onSavePorts={(ts6Port, ts3Port) =>
               updateConfigPatch(createDataSourcePatch({ ts6Port, ts3BridgePort: ts3Port }))
             }
+            onRepairTs6Pairing={() => void handleRepairTs6Pairing()}
             onMockPreset={handleMockPreset}
             onMockScript={handleMockScript}
             onMockRandom={handleMockRandom}

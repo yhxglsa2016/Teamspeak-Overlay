@@ -393,25 +393,159 @@ export class ConfigPatchScheduler {
   }
 }
 
+export const TS6_REPAIR_BUTTON_LABEL = "重新配对";
+export const TS6_REPAIR_BUSY_LABEL = "配对中…";
+export const TS6_REVOKE_GUIDANCE =
+  "请在 TeamSpeak 客户端 Settings → Remote Apps 中撤销该应用的旧授权记录，然后点击「重新配对」重新发起授权。";
+
+export interface Ts6StatusDetails {
+  pill: StatusPillModel;
+  guidance: string;
+  inServer: boolean | null;
+  ready: boolean | null;
+  lastError: string | null;
+  repair: {
+    label: string;
+    disabled: boolean;
+    showRevokeHint: boolean;
+  };
+}
+
 export function ts6StatusPill(status: SourceStatus): StatusPillModel {
-  const ts6 = status.ts6;
-  if (ts6.lastError) return { label: "连接异常", tone: "error" };
-  switch (ts6.authState) {
-    case "ready":
-      return { label: ts6.inServer ? "已连入" : "已授权 · 等待入服", tone: "ok" };
+  switch (status.ts6.authState) {
+    case "disconnected":
+      return { label: "未连接", tone: "off" };
+    case "connecting":
+      return { label: "连接中", tone: "wait" };
+    case "authenticating":
+      return { label: "认证中", tone: "wait" };
     case "awaiting_approval":
       return { label: "等待授权", tone: "wait" };
+    case "authenticated":
+      return { label: "已授权", tone: "wait" };
+    case "synchronizing":
+      return { label: "同步中", tone: "wait" };
+    case "ready":
+      if (status.ts6.ready) return { label: "已连入", tone: "ok" };
+      if (status.ts6.inServer) return { label: "已授权 · 同步中", tone: "wait" };
+      return { label: "已授权 · 等待入服", tone: "wait" };
     case "rejected":
       return { label: "授权被拒绝", tone: "error" };
     case "incompatible":
       return { label: "协议不兼容", tone: "error" };
-    case "connecting":
-    case "authenticating":
-    case "authenticated":
-    case "synchronizing":
-      return { label: "连接中", tone: "wait" };
+  }
+}
+
+export function ts6StatusGuidance(status: SourceStatus): string {
+  const { authState, inServer, ready } = status.ts6;
+  switch (authState) {
     case "disconnected":
-      return { label: "未连接", tone: "off" };
+      return "未连接到 TS6 Remote Apps：请在 TeamSpeak 客户端 Settings → Remote Apps 中启用本地连接，并确认这里的端口配置一致。";
+    case "connecting":
+      return "正在连接 TS6 Remote Apps 本地通道，请确认 TeamSpeak 客户端已启动且在 Settings → Remote Apps 中启用了本地连接。";
+    case "authenticating":
+      return "正在与 TS6 Remote Apps 完成身份认证，请稍候。";
+    case "awaiting_approval":
+      return "请前往 TeamSpeak 客户端弹窗中点击「允许」完成授权；等待授权期间不会重复发送申请。";
+    case "authenticated":
+      return "授权成功，正在等待 TS6 进入服务器频道并同步成员状态；授权成功不等同于频道同步完成。";
+    case "synchronizing":
+      return "已授权，正在等待进入服务器频道并同步当前成员、发言与属性状态；同步完成前不会生成进出动态。";
+    case "ready":
+      if (ready && inServer) {
+        return "TS6 频道同步完成，当前频道成员与发言状态已实时驱动语音悬浮窗。";
+      }
+      if (inServer) {
+        return "已授权并进入服务器，正在等待当前频道成员同步完成。";
+      }
+      return "授权成功，但尚未进入 TS6 服务器频道；加入服务器频道后将自动同步成员状态。";
+    case "rejected":
+      return "授权被拒绝或本地密钥已被撤销，已停止自动重试。请点击「重新配对」重新发起授权。";
+    case "incompatible":
+      return "当前 TeamSpeak 协议版本或响应结构不兼容，请更新 TS6 客户端后重新配对；已保留脱敏诊断信息。";
+  }
+}
+
+export function describeTs6Status(
+  status: SourceStatus | null,
+  busy = false,
+): Ts6StatusDetails {
+  if (!status) {
+    return {
+      pill: { label: "读取中", tone: "off" },
+      guidance: "正在读取 TS6 Remote Apps 状态…",
+      inServer: null,
+      ready: null,
+      lastError: null,
+      repair: {
+        label: TS6_REPAIR_BUTTON_LABEL,
+        disabled: true,
+        showRevokeHint: false,
+      },
+    };
+  }
+  const ts6 = status.ts6;
+  return {
+    pill: ts6StatusPill(status),
+    guidance: ts6StatusGuidance(status),
+    inServer: ts6.inServer,
+    ready: ts6.ready,
+    lastError: ts6.lastError,
+    repair: {
+      label: busy ? TS6_REPAIR_BUSY_LABEL : TS6_REPAIR_BUTTON_LABEL,
+      disabled: busy,
+      showRevokeHint: ts6.authState === "rejected",
+    },
+  };
+}
+
+export interface ActiveSourceModel {
+  kind: SourceStatus["activeSource"];
+  label: string;
+  detail: string;
+  tone: StatusTone;
+}
+
+export function describeActiveSource(status: SourceStatus | null): ActiveSourceModel {
+  if (!status) {
+    return {
+      kind: "none",
+      label: "读取中",
+      detail: "正在读取数据源仲裁状态…",
+      tone: "off",
+    };
+  }
+  switch (status.activeSource) {
+    case "ts6":
+      return {
+        kind: "ts6",
+        label: "TS6 官方通道",
+        detail: "当前由 TS6 Remote Apps 实时驱动语音悬浮窗。",
+        tone: "ok",
+      };
+    case "ts3":
+      return {
+        kind: "ts3",
+        label: "TS3 自制插件",
+        detail: "当前由 TS3 可信 Bridge 实时驱动语音悬浮窗。",
+        tone: "ok",
+      };
+    case "mock":
+      return {
+        kind: "mock",
+        label: "Mock 模拟预览",
+        detail: "Mock 已临时接管语音数据，真实数据源将在关闭 Mock 后恢复。",
+        tone: "ok",
+      };
+    case "none":
+      return {
+        kind: "none",
+        label: "无活动数据源",
+        detail: status.ts6.ready
+          ? "TS6 已就绪，但当前手动模式未选择该数据源，不会回退到其他数据源。"
+          : "等待可用的就绪数据源；手动模式下未就绪源不会回退到其他数据源。",
+        tone: "off",
+      };
   }
 }
 
