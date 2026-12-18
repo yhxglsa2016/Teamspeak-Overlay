@@ -1,5 +1,11 @@
 {
   "identifier": "overlay-voice",
   "windows": ["overlay-voice"],
-  "permissions": ["allow-overlay-ready", "allow-save-voice-overlay-position"]
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-overlay-ready",
+    "allow-save-voice-overlay-position",
+    "allow-get-voice-snapshot"
+  ]
 }

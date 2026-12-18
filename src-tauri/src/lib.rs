@@ -1,5 +1,7 @@
+pub mod domain;
 pub mod logging;
 pub mod platform;
+pub mod voice;
 
 mod commands;
 mod config;
@@ -46,6 +48,10 @@ pub fn run() -> Result<(), StartupError> {
                 tracing::error!(%error, "配置存储初始化失败");
             }
             app.manage(config);
+            let handle = app.handle().clone();
+            app.manage(voice::VoiceStateStore::new(move |event| {
+                voice::events::emit(&handle, event);
+            }));
             let window = app
                 .get_webview_window(OVERLAY_VOICE)
                 .ok_or("缺少语音悬浮窗配置")?;
@@ -64,6 +70,8 @@ pub fn run() -> Result<(), StartupError> {
             commands::config::get_config,
             commands::config::update_config,
             commands::config::save_voice_overlay_position,
+            commands::voice::get_voice_snapshot,
+            commands::voice::get_source_status,
         ])
         .run(tauri::generate_context!())
         .map_err(StartupError::Runtime)
@@ -105,12 +113,20 @@ mod tests {
                 "allow-overlay-status",
                 "allow-get-config",
                 "allow-update-config",
-                "allow-save-voice-overlay-position"
+                "allow-save-voice-overlay-position",
+                "allow-get-voice-snapshot",
+                "allow-get-source-status"
             ])
         );
         assert_eq!(
             voice["permissions"],
-            json!(["allow-overlay-ready", "allow-save-voice-overlay-position"])
+            json!([
+                "core:event:allow-listen",
+                "core:event:allow-unlisten",
+                "allow-overlay-ready",
+                "allow-save-voice-overlay-position",
+                "allow-get-voice-snapshot"
+            ])
         );
     }
 }

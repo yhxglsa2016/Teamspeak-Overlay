@@ -6,6 +6,8 @@ fn main() -> tauri_build::Result<()> {
             "get_config",
             "update_config",
             "save_voice_overlay_position",
+            "get_voice_snapshot",
+            "get_source_status",
         ]),
     ))
 }

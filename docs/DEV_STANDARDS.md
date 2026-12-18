@@ -23,7 +23,8 @@
    - Rust 领域模型统一使用 `#[serde(rename_all = "camelCase")]`，与 `src/types/` 中的 TypeScript 接口字段保持 1:1 同步。
    - 所有跨边界 64 位整数 ID（`connectionId`、`channelId`、`clientId`、`sessionId`）统一序列化为 **十进制字符串**。
 2. **增量更新语义**：
-   - 增量事件中的可选属性在 Rust 端必须建模为 `Option<T>`：`None` 表示“本次未下发，保持原值”，`Some(false)` 才覆盖原有布尔值。
+   - 增量事件中的普通可选属性在 Rust 端使用 `Option<T>`：`None` 表示“本次未下发，保持原值”，`Some(false)` 显式覆盖布尔值。
+   - 可空时间戳与头像字段用三态 `PatchField<T>` 表示缺失、显式 `null` 与具体值，缺失保持原值，显式 `null` 清空。
 3. **配置唯一真相源与原子写入**：
    - 统一数据目录：`%APPDATA%\TeamSpeakOverlay\`（Rust 与 TS3 插件路径解析严格一致）。
    - `config.json` 必须包含 `schemaVersion: 1`；所有写盘采用**写临时文件 → `sync_all()` → 原子 `rename`**，防止断电或强杀导致配置损坏。
@@ -105,3 +106,4 @@
 | :--- | :--- |
 | 2026-12-18 | 初始化工程开发规范，并合入 Codex 终审 P0/P1 修订（DPAPI 契约、累积式里程碑门禁、Command 窗口鉴权）。 |
 | 2026-12-18 | 同步 §6 Git 提交规范（中文 subject、英文半角格式）与语义化子分支 / Worktree 纪律，与 `AGENTS.md` 保持一致。 |
+| 2026-12-18 | §2 补充 M1-T3 可空增量字段的三态语义。 |

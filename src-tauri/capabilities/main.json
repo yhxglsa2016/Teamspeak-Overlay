@@ -7,6 +7,8 @@
     "allow-overlay-status",
     "allow-get-config",
     "allow-update-config",
-    "allow-save-voice-overlay-position"
+    "allow-save-voice-overlay-position",
+    "allow-get-voice-snapshot",
+    "allow-get-source-status"
   ]
 }
