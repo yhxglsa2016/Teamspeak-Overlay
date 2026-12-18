@@ -7,9 +7,10 @@ use crate::domain::{
 };
 
 use super::protocol::{
-    parse_frame, parse_json, AuthResponse, ClientMoved, ClientPropertiesUpdated,
-    ClientSelfPropertyUpdated, ConnectStatusChanged, ConnectionSnapshot, ConnectionStatus,
-    ParsedFrame, PropertyUpdate, ProtocolError, ProtocolEvent, SelfPropertyFlag, TalkStatusChanged,
+    parse_frame, parse_json, AuthConnectionStatusField, AuthResponse, ClientMoved,
+    ClientPropertiesUpdated, ClientSelfPropertyUpdated, ConnectStatusChanged, ConnectionSnapshot,
+    ConnectionStatus, ParsedFrame, PropertyUpdate, ProtocolError, ProtocolEvent, SelfPropertyFlag,
+    TalkStatusChanged,
 };
 
 pub const REASON_CHANNEL_JOIN: &str = "ts6_join";
@@ -202,12 +203,10 @@ impl ClientState {
         }
     }
 
-    fn reset_talk_on_channel_change(&mut self, now_ms: u64) {
-        if self.talk_status != TalkStatus::Silent {
-            self.talk_status = TalkStatus::Silent;
-            self.talk_started_at_ms = None;
-            self.last_talk_ended_at_ms = Some(now_ms);
-        }
+    fn reset_talk_state(&mut self) {
+        self.talk_status = TalkStatus::Silent;
+        self.talk_started_at_ms = None;
+        self.last_talk_ended_at_ms = None;
     }
 }
 
@@ -241,7 +240,11 @@ impl ConnectionState {
         }
     }
 
-    fn from_snapshot(snapshot: ConnectionSnapshot) -> Self {
+    fn from_snapshot(
+        snapshot: ConnectionSnapshot,
+        allow_redacted_status_fallback: bool,
+        allow_missing_status_fallback: bool,
+    ) -> Self {
         let ConnectionSnapshot {
             id,
             client_id,
@@ -252,13 +255,14 @@ impl ConnectionState {
         } = snapshot;
         let has_payload = client_id.is_some() || !clients.is_empty() || !channels.is_empty();
         let active_snapshot = match status {
-            Some(ConnectionStatus::Ready) => true,
-            None => has_payload,
-            Some(_) => false,
+            AuthConnectionStatusField::Known(ConnectionStatus::Ready) => true,
+            AuthConnectionStatusField::Redacted => allow_redacted_status_fallback && has_payload,
+            AuthConnectionStatusField::Missing => allow_missing_status_fallback && has_payload,
+            AuthConnectionStatusField::Known(_) | AuthConnectionStatusField::Unknown => false,
         };
         let mut state = Self {
             id,
-            status,
+            status: status.known(),
             server_ready: active_snapshot,
             self_client_id: client_id,
             server_name,
@@ -354,6 +358,7 @@ fn member_id(connection_id: u64, client_id: u64) -> String {
 fn select_current_connection(
     requested: u64,
     connections: &BTreeMap<u64, ConnectionState>,
+    connection_order: &[u64],
 ) -> Option<u64> {
     if requested != 0 {
         if let Some(connection) = connections.get(&requested) {
@@ -362,25 +367,30 @@ fn select_current_connection(
             }
         }
     }
-    if let Some((&id, _)) = connections
-        .iter()
-        .find(|(_, connection)| connection.status == Some(ConnectionStatus::Ready))
-    {
+    if let Some(id) = connection_order.iter().copied().find(|id| {
+        connections
+            .get(id)
+            .is_some_and(|connection| connection.status == Some(ConnectionStatus::Ready))
+    }) {
         return Some(id);
     }
-    if let Some((&id, _)) = connections
+    if let Some(id) = connection_order
         .iter()
-        .find(|(_, connection)| connection.server_ready)
+        .copied()
+        .find(|id| connections.get(id).is_some_and(|c| c.server_ready))
     {
         return Some(id);
     }
     if requested != 0 && connections.contains_key(&requested) {
         return Some(requested);
     }
-    connections
-        .iter()
-        .find(|(_, connection)| connection.status != Some(ConnectionStatus::Disconnected))
-        .map(|(&id, _)| id)
+    connection_order.iter().copied().find(|id| {
+        connections.get(id).is_some_and(|connection| {
+            connection
+                .status
+                .is_some_and(|status| status != ConnectionStatus::Disconnected)
+        })
+    })
 }
 
 /// Protocol-driven session state machine for the TS6 adapter. It maintains an
@@ -390,16 +400,49 @@ fn select_current_connection(
 pub struct Ts6Session {
     connections: BTreeMap<u64, ConnectionState>,
     current_connection_id: Option<u64>,
+    allow_redacted_status_fallback: bool,
+    allow_missing_status_fallback: bool,
+    protocol_incompatible: bool,
 }
 
 impl Ts6Session {
+    /// Real runtime constructor: only `status === 4` (`Known(Ready)`) may be
+    /// treated as an active connection during path A auth handling.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Offline archive fixture replay constructor: permits `[REDACTED]`
+    /// connection status with snapshot payload to act as an active candidate.
+    /// Missing and unknown status values remain rejected even in this mode.
+    pub fn new_for_redacted_fixture_replay() -> Self {
+        Self {
+            allow_redacted_status_fallback: true,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_synthetic_fixture_replay() -> Self {
+        Self {
+            allow_redacted_status_fallback: true,
+            allow_missing_status_fallback: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_protocol_incompatible(&self) -> bool {
+        self.protocol_incompatible
     }
 
     pub fn handle_json(&mut self, now_ms: u64, payload: &str) -> Vec<SessionOutput> {
         match parse_json(payload) {
             Ok(parsed) => self.apply_parsed(now_ms, parsed),
+            Err(ProtocolError::IncompatiblePayload) => {
+                self.protocol_incompatible = true;
+                tracing::warn!("检测到 TS6 协议关键结构不兼容");
+                Vec::new()
+            }
             Err(error) => {
                 tracing::debug!(%error, "忽略无法解析的 TS6 协议帧");
                 Vec::new()
@@ -412,7 +455,15 @@ impl Ts6Session {
         now_ms: u64,
         frame: &Value,
     ) -> Result<Vec<SessionOutput>, ProtocolError> {
-        let parsed = parse_frame(frame)?;
+        let parsed = match parse_frame(frame) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                if error == ProtocolError::IncompatiblePayload {
+                    self.protocol_incompatible = true;
+                }
+                return Err(error);
+            }
+        };
         Ok(self.apply_parsed(now_ms, parsed))
     }
 
@@ -465,6 +516,7 @@ impl Ts6Session {
         let had_state = !self.connections.is_empty() || self.current_connection_id.is_some();
         self.connections.clear();
         self.current_connection_id = None;
+        self.protocol_incompatible = false;
         if had_state {
             vec![SessionOutput::Reset(self.build_view(now_ms))]
         } else {
@@ -560,16 +612,20 @@ impl Ts6Session {
             tracing::debug!(status_code = auth.status_code, "忽略非成功的 TS6 认证响应");
             return Vec::new();
         }
-        let connections: BTreeMap<u64, ConnectionState> = auth
-            .connections
-            .into_iter()
-            .map(|snapshot| {
-                let connection = ConnectionState::from_snapshot(snapshot);
-                (connection.id, connection)
-            })
-            .collect();
+        self.protocol_incompatible = false;
+        let allow_redacted = self.allow_redacted_status_fallback;
+        let allow_missing = self.allow_missing_status_fallback;
+        let mut connections = BTreeMap::new();
+        let mut connection_order = Vec::with_capacity(auth.connections.len());
+        for snapshot in auth.connections {
+            let id = snapshot.id;
+            let connection =
+                ConnectionState::from_snapshot(snapshot, allow_redacted, allow_missing);
+            connection_order.push(id);
+            connections.insert(id, connection);
+        }
         self.current_connection_id =
-            select_current_connection(auth.current_connection_id, &connections);
+            select_current_connection(auth.current_connection_id, &connections, &connection_order);
         self.connections = connections;
         vec![SessionOutput::Reset(self.build_view(now_ms))]
     }
@@ -842,7 +898,7 @@ impl Ts6Session {
         let mut outputs = Vec::new();
 
         if Some(event.client_id) == self_client_id {
-            let mut channel_changed = false;
+            let channel_changed;
             let phase_change;
             let mut member_before = None;
             let mut member_after = None;
@@ -865,13 +921,15 @@ impl Ts6Session {
                         .get(&event.client_id)
                         .map(|client| connection.member_from_client(client));
                 }
+                channel_changed = !existed || previous_channel != event.new_channel_id;
+                if channel_changed {
+                    for client in connection.clients.values_mut() {
+                        client.reset_talk_state();
+                    }
+                }
                 if existed {
                     if let Some(client) = connection.clients.get_mut(&event.client_id) {
-                        if previous_channel != event.new_channel_id {
-                            client.reset_talk_on_channel_change(now_ms);
-                            client.channel_id = event.new_channel_id;
-                            channel_changed = true;
-                        }
+                        client.channel_id = event.new_channel_id;
                         if let Some(properties) = &event.properties {
                             client.apply_property_update(properties, now_ms);
                         }
@@ -882,7 +940,6 @@ impl Ts6Session {
                         client.apply_property_update(properties, now_ms);
                     }
                     connection.clients.insert(event.client_id, client);
-                    channel_changed = true;
                 }
                 let new_phase = connection.compute_phase();
                 connection.phase = new_phase;
@@ -945,10 +1002,13 @@ impl Ts6Session {
                 } else {
                     None
                 };
-            if existed {
+            let was_in = self_channel.is_some() && previous_channel == self_channel;
+            if event.new_channel_id.is_none() {
+                connection.clients.remove(&event.client_id);
+            } else if existed {
                 if let Some(client) = connection.clients.get_mut(&event.client_id) {
                     if previous_channel != event.new_channel_id {
-                        client.reset_talk_on_channel_change(now_ms);
+                        client.reset_talk_state();
                         client.channel_id = event.new_channel_id;
                     }
                     if let Some(properties) = &event.properties {
@@ -962,7 +1022,6 @@ impl Ts6Session {
                 }
                 connection.clients.insert(event.client_id, client);
             }
-            let was_in = self_channel.is_some() && previous_channel == self_channel;
             let now_in = self_channel.is_some() && event.new_channel_id == self_channel;
             let after_member = if now_in {
                 connection

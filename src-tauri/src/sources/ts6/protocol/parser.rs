@@ -3,9 +3,10 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value};
 
 use super::types::{
-    AuthResponse, ChannelInfo, ClientMoved, ClientPropertiesUpdated, ClientSelfPropertyUpdated,
-    ClientSnapshot, ConnectStatusChanged, ConnectionSnapshot, ConnectionStatus, IgnoreReason,
-    ParsedFrame, PropertyUpdate, ProtocolError, ProtocolEvent, SelfPropertyFlag, TalkStatusChanged,
+    AuthConnectionStatusField, AuthResponse, ChannelInfo, ClientMoved, ClientPropertiesUpdated,
+    ClientSelfPropertyUpdated, ClientSnapshot, ConnectStatusChanged, ConnectionSnapshot,
+    ConnectionStatus, IgnoreReason, ParsedFrame, PropertyUpdate, ProtocolError, ProtocolEvent,
+    SelfPropertyFlag, TalkStatusChanged,
 };
 
 pub fn parse_json(payload: &str) -> Result<ParsedFrame, ProtocolError> {
@@ -150,6 +151,29 @@ fn parse_connection_status_strict(value: &Value) -> Result<ConnectionStatus, Pro
     parse_connection_status_lenient(value).ok_or(ProtocolError::InvalidEnum("status"))
 }
 
+fn parse_auth_connection_status(value: &Value) -> AuthConnectionStatusField {
+    match value {
+        Value::String(text) if text == "[REDACTED]" => AuthConnectionStatusField::Redacted,
+        Value::Number(number) => number
+            .as_i64()
+            .and_then(ConnectionStatus::from_code)
+            .map(AuthConnectionStatusField::Known)
+            .unwrap_or(AuthConnectionStatusField::Unknown),
+        Value::String(label) => ConnectionStatus::from_label(label)
+            .map(AuthConnectionStatusField::Known)
+            .unwrap_or(AuthConnectionStatusField::Unknown),
+        _ => AuthConnectionStatusField::Unknown,
+    }
+}
+
+fn auth_payload_error(status_code: i64, error: ProtocolError) -> ProtocolError {
+    if status_code == 0 {
+        ProtocolError::IncompatiblePayload
+    } else {
+        error
+    }
+}
+
 fn parse_properties_map(properties: &Map<String, Value>) -> PropertyUpdate {
     PropertyUpdate {
         nickname: properties
@@ -263,18 +287,27 @@ fn parse_auth(frame: &Map<String, Value>) -> Result<AuthResponse, ProtocolError>
     let current_connection_id =
         match first_present(payload, &["currentConnectionId", "current_connection_id"]) {
             None | Some((_, Value::Null)) => 0,
-            Some((_, value)) => own_u64(value, "currentConnectionId")?,
+            Some((_, value)) => own_u64(value, "currentConnectionId")
+                .map_err(|error| auth_payload_error(status_code, error))?,
         };
     let connections = match first_present(payload, &["connections"]) {
         None | Some((_, Value::Null)) => Vec::new(),
         Some((_, Value::Array(items))) => {
             let mut parsed = Vec::with_capacity(items.len());
             for item in items {
-                parsed.push(parse_connection_snapshot(item)?);
+                parsed.push(
+                    parse_connection_snapshot(item)
+                        .map_err(|error| auth_payload_error(status_code, error))?,
+                );
             }
             parsed
         }
-        Some((_, _)) => return Err(ProtocolError::InvalidField("connections")),
+        Some((_, _)) => {
+            return Err(auth_payload_error(
+                status_code,
+                ProtocolError::InvalidField("connections"),
+            ))
+        }
     };
     Ok(AuthResponse {
         status_code,
@@ -297,8 +330,10 @@ fn parse_connection_snapshot(value: &Value) -> Result<ConnectionSnapshot, Protoc
         &["clientId", "client_id", "selfClientId"],
         "connections.clientId",
     )?;
-    let status = first_present(map, &["status", "connectStatus", "connectionStatus"])
-        .and_then(|(_, value)| parse_connection_status_lenient(value));
+    let status = match first_present(map, &["status", "connectStatus", "connectionStatus"]) {
+        None | Some((_, Value::Null)) => AuthConnectionStatusField::Missing,
+        Some((_, value)) => parse_auth_connection_status(value),
+    };
     let server_name = first_present(map, &["properties", "serverProperties"])
         .and_then(|(_, value)| value.as_object())
         .and_then(|props| first_present(props, &["name", "serverName", "server_name"]))
