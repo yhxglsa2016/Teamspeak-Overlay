@@ -1,0 +1,9 @@
+{"schemaVersion":1,"source":"synthetic/smoke","clientVersion":"synthetic"}
+{"seq":1,"elapsedMs":0,"kind":"open"}
+{"seq":2,"elapsedMs":0,"kind":"send","authMode":"pair","frame":{"type":"auth","payload":{"identifier":"io.github.teamspeak-overlay.m0-capture","version":"[REDACTED]","name":"[REDACTED]","description":"[REDACTED]","content":{"apiKey":"[REDACTED]"}}}}
+{"seq":3,"elapsedMs":10,"kind":"receive","frame":{"type":"auth","status":{"code":0},"payload":{"apiKey":"[REDACTED]","connections":[],"currentConnectionId":0}}}
+{"seq":4,"elapsedMs":50,"kind":"marker"}
+{"seq":5,"elapsedMs":60,"kind":"receive","frame":{"type":"connectStatusChanged","payload":{"connectionId":1,"connectStatus":"connected"}}}
+{"seq":6,"elapsedMs":61,"kind":"receive","frame":{"type":"clientMoved","payload":{"connectionId":1,"clientId":2,"channelId":3}}}
+{"seq":7,"elapsedMs":62,"kind":"receive","frame":{"type":"clientPropertiesUpdated","payload":{"connectionId":1,"clientId":2,"properties":{"inputMuted":false}}}}
+{"seq":8,"elapsedMs":70,"kind":"close","code":1000}

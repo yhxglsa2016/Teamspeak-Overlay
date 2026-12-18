@@ -1,0 +1,49 @@
+{
+  "header": { "schemaVersion": 1, "source": "synthetic/smoke", "clientVersion": "synthetic" },
+  "records": [
+    { "seq": 1, "elapsedMs": 0, "kind": "open" },
+    {
+      "seq": 2,
+      "elapsedMs": 0,
+      "kind": "send",
+      "authMode": "pair",
+      "frame": {
+        "type": "auth",
+        "payload": {
+          "identifier": "io.github.teamspeak-overlay.m0-capture",
+          "version": "[REDACTED]",
+          "name": "[REDACTED]",
+          "description": "[REDACTED]",
+          "content": { "apiKey": "[REDACTED]" }
+        }
+      }
+    },
+    {
+      "seq": 3,
+      "elapsedMs": 10,
+      "kind": "receive",
+      "frame": {
+        "type": "auth",
+        "status": { "code": 0, "message": "[REDACTED]" },
+        "payload": {
+          "apiKey": "[REDACTED]",
+          "currentConnectionId": 1,
+          "connections": [
+            {
+              "id": 1,
+              "clientId": 2,
+              "clientInfos": [
+                {
+                  "id": 2,
+                  "channelId": "3",
+                  "properties": { "nickname": "[REDACTED]", "uniqueIdentifier": "[REDACTED]", "away": false }
+                }
+              ],
+              "channelInfos": { "rootChannels": [{ "id": "3", "properties": { "name": "[REDACTED]" } }] }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
