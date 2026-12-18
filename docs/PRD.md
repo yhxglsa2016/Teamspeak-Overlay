@@ -352,13 +352,14 @@ export interface ChannelActivityEvent {
   - 用户通过托盘隐藏悬浮窗时保留最新数据状态但停止前端渲染动画。
 - **编辑模式切换**：
   - 设置页按钮 + 系统托盘菜单均可切换「锁定穿透 / 解锁编辑」。
-  - 编辑模式优先保持不抢焦点（`WS_EX_NOACTIVATE`），仅恢复鼠标交互与拖拽条（M0 实机验证拖拽兼容性）；拖拽结束通过单次 300ms Win32 防抖计时器触发（触发即销毁，无常驻轮询）按当前显示器工作区保存逻辑坐标与 `monitorId`。
+  - 编辑模式优先保持不抢焦点（`WS_EX_NOACTIVATE`），仅恢复鼠标交互与拖拽条（M0 实机验证拖拽兼容性）；编辑态顶部快捷锁定按钮与前端共享确定性逻辑矩形（相对窗口左上角 `x=140, y=10, w=68, h=20`，编辑态最小逻辑宽 `216px`），Win32 顶层命中区按 `userScale * dpi / 96` 与半开区间 `[left, right) × [top, bottom)` 计算，且仅当按下与松开均在按钮内时触发锁定；拖拽结束通过单次 300ms Win32 防抖计时器触发（触发即销毁，无常驻轮询）按当前显示器工作区保存逻辑坐标与 `monitorId`，后续无位移点击不丢弃待提交坐标，应用退出前冲刷未提交坐标。
+  - 锁定状态切换严格遵循原子顺序：先修改并复核 Win32 扩展样式生效，再提交运行态 `locked`；若锁定穿透失败，绝不误报已锁定并立即保护性隐藏窗口，防止透明窗口拦截鼠标。
   - **可选全局快捷键**：**默认禁用**；开启并录制时若发生系统热键冲突，明确提示错误并保留原有效配置。
 - **多显示器与混合 DPI 规则**：
   - 合法支持多显示器负坐标（如副屏在主屏左侧/上方）。
   - 保存所属显示器标识（Windows `MONITORINFOEXW.szDevice`）+ 相对工作区的逻辑坐标；窗口尺寸、系统 DPI（100%/125%/150%/200%）与用户缩放比例分别管理。
-  - 启动或显示器拓扑变更时**校验完整窗口矩形**是否可见（非仅检查左上角），拔出副屏越界时自动回退至主屏安全位置 `(24, 24)` 并持久化；跨不同 DPI 显示器拖动时依据 `(baseLogicalSize, userScale, newDpi)` 重新计算物理尺寸，消除累乘漂移。
-  - 运行态事件 `overlay://state` 定向推送至 `main` 与 `overlay-voice`；悬浮窗控制命令中 `set_voice_overlay_locked`、`set_voice_overlay_visible`、`reset_voice_overlay_position`、`recover_voice_overlay_topmost` 仅限 `main` 调用，`overlay_ready` 与 `set_voice_overlay_content_size` 仅限 `overlay-voice` 调用，`get_overlay_state` 与只允许锁定的 `lock_voice_overlay` 允许两窗口调用。
+  - 启动、显示器拓扑变更、内容尺寸变化、缩放调整或拖拽提交时均**校验完整窗口矩形**是否可见（非仅检查左上角）：局部越过当前所属显示器边缘时优先钳位贴回该显示器工作区内并持久化，目标显示器拔出/不可用或无法容纳时自动回退至主屏安全位置 `(24, 24)` 并持久化；跨不同 DPI 显示器拖动时依据 `(baseLogicalSize, userScale, newDpi)` 重新计算物理尺寸，消除累乘漂移。
+  - 运行态事件 `overlay://state` 定向推送至 `main` 与 `overlay-voice`（其中 `VoiceOverlayRuntimeState` 包含当前所属显示器工作区逻辑高度 `workAreaLogicalHeight` 供动态条方向判定使用）；前端严格按 §4.1 串行完成透明样式校验、`overlay://state` 注册与语音初始快照恢复（失败受控退避重试）后再调用 `overlay_ready`。悬浮窗控制命令中 `set_voice_overlay_locked`、`set_voice_overlay_visible`、`reset_voice_overlay_position`、`recover_voice_overlay_topmost` 仅限 `main` 调用，`overlay_ready` 与 `set_voice_overlay_content_size` 仅限 `overlay-voice` 调用，`get_overlay_state` 与只允许锁定的 `lock_voice_overlay` 允许两窗口调用。
 
 ### 4.3 二期「语音机器人歌词悬浮窗」预留规范（v2.0）
 - v1.0 在 `OverlayRegistry` 与 `AppConfig.overlays` 中预留 `lyrics` 节点（位置、显隐、外观等基础结构），但 **v1.0 不创建 `overlay-lyrics` 窗口、不监听任何歌词端口**。
@@ -509,3 +510,4 @@ export interface ChannelActivityEvent {
 | 2026-12-18 | §4.2、§6.1 同步 M1-T4 的 `OverlayManager`/`OverlayRegistry`、`overlay://state` 事件、多屏混合 DPI 逻辑坐标规则与窗口命令权限边界。 |
 | 2026-12-18 | §6.2 同步 M1-T7 Mock 数据源的固定剧本、随机模拟、手动控制动作、会话隔离与仅限 `main` 窗口的命令权限边界。 |
 | 2026-12-18 | §6.2 补充 M1-T9 的 Fluent Dark 四页设置界面、唯一系统托盘状态同步、托盘退出前清理 Mock 及 TS6/TS3/M4 功能接入位说明。 |
+| 2026-12-18 | G1 批次 2 同步：§4.2 补充 `VoiceOverlayRuntimeState.workAreaLogicalHeight`、编辑态快捷锁定确定性逻辑矩形与半开命中约定、动态尺寸/拖拽优先当前屏钳位保护、串行就绪握手退避重试、锁定失败保护性隐藏及退出冲刷待保存拖拽坐标。 |

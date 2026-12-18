@@ -35,8 +35,12 @@ const activity: ChannelActivityEvent = {
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => { resolve = done; });
-  return { promise, resolve };
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
 }
 
 function harness() {
@@ -170,5 +174,48 @@ describe("voice sync", () => {
     expect(h.stop).toHaveBeenCalledTimes(3);
     expect(h.requests).toHaveLength(0);
     expect(h.states).toEqual([]);
+  });
+
+  it("rejects ready when initial getSnapshot fails and recovers cleanly on retry", async () => {
+    const h = harness();
+    await vi.waitFor(() => expect(h.requests).toHaveLength(1));
+
+    const failure = new Error("snapshot ipc failed");
+    h.requests[0].reject(failure);
+
+    await expect(h.subscription.ready).rejects.toBe(failure);
+    expect(h.onError).toHaveBeenCalledWith(failure);
+    expect(h.states).toEqual([]);
+    expect(h.stop).not.toHaveBeenCalled();
+
+    const retryPromise = h.subscription.retry();
+    await vi.waitFor(() => expect(h.requests).toHaveLength(2));
+    h.requests[1].resolve({ snapshot, sequence: 0 });
+    await retryPromise;
+
+    expect(h.states).toHaveLength(1);
+    expect(h.states[0].snapshot?.sessionId).toBe(snapshot.sessionId);
+    expect(h.states[0].sequence).toBe(0);
+  });
+
+  it("rejects ready and cleans up listeners when listener registration fails", async () => {
+    const stopFirst = vi.fn();
+    const listenFailure = new Error("listen failed");
+    let count = 0;
+    const transport: VoiceTransport = {
+      async listen() {
+        count += 1;
+        if (count === 1) return stopFirst;
+        throw listenFailure;
+      },
+      getSnapshot: vi.fn(),
+    };
+    const onError = vi.fn();
+    const subscription = subscribeVoice(transport, vi.fn(), onError);
+
+    await expect(subscription.ready).rejects.toBe(listenFailure);
+    expect(onError).toHaveBeenCalledWith(listenFailure);
+    expect(stopFirst).toHaveBeenCalledTimes(1);
+    expect(transport.getSnapshot).not.toHaveBeenCalled();
   });
 });

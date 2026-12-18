@@ -3,8 +3,34 @@ use crate::config::VoiceOverlayPosition;
 pub const BASE_DPI: u32 = 96;
 pub const SAFE_FALLBACK_LOGICAL_X: i32 = 24;
 pub const SAFE_FALLBACK_LOGICAL_Y: i32 = 24;
-pub const DEFAULT_VOICE_LOGICAL_WIDTH: f64 = 200.0;
+pub const DEFAULT_WORK_AREA_LOGICAL_HEIGHT: i32 = 1040;
+pub const EDIT_SURFACE_PADDING_LOGICAL: f64 = 8.0;
+pub const EDIT_HEADER_WIDTH_LOGICAL: f64 = 200.0;
+pub const EDIT_HEADER_HEIGHT_LOGICAL: f64 = 24.0;
+pub const EDIT_BUTTON_WIDTH_LOGICAL: f64 = 68.0;
+pub const EDIT_BUTTON_HEIGHT_LOGICAL: f64 = 20.0;
+pub const EDIT_WINDOW_MIN_LOGICAL_WIDTH: f64 =
+    EDIT_HEADER_WIDTH_LOGICAL + EDIT_SURFACE_PADDING_LOGICAL * 2.0;
+pub const DEFAULT_VOICE_LOGICAL_WIDTH: f64 = EDIT_WINDOW_MIN_LOGICAL_WIDTH;
 pub const DEFAULT_VOICE_LOGICAL_HEIGHT: f64 = 188.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LogicalRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Deterministic edit-mode quick-lock button rectangle relative to the overlay window top-left
+/// in unscaled logical DIPs (shared 1:1 with `src/windows/overlays/voice/voiceOverlayLayout.ts`).
+pub const EDIT_QUICK_LOCK_BUTTON_LOGICAL_RECT: LogicalRect = LogicalRect {
+    x: EDIT_SURFACE_PADDING_LOGICAL + EDIT_HEADER_WIDTH_LOGICAL - EDIT_BUTTON_WIDTH_LOGICAL,
+    y: EDIT_SURFACE_PADDING_LOGICAL
+        + (EDIT_HEADER_HEIGHT_LOGICAL - EDIT_BUTTON_HEIGHT_LOGICAL) / 2.0,
+    width: EDIT_BUTTON_WIDTH_LOGICAL,
+    height: EDIT_BUTTON_HEIGHT_LOGICAL,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MonitorRect {
@@ -69,6 +95,10 @@ impl MonitorInfo {
             self.dpi
         }
     }
+
+    pub fn work_area_logical_height(&self) -> i32 {
+        physical_to_logical(self.work_area.height(), self.effective_dpi()).max(1)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -101,6 +131,7 @@ pub struct ResolvedPlacement {
     pub logical_x: i32,
     pub logical_y: i32,
     pub dpi: u32,
+    pub work_area_logical_height: i32,
     pub fell_back_to_primary: bool,
 }
 
@@ -185,6 +216,7 @@ pub fn resolve_placement(
             logical_x: SAFE_FALLBACK_LOGICAL_X,
             logical_y: SAFE_FALLBACK_LOGICAL_Y,
             dpi: BASE_DPI,
+            work_area_logical_height: DEFAULT_WORK_AREA_LOGICAL_HEIGHT,
             fell_back_to_primary: true,
         };
     };
@@ -214,6 +246,7 @@ pub fn resolve_placement(
                     logical_x: saved.x,
                     logical_y: saved.y,
                     dpi,
+                    work_area_logical_height: monitor.work_area_logical_height(),
                     fell_back_to_primary: false,
                 };
             }
@@ -247,6 +280,7 @@ pub fn resolve_placement(
             logical_x: saved.x,
             logical_y: saved.y,
             dpi: primary_dpi,
+            work_area_logical_height: primary.work_area_logical_height(),
             fell_back_to_primary: false,
         };
     }
@@ -276,11 +310,128 @@ pub fn resolve_placement(
             logical_x: physical_to_logical(candidate_x - other.work_area.left, dpi),
             logical_y: physical_to_logical(candidate_y - other.work_area.top, dpi),
             dpi,
+            work_area_logical_height: other.work_area_logical_height(),
             fell_back_to_primary: false,
         };
     }
 
     primary_safe_placement(primary, base_logical, user_scale, true)
+}
+
+pub fn owner_monitor_for_rect(
+    rect: PhysicalRect,
+    monitors: &[MonitorInfo],
+) -> Option<&MonitorInfo> {
+    let probe = PhysicalRect {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width.max(1),
+        height: rect.height.max(1),
+    };
+    monitors
+        .iter()
+        .filter_map(|monitor| {
+            let area = monitor.work_area.intersection_area(probe);
+            (area > 0).then_some((monitor, area))
+        })
+        .max_by_key(|(_, area)| *area)
+        .map(|(monitor, _)| monitor)
+}
+
+pub fn ensure_rect_within_monitors(
+    rect: PhysicalRect,
+    base_logical: LogicalSize,
+    user_scale: f64,
+    monitors: &[MonitorInfo],
+) -> ResolvedPlacement {
+    let Some(primary) = primary_monitor(monitors) else {
+        let (width, height) = physical_size_for(base_logical, user_scale, BASE_DPI);
+        return ResolvedPlacement {
+            physical_rect: PhysicalRect {
+                x: SAFE_FALLBACK_LOGICAL_X,
+                y: SAFE_FALLBACK_LOGICAL_Y,
+                width,
+                height,
+            },
+            monitor_id: None,
+            logical_x: SAFE_FALLBACK_LOGICAL_X,
+            logical_y: SAFE_FALLBACK_LOGICAL_Y,
+            dpi: BASE_DPI,
+            work_area_logical_height: DEFAULT_WORK_AREA_LOGICAL_HEIGHT,
+            fell_back_to_primary: true,
+        };
+    };
+
+    // 1. Preserve current coordinates when the full window rect fits within a monitor work area.
+    if let Some((monitor, candidate, dpi)) = monitors.iter().find_map(|monitor| {
+        let dpi = monitor.effective_dpi();
+        let (width, height) = physical_size_for(base_logical, user_scale, dpi);
+        let candidate = PhysicalRect {
+            x: rect.x,
+            y: rect.y,
+            width,
+            height,
+        };
+        monitor
+            .work_area
+            .contains_rect(candidate)
+            .then_some((monitor, candidate, dpi))
+    }) {
+        return ResolvedPlacement {
+            physical_rect: candidate,
+            monitor_id: Some(monitor.id.clone()),
+            logical_x: physical_to_logical(candidate.x - monitor.work_area.left, dpi),
+            logical_y: physical_to_logical(candidate.y - monitor.work_area.top, dpi),
+            dpi,
+            work_area_logical_height: monitor.work_area_logical_height(),
+            fell_back_to_primary: false,
+        };
+    }
+
+    // 2. If the window overflows its current monitor edge (e.g. content height growth, scale-up,
+    // or partial offscreen drag), clamp gently back inside that monitor's work area when it fits.
+    if let Some(monitor) = owner_monitor_for_rect(rect, monitors) {
+        let dpi = monitor.effective_dpi();
+        let (width, height) = physical_size_for(base_logical, user_scale, dpi);
+        if monitor.work_area.width() >= width && monitor.work_area.height() >= height {
+            let max_x = monitor.work_area.right - width;
+            let max_y = monitor.work_area.bottom - height;
+            let x = rect.x.clamp(monitor.work_area.left, max_x);
+            let y = rect.y.clamp(monitor.work_area.top, max_y);
+            return ResolvedPlacement {
+                physical_rect: PhysicalRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+                monitor_id: Some(monitor.id.clone()),
+                logical_x: physical_to_logical(x - monitor.work_area.left, dpi),
+                logical_y: physical_to_logical(y - monitor.work_area.top, dpi),
+                dpi,
+                work_area_logical_height: monitor.work_area_logical_height(),
+                fell_back_to_primary: false,
+            };
+        }
+    }
+
+    // 3. Target monitor unavailable (e.g. unplugged) or cannot fit the window: fallback to primary.
+    primary_safe_placement(primary, base_logical, user_scale, true)
+}
+
+pub fn work_area_logical_height_for(
+    monitor_id: Option<&str>,
+    rect: PhysicalRect,
+    monitors: &[MonitorInfo],
+) -> i32 {
+    monitor_id
+        .and_then(|id| monitors.iter().find(|monitor| monitor.id == id))
+        .or_else(|| owner_monitor_for_rect(rect, monitors))
+        .or_else(|| primary_monitor(monitors))
+        .map_or(
+            DEFAULT_WORK_AREA_LOGICAL_HEIGHT,
+            MonitorInfo::work_area_logical_height,
+        )
 }
 
 pub fn primary_safe_placement(
@@ -326,6 +477,7 @@ pub fn primary_safe_placement(
         logical_x,
         logical_y,
         dpi,
+        work_area_logical_height: primary.work_area_logical_height(),
         fell_back_to_primary,
     }
 }

@@ -112,6 +112,7 @@ export interface VoiceTransport {
 
 export interface VoiceSubscription {
   ready: Promise<void>;
+  retry(): Promise<void>;
   dispose(): void;
 }
 
@@ -124,7 +125,7 @@ export function subscribeVoice(
   let disposed = false;
   let listening = false;
   let recovering = true;
-  let pulling = false;
+  let inFlightPull: Promise<void> | null = null;
   let pendingSnapshot: VoiceSnapshot | null = null;
   let pendingDeltas: VoiceDeltaEvent[] = [];
   const unlisten: (() => void)[] = [];
@@ -135,45 +136,66 @@ export function subscribeVoice(
     onState(next);
   }
 
-  async function pull() {
-    if (!listening || pulling || disposed) return;
-    pulling = true;
-    try {
-      while (recovering && !disposed) {
-        const { snapshot, sequence } = await transport.getSnapshot();
-        if (disposed) return;
+  function pull(): Promise<void> {
+    if (!listening || disposed) return Promise.resolve();
+    if (inFlightPull) return inFlightPull;
 
-        let next = state;
-        if (pendingSnapshot) next = receiveSnapshot(next, pendingSnapshot);
-        pendingSnapshot = null;
-        if (!next.snapshot || compareVersion(snapshot, next.snapshot) >= 0) {
-          next = installSnapshot(next, snapshot, sequence);
-        }
-        const deltas = pendingDeltas.sort(
-          (a, b) => compareVersion(a, b) || a.sequence - b.sequence,
-        );
-        pendingDeltas = [];
-        let gap = false;
-        for (const delta of deltas) {
-          const merged = receiveDelta(next, delta);
-          if (!merged) {
-            gap = true;
-            break;
+    const run = (async () => {
+      try {
+        while (recovering && !disposed) {
+          const { snapshot, sequence } = await transport.getSnapshot();
+          if (disposed) return;
+
+          let next = state;
+          if (pendingSnapshot) next = receiveSnapshot(next, pendingSnapshot);
+          pendingSnapshot = null;
+          if (!next.snapshot || compareVersion(snapshot, next.snapshot) >= 0) {
+            next = installSnapshot(next, snapshot, sequence);
           }
-          next = merged;
+          const deltas = pendingDeltas.sort(
+            (a, b) => compareVersion(a, b) || a.sequence - b.sequence,
+          );
+          pendingDeltas = [];
+          let gap = false;
+          for (const delta of deltas) {
+            const merged = receiveDelta(next, delta);
+            if (!merged) {
+              gap = true;
+              break;
+            }
+            next = merged;
+          }
+          // The next pull covers all previously observed deltas, including any
+          // missed before the first read. Publish only a complete recovery.
+          if (!gap) {
+            recovering = false;
+            publish(next);
+          }
         }
-        // The next pull covers all previously observed deltas, including any
-        // missed before the first read. Publish only a complete recovery.
-        if (!gap) {
-          recovering = false;
-          publish(next);
-        }
+      } catch (error) {
+        if (disposed) return;
+        onError(error);
+        throw error;
+      } finally {
+        inFlightPull = null;
       }
-    } catch (error) {
-      if (!disposed) onError(error);
-    } finally {
-      pulling = false;
-    }
+    })();
+
+    inFlightPull = run;
+    return run;
+  }
+
+  function triggerBackgroundPull() {
+    void pull().catch(() => {
+      // onError has already been notified inside pull(); swallow background rejection.
+    });
+  }
+
+  function retry(): Promise<void> {
+    if (disposed) return Promise.resolve();
+    if (!listening) return ready;
+    if (!recovering) return Promise.resolve();
+    return pull();
   }
 
   function dispose() {
@@ -203,7 +225,7 @@ export function subscribeVoice(
       if (!pendingSnapshot || compareVersion(snapshot, pendingSnapshot) > 0) {
         pendingSnapshot = snapshot;
       }
-      void pull();
+      triggerBackgroundPull();
     }),
     register(voiceEvents.delta, (delta) => {
       if (!recovering) {
@@ -216,18 +238,22 @@ export function subscribeVoice(
         if (state.activities.length) publish({ ...state, activities: [] });
       }
       pendingDeltas.push(delta);
-      void pull();
+      triggerBackgroundPull();
     }),
     register(voiceEvents.activity, (event) => {
       if (!recovering) publish(receiveActivity(state, event));
     }),
-  ]).then(async () => {
-    listening = true;
-    await pull();
-  }, (error: unknown) => {
-    if (!disposed) onError(error);
-    dispose();
-  });
+  ])
+    .catch((error: unknown) => {
+      if (!disposed) onError(error);
+      dispose();
+      throw error;
+    })
+    .then(async () => {
+      if (disposed) return;
+      listening = true;
+      await pull();
+    });
 
-  return { ready, dispose };
+  return { ready, retry, dispose };
 }

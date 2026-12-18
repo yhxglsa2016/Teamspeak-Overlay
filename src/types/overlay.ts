@@ -37,6 +37,7 @@ export interface VoiceOverlayRuntimeState {
   width: number;
   height: number;
   dpi: number;
+  workAreaLogicalHeight: number;
   fellBackToPrimary: boolean;
   bgOpacity: number;
   scale: number;

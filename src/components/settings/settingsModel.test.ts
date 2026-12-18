@@ -86,6 +86,7 @@ function makeOverlay(
     width: 120,
     height: 80,
     dpi: 96,
+    workAreaLogicalHeight: 1040,
     fellBackToPrimary: false,
     bgOpacity: 0.58,
     scale: 1,

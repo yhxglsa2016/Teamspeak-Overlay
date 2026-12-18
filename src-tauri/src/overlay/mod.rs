@@ -4,7 +4,7 @@ pub mod registry;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Mutex;
+use std::{sync::Mutex, time::Duration};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
@@ -18,9 +18,10 @@ use crate::{
 
 use self::{
     layout::{
-        capture_position, is_rect_fully_visible, primary_monitor, primary_safe_placement,
-        resolve_placement, should_overlay_be_visible, LogicalSize, PhysicalRect, BASE_DPI,
-        SAFE_FALLBACK_LOGICAL_X, SAFE_FALLBACK_LOGICAL_Y,
+        ensure_rect_within_monitors, primary_monitor, primary_safe_placement, resolve_placement,
+        should_overlay_be_visible, work_area_logical_height_for, LogicalSize, PhysicalRect,
+        ResolvedPlacement, BASE_DPI, DEFAULT_WORK_AREA_LOGICAL_HEIGHT,
+        EDIT_WINDOW_MIN_LOGICAL_WIDTH, SAFE_FALLBACK_LOGICAL_X, SAFE_FALLBACK_LOGICAL_Y,
     },
     registry::{OverlayDescriptor, OverlayRegistry},
 };
@@ -45,6 +46,7 @@ pub struct VoiceOverlayRuntimeState {
     pub width: i32,
     pub height: i32,
     pub dpi: u32,
+    pub work_area_logical_height: i32,
     pub fell_back_to_primary: bool,
     pub bg_opacity: f64,
     pub scale: f64,
@@ -74,13 +76,148 @@ pub struct OverlayStateSnapshot {
     pub registry: Vec<OverlayDescriptor>,
 }
 
-struct ManagerState {
-    ready: bool,
+pub(crate) struct ManagerState {
+    pub(crate) ready: bool,
+    pub(crate) locked: bool,
+    pub(crate) actually_visible: bool,
+    pub(crate) has_valid_data: bool,
+    pub(crate) voice_config: VoiceOverlayConfig,
+    pub(crate) base_logical: LogicalSize,
+    pub(crate) work_area_logical_height: i32,
+    pub(crate) fell_back_to_primary: bool,
+}
+
+impl ManagerState {
+    pub(crate) fn new(initial_voice: VoiceOverlayConfig) -> Self {
+        Self {
+            ready: false,
+            // Startup always forces click-through locked mode (W04 / PRD §4.2).
+            locked: true,
+            actually_visible: false,
+            has_valid_data: false,
+            voice_config: initial_voice,
+            base_logical: LogicalSize::default(),
+            work_area_logical_height: DEFAULT_WORK_AREA_LOGICAL_HEIGHT,
+            fell_back_to_primary: false,
+        }
+    }
+
+    fn apply_placement(&mut self, resolved: &ResolvedPlacement) -> bool {
+        let changed = self.voice_config.x != resolved.logical_x
+            || self.voice_config.y != resolved.logical_y
+            || self.voice_config.monitor_id != resolved.monitor_id;
+        self.voice_config.x = resolved.logical_x;
+        self.voice_config.y = resolved.logical_y;
+        self.voice_config.monitor_id = resolved.monitor_id.clone();
+        self.work_area_logical_height = resolved.work_area_logical_height;
+        self.fell_back_to_primary = resolved.fell_back_to_primary;
+        changed
+    }
+}
+
+pub(crate) trait LockTransitionOps {
+    fn set_native_locked(&mut self, locked: bool) -> Result<(), String>;
+    fn set_native_visible(&mut self, visible: bool) -> Result<(), String>;
+    fn protective_hide(&mut self) -> Result<(), String>;
+    fn prepare_unlocked_layout(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+pub(crate) fn apply_lock_transition(
+    state: &Mutex<ManagerState>,
     locked: bool,
-    has_valid_data: bool,
-    voice_config: VoiceOverlayConfig,
-    base_logical: LogicalSize,
-    fell_back_to_primary: bool,
+    ops: &mut impl LockTransitionOps,
+) -> Result<(), String> {
+    if let Err(error) = ops.set_native_locked(locked) {
+        if locked {
+            // Locking click-through failed: never claim locked=true and hide protectively
+            // so the non-click-through window cannot intercept mouse input.
+            let hide_result = ops.protective_hide();
+            if hide_result.is_ok() {
+                if let Ok(mut guard) = state.lock() {
+                    guard.actually_visible = false;
+                }
+            }
+            return match hide_result {
+                Ok(()) => Err(format!(
+                    "切换锁定穿透失败，已保护性隐藏悬浮窗以防止拦截鼠标：{error}"
+                )),
+                Err(hide_error) => Err(format!(
+                    "切换锁定穿透失败（{error}），且保护性隐藏失败（{hide_error}）"
+                )),
+            };
+        }
+        return Err(format!("切换解锁编辑失败，已保持原锁定状态：{error}"));
+    }
+
+    let (ready, should_show, was_visible) = {
+        let mut guard = state
+            .lock()
+            .map_err(|_| "悬浮窗管理器状态不可用".to_string())?;
+        guard.locked = locked;
+        let show =
+            should_overlay_be_visible(guard.voice_config.visible, locked, guard.has_valid_data);
+        (guard.ready, show, guard.actually_visible)
+    };
+
+    if !locked {
+        ops.prepare_unlocked_layout()?;
+    }
+
+    if ready && should_show != was_visible {
+        ops.set_native_visible(should_show)?;
+        let mut guard = state
+            .lock()
+            .map_err(|_| "悬浮窗管理器状态不可用".to_string())?;
+        guard.actually_visible = should_show;
+    }
+
+    Ok(())
+}
+
+pub(crate) fn apply_visibility_if_changed(
+    state: &Mutex<ManagerState>,
+    should_show: bool,
+    set_visible: impl FnOnce(bool) -> Result<(), String>,
+) -> Result<bool, String> {
+    let needs_change = {
+        let guard = state
+            .lock()
+            .map_err(|_| "悬浮窗管理器状态不可用".to_string())?;
+        guard.ready && guard.actually_visible != should_show
+    };
+    if !needs_change {
+        return Ok(false);
+    }
+    set_visible(should_show)?;
+    let mut guard = state
+        .lock()
+        .map_err(|_| "悬浮窗管理器状态不可用".to_string())?;
+    guard.actually_visible = should_show;
+    Ok(true)
+}
+
+struct NativeLockOps<'a> {
+    manager: &'a OverlayManager,
+}
+
+impl LockTransitionOps for NativeLockOps<'_> {
+    fn set_native_locked(&mut self, locked: bool) -> Result<(), String> {
+        windows::set_locked(locked)
+    }
+
+    fn set_native_visible(&mut self, visible: bool) -> Result<(), String> {
+        windows::set_visible(visible)
+    }
+
+    fn protective_hide(&mut self) -> Result<(), String> {
+        windows::protective_hide()
+    }
+
+    fn prepare_unlocked_layout(&mut self) -> Result<(), String> {
+        self.manager.ensure_edit_mode_width_within_monitors()
+    }
 }
 
 pub struct OverlayManager {
@@ -94,15 +231,7 @@ impl OverlayManager {
         Self {
             app,
             registry: OverlayRegistry::default(),
-            state: Mutex::new(ManagerState {
-                ready: false,
-                // Startup always forces click-through locked mode (W04 / PRD §4.2).
-                locked: true,
-                has_valid_data: false,
-                voice_config: initial_voice,
-                base_logical: LogicalSize::default(),
-                fell_back_to_primary: false,
-            }),
+            state: Mutex::new(ManagerState::new(initial_voice)),
         }
     }
 
@@ -146,17 +275,14 @@ impl OverlayManager {
             monitor_id: voice_config.monitor_id.clone(),
         };
         let resolved = resolve_placement(&saved, base_logical, voice_config.scale, &monitors);
-        windows::set_bounds(resolved.physical_rect)?;
+        windows::apply_layout_bounds(base_logical, voice_config.scale, resolved.physical_rect)?;
 
-        {
+        let position_adjusted = {
             let mut guard = self.lock()?;
-            guard.voice_config.x = resolved.logical_x;
-            guard.voice_config.y = resolved.logical_y;
-            guard.voice_config.monitor_id = resolved.monitor_id.clone();
-            guard.fell_back_to_primary = resolved.fell_back_to_primary;
-        }
+            guard.apply_placement(&resolved)
+        };
 
-        if resolved.fell_back_to_primary {
+        if position_adjusted || resolved.fell_back_to_primary {
             self.persist_position(VoiceOverlayPosition {
                 x: resolved.logical_x,
                 y: resolved.logical_y,
@@ -177,25 +303,25 @@ impl OverlayManager {
             )
         };
         windows::mark_ready(should_show)?;
+        {
+            let mut guard = self.lock()?;
+            guard.actually_visible = should_show;
+        }
         let snapshot = self.snapshot()?;
         self.emit_state(&snapshot);
         Ok(snapshot)
     }
 
     pub fn set_locked(&self, locked: bool) -> Result<OverlayStateSnapshot, String> {
-        let (ready, should_show) = {
-            let mut guard = self.lock()?;
-            guard.locked = locked;
-            let visible =
-                should_overlay_be_visible(guard.voice_config.visible, locked, guard.has_valid_data);
-            (guard.ready, visible)
-        };
-
-        windows::set_locked(locked)?;
-        if ready {
-            windows::set_visible(should_show)?;
+        let mut ops = NativeLockOps { manager: self };
+        let result = apply_lock_transition(&self.state, locked, &mut ops);
+        if let Ok(snapshot) = self.snapshot() {
+            self.emit_state(&snapshot);
+            if result.is_ok() {
+                return Ok(snapshot);
+            }
         }
-
+        result?;
         let snapshot = self.snapshot()?;
         self.emit_state(&snapshot);
         Ok(snapshot)
@@ -208,16 +334,13 @@ impl OverlayManager {
             store.update(cfg).map_err(|error| error.to_string())?;
         }
 
-        let (ready, should_show) = {
+        let should_show = {
             let mut guard = self.lock()?;
             guard.voice_config.visible = visible;
-            let show = should_overlay_be_visible(visible, guard.locked, guard.has_valid_data);
-            (guard.ready, show)
+            should_overlay_be_visible(visible, guard.locked, guard.has_valid_data)
         };
 
-        if ready {
-            windows::set_visible(should_show)?;
-        }
+        apply_visibility_if_changed(&self.state, should_show, windows::set_visible)?;
 
         let snapshot = self.snapshot()?;
         self.emit_state(&snapshot);
@@ -228,7 +351,7 @@ impl OverlayManager {
         &self,
         next_voice: VoiceOverlayConfig,
     ) -> Result<OverlayStateSnapshot, String> {
-        let (ready, should_show, base_logical, scale_changed, position_changed) = {
+        let (should_show, base_logical, scale_changed, position_changed) = {
             let mut guard = self.lock()?;
             let scale_changed = (guard.voice_config.scale - next_voice.scale).abs() > f64::EPSILON;
             let position_changed = guard.voice_config.x != next_voice.x
@@ -237,36 +360,52 @@ impl OverlayManager {
             guard.voice_config = next_voice.clone();
             let show =
                 should_overlay_be_visible(next_voice.visible, guard.locked, guard.has_valid_data);
-            (
-                guard.ready,
-                show,
-                guard.base_logical,
-                scale_changed,
-                position_changed,
-            )
+            (show, guard.base_logical, scale_changed, position_changed)
         };
 
-        if position_changed {
+        if position_changed || scale_changed {
             let monitors = windows::enumerate_monitors();
-            let saved = VoiceOverlayPosition {
-                x: next_voice.x,
-                y: next_voice.y,
-                monitor_id: next_voice.monitor_id.clone(),
+            let resolved = if position_changed {
+                windows::cancel_pending_drag_save();
+                let saved = VoiceOverlayPosition {
+                    x: next_voice.x,
+                    y: next_voice.y,
+                    monitor_id: next_voice.monitor_id.clone(),
+                };
+                resolve_placement(&saved, base_logical, next_voice.scale, &monitors)
+            } else {
+                match self.current_physical_rect() {
+                    Some(current_rect) => ensure_rect_within_monitors(
+                        current_rect,
+                        base_logical,
+                        next_voice.scale,
+                        &monitors,
+                    ),
+                    None => {
+                        let saved = VoiceOverlayPosition {
+                            x: next_voice.x,
+                            y: next_voice.y,
+                            monitor_id: next_voice.monitor_id.clone(),
+                        };
+                        resolve_placement(&saved, base_logical, next_voice.scale, &monitors)
+                    }
+                }
             };
-            let resolved = resolve_placement(&saved, base_logical, next_voice.scale, &monitors);
-            windows::set_bounds(resolved.physical_rect)?;
-            let mut guard = self.lock()?;
-            guard.voice_config.x = resolved.logical_x;
-            guard.voice_config.y = resolved.logical_y;
-            guard.voice_config.monitor_id = resolved.monitor_id;
-            guard.fell_back_to_primary = resolved.fell_back_to_primary;
+            windows::apply_layout_bounds(base_logical, next_voice.scale, resolved.physical_rect)?;
+            let position_adjusted = {
+                let mut guard = self.lock()?;
+                guard.apply_placement(&resolved)
+            };
+            if position_adjusted || resolved.fell_back_to_primary {
+                self.persist_position(VoiceOverlayPosition {
+                    x: resolved.logical_x,
+                    y: resolved.logical_y,
+                    monitor_id: resolved.monitor_id,
+                });
+            }
         }
-        if scale_changed {
-            windows::set_layout_metrics(base_logical, next_voice.scale)?;
-        }
-        if ready {
-            windows::set_visible(should_show)?;
-        }
+
+        apply_visibility_if_changed(&self.state, should_show, windows::set_visible)?;
 
         let snapshot = self.snapshot()?;
         self.emit_state(&snapshot);
@@ -279,6 +418,7 @@ impl OverlayManager {
             (guard.base_logical, guard.voice_config.scale)
         };
 
+        windows::cancel_pending_drag_save();
         let monitors = windows::enumerate_monitors();
         let resolved = match primary_monitor(&monitors) {
             Some(primary) => primary_safe_placement(primary, base_logical, scale, false),
@@ -294,7 +434,7 @@ impl OverlayManager {
             ),
         };
 
-        windows::set_bounds(resolved.physical_rect)?;
+        windows::apply_layout_bounds(base_logical, scale, resolved.physical_rect)?;
         self.persist_position(VoiceOverlayPosition {
             x: resolved.logical_x,
             y: resolved.logical_y,
@@ -303,9 +443,7 @@ impl OverlayManager {
 
         {
             let mut guard = self.lock()?;
-            guard.voice_config.x = resolved.logical_x;
-            guard.voice_config.y = resolved.logical_y;
-            guard.voice_config.monitor_id = resolved.monitor_id;
+            guard.apply_placement(&resolved);
             guard.fell_back_to_primary = false;
         }
 
@@ -329,12 +467,7 @@ impl OverlayManager {
             width: logical_width.clamp(120.0, 600.0),
             height: logical_height.clamp(48.0, 900.0),
         };
-        let scale = {
-            let mut guard = self.lock()?;
-            guard.base_logical = next_size;
-            guard.voice_config.scale
-        };
-        windows::set_layout_metrics(next_size, scale)?;
+        self.apply_protected_size(next_size)?;
         if let Ok(snapshot) = self.snapshot() {
             self.emit_state(&snapshot);
         }
@@ -366,7 +499,8 @@ impl OverlayManager {
         };
 
         if windows::is_overlay_thread() {
-            if let Err(error) = windows::set_visible(show) {
+            if let Err(error) = apply_visibility_if_changed(&self.state, show, windows::set_visible)
+            {
                 tracing::warn!(%error, "按数据状态同步悬浮窗可见性失败");
             }
             if let Ok(snapshot) = self.snapshot() {
@@ -376,7 +510,9 @@ impl OverlayManager {
             let app = self.app.clone();
             let _ = self.app.run_on_main_thread(move || {
                 let manager = app.state::<OverlayManager>();
-                if let Err(error) = windows::set_visible(show) {
+                if let Err(error) =
+                    apply_visibility_if_changed(&manager.state, show, windows::set_visible)
+                {
                     tracing::warn!(%error, "跨线程同步悬浮窗可见性失败");
                 }
                 if let Ok(snapshot) = manager.snapshot() {
@@ -387,18 +523,26 @@ impl OverlayManager {
     }
 
     pub fn handle_drag_committed(&self, physical_rect: PhysicalRect) {
+        let (base_logical, scale) = {
+            let Ok(guard) = self.state.lock() else {
+                return;
+            };
+            (guard.base_logical, guard.voice_config.scale)
+        };
         let monitors = windows::enumerate_monitors();
-        let captured = capture_position(physical_rect, &monitors);
+        let resolved = ensure_rect_within_monitors(physical_rect, base_logical, scale, &monitors);
+        if resolved.physical_rect != physical_rect {
+            if let Err(error) = windows::set_bounds(resolved.physical_rect) {
+                tracing::warn!(%error, "拖拽越界后拉回工作区失败");
+            }
+        }
         self.persist_position(VoiceOverlayPosition {
-            x: captured.x,
-            y: captured.y,
-            monitor_id: captured.monitor_id.clone(),
+            x: resolved.logical_x,
+            y: resolved.logical_y,
+            monitor_id: resolved.monitor_id.clone(),
         });
         if let Ok(mut guard) = self.state.lock() {
-            guard.voice_config.x = captured.x;
-            guard.voice_config.y = captured.y;
-            guard.voice_config.monitor_id = captured.monitor_id;
-            guard.fell_back_to_primary = false;
+            guard.apply_placement(&resolved);
         }
         if let Ok(snapshot) = self.snapshot() {
             self.emit_state(&snapshot);
@@ -407,14 +551,8 @@ impl OverlayManager {
 
     pub fn handle_display_topology_change(&self) {
         let monitors = windows::enumerate_monitors();
-        let Ok(native) = windows::snapshot() else {
+        let Some(current_rect) = self.current_physical_rect() else {
             return;
-        };
-        let current_rect = PhysicalRect {
-            x: native.x,
-            y: native.y,
-            width: native.width,
-            height: native.height,
         };
 
         let (base_logical, voice_config) = {
@@ -428,36 +566,62 @@ impl OverlayManager {
             .monitor_id
             .as_deref()
             .is_none_or(|id| monitors.iter().any(|monitor| monitor.id == id));
-        if saved_monitor_exists && is_rect_fully_visible(current_rect, &monitors) {
-            if let Ok(snapshot) = self.snapshot() {
-                self.emit_state(&snapshot);
+
+        let resolved = if !saved_monitor_exists {
+            let saved = VoiceOverlayPosition {
+                x: voice_config.x,
+                y: voice_config.y,
+                monitor_id: voice_config.monitor_id.clone(),
+            };
+            resolve_placement(&saved, base_logical, voice_config.scale, &monitors)
+        } else {
+            ensure_rect_within_monitors(current_rect, base_logical, voice_config.scale, &monitors)
+        };
+
+        if resolved.physical_rect != current_rect {
+            if let Err(error) = windows::apply_layout_bounds(
+                base_logical,
+                voice_config.scale,
+                resolved.physical_rect,
+            ) {
+                tracing::warn!(%error, "显示器拓扑变化后恢复悬浮窗位置失败");
+                return;
             }
-            return;
         }
 
-        let saved = VoiceOverlayPosition {
-            x: voice_config.x,
-            y: voice_config.y,
-            monitor_id: voice_config.monitor_id,
+        let position_adjusted = if let Ok(mut guard) = self.state.lock() {
+            guard.apply_placement(&resolved)
+        } else {
+            false
         };
-        let resolved = resolve_placement(&saved, base_logical, voice_config.scale, &monitors);
-        if let Err(error) = windows::set_bounds(resolved.physical_rect) {
-            tracing::warn!(%error, "显示器拓扑变化后恢复悬浮窗位置失败");
-            return;
-        }
-        self.persist_position(VoiceOverlayPosition {
-            x: resolved.logical_x,
-            y: resolved.logical_y,
-            monitor_id: resolved.monitor_id.clone(),
-        });
-        if let Ok(mut guard) = self.state.lock() {
-            guard.voice_config.x = resolved.logical_x;
-            guard.voice_config.y = resolved.logical_y;
-            guard.voice_config.monitor_id = resolved.monitor_id;
-            guard.fell_back_to_primary = resolved.fell_back_to_primary;
+
+        if position_adjusted || resolved.fell_back_to_primary {
+            self.persist_position(VoiceOverlayPosition {
+                x: resolved.logical_x,
+                y: resolved.logical_y,
+                monitor_id: resolved.monitor_id,
+            });
         }
         if let Ok(snapshot) = self.snapshot() {
             self.emit_state(&snapshot);
+        }
+    }
+
+    pub fn flush_pending_drag_save(&self) {
+        if windows::is_overlay_thread() {
+            let _ = windows::flush_pending_drag_save();
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        if self
+            .app
+            .run_on_main_thread(move || {
+                let _ = windows::flush_pending_drag_save();
+                let _ = tx.send(());
+            })
+            .is_ok()
+        {
+            let _ = rx.recv_timeout(Duration::from_millis(500));
         }
     }
 
@@ -466,7 +630,7 @@ impl OverlayManager {
         let native = windows::snapshot().unwrap_or_else(|_| NativeSnapshot {
             ready: guard.ready,
             locked: guard.locked,
-            visible: false,
+            visible: guard.actually_visible,
             previous_foreground_preserved: None,
             activations: 0,
             recoveries: Recoveries::default(),
@@ -486,6 +650,19 @@ impl OverlayManager {
             dpi: BASE_DPI,
         });
 
+        let work_area_logical_height = if guard.work_area_logical_height > 0 {
+            guard.work_area_logical_height
+        } else {
+            let monitors = windows::enumerate_monitors();
+            let rect = PhysicalRect {
+                x: native.x,
+                y: native.y,
+                width: native.width,
+                height: native.height,
+            };
+            work_area_logical_height_for(guard.voice_config.monitor_id.as_deref(), rect, &monitors)
+        };
+
         Ok(OverlayStateSnapshot {
             voice: VoiceOverlayRuntimeState {
                 ready: native.ready,
@@ -501,6 +678,7 @@ impl OverlayManager {
                 width: native.width,
                 height: native.height,
                 dpi: native.dpi,
+                work_area_logical_height,
                 fell_back_to_primary: guard.fell_back_to_primary,
                 bg_opacity: guard.voice_config.bg_opacity,
                 scale: guard.voice_config.scale,
@@ -523,6 +701,65 @@ impl OverlayManager {
                 topmost: native.topmost,
             },
             registry: self.registry.list().to_vec(),
+        })
+    }
+
+    fn ensure_edit_mode_width_within_monitors(&self) -> Result<(), String> {
+        let base_logical = {
+            let guard = self.lock()?;
+            guard.base_logical
+        };
+        if base_logical.width >= EDIT_WINDOW_MIN_LOGICAL_WIDTH {
+            return Ok(());
+        }
+        self.apply_protected_size(LogicalSize {
+            width: EDIT_WINDOW_MIN_LOGICAL_WIDTH,
+            height: base_logical.height,
+        })
+    }
+
+    fn apply_protected_size(&self, next_size: LogicalSize) -> Result<(), String> {
+        let (scale, saved) = {
+            let mut guard = self.lock()?;
+            guard.base_logical = next_size;
+            (
+                guard.voice_config.scale,
+                VoiceOverlayPosition {
+                    x: guard.voice_config.x,
+                    y: guard.voice_config.y,
+                    monitor_id: guard.voice_config.monitor_id.clone(),
+                },
+            )
+        };
+        let monitors = windows::enumerate_monitors();
+        let resolved = match self.current_physical_rect() {
+            Some(current_rect) => {
+                ensure_rect_within_monitors(current_rect, next_size, scale, &monitors)
+            }
+            None => resolve_placement(&saved, next_size, scale, &monitors),
+        };
+        windows::apply_layout_bounds(next_size, scale, resolved.physical_rect)?;
+        let position_adjusted = {
+            let mut guard = self.lock()?;
+            guard.apply_placement(&resolved)
+        };
+        if position_adjusted || resolved.fell_back_to_primary {
+            self.persist_position(VoiceOverlayPosition {
+                x: resolved.logical_x,
+                y: resolved.logical_y,
+                monitor_id: resolved.monitor_id,
+            });
+        }
+        Ok(())
+    }
+
+    fn current_physical_rect(&self) -> Option<PhysicalRect> {
+        let native = windows::snapshot().ok()?;
+        Some(PhysicalRect {
+            x: native.x,
+            y: native.y,
+            width: native.width,
+            height: native.height,
         })
     }
 

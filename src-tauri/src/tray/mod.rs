@@ -94,6 +94,29 @@ pub struct TrayRuntimeState {
     pub active_source: DataSourceKind,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraySyncPlan {
+    pub update_menu: bool,
+    pub update_visual: bool,
+}
+
+pub fn diff_tray_sync(previous: TrayRuntimeState, next: TrayRuntimeState) -> TraySyncPlan {
+    if previous == next {
+        return TraySyncPlan {
+            update_menu: false,
+            update_visual: false,
+        };
+    }
+    let update_menu = tray_menu_state(previous.user_visible, previous.locked)
+        != tray_menu_state(next.user_visible, next.locked);
+    let update_visual = resolve_tray_visual_state(previous.locked, previous.active_source)
+        != resolve_tray_visual_state(next.locked, next.active_source);
+    TraySyncPlan {
+        update_menu,
+        update_visual,
+    }
+}
+
 pub struct TrayController {
     tray: TrayIcon<Wry>,
     visible_item: CheckMenuItem<Wry>,
@@ -196,54 +219,73 @@ impl TrayController {
     }
 
     pub fn sync(&self, locked: bool, user_visible: bool, active_source: DataSourceKind) {
-        match self.runtime.lock() {
-            Ok(mut guard) => {
-                *guard = TrayRuntimeState {
-                    locked,
-                    user_visible,
-                    active_source,
-                };
-            }
-            Err(_) => return,
-        }
-
-        let visual = resolve_tray_visual_state(locked, active_source);
-        let menu = tray_menu_state(user_visible, locked);
-        if let Err(error) = self.visible_item.set_text(menu.visible_label) {
-            tracing::warn!(%error, "更新托盘显隐菜单文案失败");
-        }
-        if let Err(error) = self.visible_item.set_checked(menu.visible_checked) {
-            tracing::warn!(%error, "更新托盘显隐菜单勾选失败");
-        }
-        if let Err(error) = self.lock_item.set_text(menu.lock_label) {
-            tracing::warn!(%error, "更新托盘锁定菜单文案失败");
-        }
-        if let Err(error) = self.lock_item.set_checked(menu.lock_checked) {
-            tracing::warn!(%error, "更新托盘锁定菜单勾选失败");
-        }
-        match Image::from_bytes(visual.icon_bytes) {
-            Ok(image) => {
-                if let Err(error) = self.tray.set_icon(Some(image)) {
-                    tracing::warn!(%error, "更新托盘状态图标失败");
-                }
-            }
-            Err(error) => tracing::warn!(%error, "解码托盘状态图标失败"),
-        }
-        if let Err(error) = self.tray.set_tooltip(Some(visual.tooltip)) {
-            tracing::warn!(%error, "更新托盘提示文案失败");
-        }
+        self.sync_with(|state| {
+            state.locked = locked;
+            state.user_visible = user_visible;
+            state.active_source = active_source;
+        });
     }
 
     /// Sync overlay runtime state while keeping the active data source.
     pub fn sync_overlay(&self, locked: bool, user_visible: bool) {
-        let current = self.current();
-        self.sync(locked, user_visible, current.active_source);
+        self.sync_with(|state| {
+            state.locked = locked;
+            state.user_visible = user_visible;
+        });
     }
 
     /// Sync the active data source while keeping overlay runtime state.
     pub fn sync_active_source(&self, active_source: DataSourceKind) {
-        let current = self.current();
-        self.sync(current.locked, current.user_visible, active_source);
+        self.sync_with(|state| {
+            state.active_source = active_source;
+        });
+    }
+
+    fn sync_with(&self, mutate: impl FnOnce(&mut TrayRuntimeState)) {
+        let (next, plan) = match self.runtime.lock() {
+            Ok(mut guard) => {
+                let previous = *guard;
+                let mut next = previous;
+                mutate(&mut next);
+                let plan = diff_tray_sync(previous, next);
+                if !plan.update_menu && !plan.update_visual {
+                    return;
+                }
+                *guard = next;
+                (next, plan)
+            }
+            Err(_) => return,
+        };
+
+        if plan.update_menu {
+            let menu = tray_menu_state(next.user_visible, next.locked);
+            if let Err(error) = self.visible_item.set_text(menu.visible_label) {
+                tracing::warn!(%error, "更新托盘显隐菜单文案失败");
+            }
+            if let Err(error) = self.visible_item.set_checked(menu.visible_checked) {
+                tracing::warn!(%error, "更新托盘显隐菜单勾选失败");
+            }
+            if let Err(error) = self.lock_item.set_text(menu.lock_label) {
+                tracing::warn!(%error, "更新托盘锁定菜单文案失败");
+            }
+            if let Err(error) = self.lock_item.set_checked(menu.lock_checked) {
+                tracing::warn!(%error, "更新托盘锁定菜单勾选失败");
+            }
+        }
+        if plan.update_visual {
+            let visual = resolve_tray_visual_state(next.locked, next.active_source);
+            match Image::from_bytes(visual.icon_bytes) {
+                Ok(image) => {
+                    if let Err(error) = self.tray.set_icon(Some(image)) {
+                        tracing::warn!(%error, "更新托盘状态图标失败");
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "解码托盘状态图标失败"),
+            }
+            if let Err(error) = self.tray.set_tooltip(Some(visual.tooltip)) {
+                tracing::warn!(%error, "更新托盘提示文案失败");
+            }
+        }
     }
 }
 
@@ -333,5 +375,79 @@ mod tests {
         assert!(!hidden_locked.visible_checked);
         assert_eq!(hidden_locked.lock_label, "锁定穿透");
         assert!(hidden_locked.lock_checked);
+    }
+
+    #[test]
+    fn diff_tray_sync_skips_unchanged_and_isolates_menu_vs_visual_updates() {
+        let base = TrayRuntimeState {
+            locked: true,
+            user_visible: true,
+            active_source: DataSourceKind::None,
+        };
+        assert_eq!(
+            diff_tray_sync(base, base),
+            TraySyncPlan {
+                update_menu: false,
+                update_visual: false,
+            }
+        );
+
+        // Only user_visible toggles -> menu updates, icon/tooltip skipped.
+        assert_eq!(
+            diff_tray_sync(
+                base,
+                TrayRuntimeState {
+                    user_visible: false,
+                    ..base
+                }
+            ),
+            TraySyncPlan {
+                update_menu: true,
+                update_visual: false,
+            }
+        );
+
+        // Only active_source changes while locked -> visual updates, menu skipped.
+        assert_eq!(
+            diff_tray_sync(
+                base,
+                TrayRuntimeState {
+                    active_source: DataSourceKind::Mock,
+                    ..base
+                }
+            ),
+            TraySyncPlan {
+                update_menu: false,
+                update_visual: true,
+            }
+        );
+
+        // Active source changes while unlocked (editing amber dominates) -> neither changes visually!
+        let editing = TrayRuntimeState {
+            locked: false,
+            ..base
+        };
+        assert_eq!(
+            diff_tray_sync(
+                editing,
+                TrayRuntimeState {
+                    active_source: DataSourceKind::Mock,
+                    ..editing
+                }
+            ),
+            TraySyncPlan {
+                update_menu: false,
+                update_visual: false,
+            }
+        );
+
+        // Lock state toggles -> both menu and visual update.
+        assert_eq!(
+            diff_tray_sync(base, editing),
+            TraySyncPlan {
+                update_menu: true,
+                update_visual: true,
+            }
+        );
     }
 }

@@ -1,13 +1,17 @@
-use crate::config::VoiceOverlayPosition;
+use std::sync::Mutex;
+
+use crate::config::{AppConfig, VoiceOverlayPosition};
 
 use super::{
+    apply_lock_transition, apply_visibility_if_changed,
     layout::{
-        capture_position, is_rect_fully_visible, logical_to_physical, physical_size_for,
-        physical_to_logical, recompute_for_dpi_change, resolve_placement,
+        capture_position, ensure_rect_within_monitors, is_rect_fully_visible, logical_to_physical,
+        physical_size_for, physical_to_logical, recompute_for_dpi_change, resolve_placement,
         should_overlay_be_visible, LogicalSize, MonitorInfo, MonitorRect, PhysicalRect,
         SAFE_FALLBACK_LOGICAL_X, SAFE_FALLBACK_LOGICAL_Y,
     },
     registry::{OverlayId, OverlayRegistry, OVERLAY_LYRICS},
+    LockTransitionOps, ManagerState,
 };
 use crate::window_auth::OVERLAY_VOICE;
 
@@ -196,4 +200,249 @@ fn visibility_policy_hides_when_locked_without_data_and_shows_in_edit_mode() {
     // User explicitly hid overlay -> always hidden
     assert!(!should_overlay_be_visible(false, false, true));
     assert!(!should_overlay_be_visible(false, true, true));
+}
+
+#[test]
+fn expanding_from_five_to_twelve_members_at_screen_bottom_clamps_on_same_monitor() {
+    let monitors = dual_mixed_dpi_monitors();
+    // 5-member window resting near the bottom of primary 1920x1040 (96 DPI).
+    let five_member_rect = PhysicalRect {
+        x: 120,
+        y: 880,
+        width: 180,
+        height: 150,
+    };
+    let twelve_member_size = LogicalSize {
+        width: 180.0,
+        height: 360.0,
+    };
+
+    let resolved =
+        ensure_rect_within_monitors(five_member_rect, twelve_member_size, 1.0, &monitors);
+    assert!(!resolved.fell_back_to_primary);
+    assert_eq!(resolved.monitor_id.as_deref(), Some(r"\\.\DISPLAY1"));
+    assert_eq!(resolved.work_area_logical_height, 1040);
+    assert_eq!(
+        resolved.physical_rect,
+        PhysicalRect {
+            x: 120,
+            y: 680, // 1040 - 360, stays at x=120 instead of jumping to (24, 24)
+            width: 180,
+            height: 360,
+        }
+    );
+    assert_eq!((resolved.logical_x, resolved.logical_y), (120, 680));
+    assert!(is_rect_fully_visible(resolved.physical_rect, &monitors));
+}
+
+#[test]
+fn scaling_up_to_150_percent_clamps_within_secondary_mixed_dpi_monitor() {
+    let monitors = dual_mixed_dpi_monitors();
+    // Near bottom-right corner of DISPLAY2: [-2560, 0) x [-200, 1200) @ 144 DPI (150%).
+    let current = PhysicalRect {
+        x: -320,
+        y: 940,
+        width: 300,
+        height: 240,
+    };
+    let base = LogicalSize {
+        width: 200.0,
+        height: 160.0,
+    };
+
+    // Scale increases to 1.5 -> physical size becomes 450x360 at 144 DPI.
+    let resolved = ensure_rect_within_monitors(current, base, 1.5, &monitors);
+    assert!(!resolved.fell_back_to_primary);
+    assert_eq!(resolved.monitor_id.as_deref(), Some(r"\\.\DISPLAY2"));
+    assert_eq!(resolved.dpi, 144);
+    // 1400 physical height / 1.5 = 933 logical height.
+    assert_eq!(resolved.work_area_logical_height, 933);
+    assert_eq!(
+        resolved.physical_rect,
+        PhysicalRect {
+            x: -450, // 0 - 450
+            y: 840,  // 1200 - 360
+            width: 450,
+            height: 360,
+        }
+    );
+    assert!(is_rect_fully_visible(resolved.physical_rect, &monitors));
+}
+
+#[test]
+fn partial_offscreen_drag_is_clamped_back_into_full_work_area() {
+    let monitors = dual_mixed_dpi_monitors();
+    let base = LogicalSize {
+        width: 216.0,
+        height: 188.0,
+    };
+    // Dragged half off the right and bottom edges of DISPLAY1 (1920x1040).
+    let dragged = PhysicalRect {
+        x: 1840,
+        y: 960,
+        width: 216,
+        height: 188,
+    };
+
+    let resolved = ensure_rect_within_monitors(dragged, base, 1.0, &monitors);
+    assert!(!resolved.fell_back_to_primary);
+    assert_eq!(resolved.monitor_id.as_deref(), Some(r"\\.\DISPLAY1"));
+    assert_eq!(
+        resolved.physical_rect,
+        PhysicalRect {
+            x: 1704, // 1920 - 216
+            y: 852,  // 1040 - 188
+            width: 216,
+            height: 188,
+        }
+    );
+    assert!(is_rect_fully_visible(resolved.physical_rect, &monitors));
+}
+
+#[test]
+fn ensure_rect_falls_back_to_primary_safe_position_when_secondary_unplugged() {
+    let primary_only = vec![dual_mixed_dpi_monitors().remove(0)];
+    let base = LogicalSize {
+        width: 216.0,
+        height: 188.0,
+    };
+    // Previously positioned on unplugged negative DISPLAY2.
+    let orphaned_rect = PhysicalRect {
+        x: -2400,
+        y: -100,
+        width: 324,
+        height: 282,
+    };
+
+    let resolved = ensure_rect_within_monitors(orphaned_rect, base, 1.0, &primary_only);
+    assert!(resolved.fell_back_to_primary);
+    assert_eq!(resolved.monitor_id.as_deref(), Some(r"\\.\DISPLAY1"));
+    assert_eq!(
+        (resolved.logical_x, resolved.logical_y),
+        (SAFE_FALLBACK_LOGICAL_X, SAFE_FALLBACK_LOGICAL_Y)
+    );
+    assert_eq!(resolved.work_area_logical_height, 1040);
+    assert!(is_rect_fully_visible(resolved.physical_rect, &primary_only));
+}
+
+#[derive(Default)]
+struct FaultInjectingLockOps {
+    fail_set_locked: Option<String>,
+    fail_protective_hide: Option<String>,
+    lock_calls: Vec<bool>,
+    visible_calls: Vec<bool>,
+    protective_hide_calls: u32,
+    prepare_unlocked_calls: u32,
+}
+
+impl LockTransitionOps for FaultInjectingLockOps {
+    fn set_native_locked(&mut self, locked: bool) -> Result<(), String> {
+        self.lock_calls.push(locked);
+        if let Some(error) = &self.fail_set_locked {
+            return Err(error.clone());
+        }
+        Ok(())
+    }
+
+    fn set_native_visible(&mut self, visible: bool) -> Result<(), String> {
+        self.visible_calls.push(visible);
+        Ok(())
+    }
+
+    fn protective_hide(&mut self) -> Result<(), String> {
+        self.protective_hide_calls += 1;
+        if let Some(error) = &self.fail_protective_hide {
+            return Err(error.clone());
+        }
+        Ok(())
+    }
+
+    fn prepare_unlocked_layout(&mut self) -> Result<(), String> {
+        self.prepare_unlocked_calls += 1;
+        Ok(())
+    }
+}
+
+#[test]
+fn unlock_failure_preserves_locked_state_without_protective_hide() {
+    let mut initial = ManagerState::new(AppConfig::default().overlays.voice);
+    initial.ready = true;
+    initial.locked = true;
+    initial.actually_visible = false;
+    let state = Mutex::new(initial);
+    let mut ops = FaultInjectingLockOps {
+        fail_set_locked: Some("模拟 SetWindowLongPtrW 失败".into()),
+        ..Default::default()
+    };
+
+    let err = apply_lock_transition(&state, false, &mut ops).unwrap_err();
+    assert!(err.contains("切换解锁编辑失败"));
+    assert_eq!(ops.lock_calls, vec![false]);
+    assert_eq!(ops.protective_hide_calls, 0);
+    assert!(ops.visible_calls.is_empty());
+
+    let guard = state.lock().unwrap();
+    assert!(guard.locked);
+    assert!(!guard.actually_visible);
+}
+
+#[test]
+fn lock_failure_never_reports_locked_and_triggers_protective_hide() {
+    let mut initial = ManagerState::new(AppConfig::default().overlays.voice);
+    initial.ready = true;
+    initial.locked = false;
+    initial.actually_visible = true;
+    let state = Mutex::new(initial);
+    let mut ops = FaultInjectingLockOps {
+        fail_set_locked: Some("模拟样式复核失败".into()),
+        ..Default::default()
+    };
+
+    let err = apply_lock_transition(&state, true, &mut ops).unwrap_err();
+    assert!(err.contains("保护性隐藏"));
+    assert_eq!(ops.lock_calls, vec![true]);
+    assert_eq!(ops.protective_hide_calls, 1);
+    assert!(ops.visible_calls.is_empty());
+
+    let guard = state.lock().unwrap();
+    // Critical safety invariant: never misreport locked=true when click-through failed!
+    assert!(!guard.locked);
+    assert!(!guard.actually_visible);
+}
+
+#[test]
+fn lock_and_visibility_transitions_skip_redundant_native_visibility_calls() {
+    let mut initial = ManagerState::new(AppConfig::default().overlays.voice);
+    initial.ready = true;
+    initial.locked = true;
+    initial.has_valid_data = true;
+    initial.actually_visible = true;
+    let state = Mutex::new(initial);
+    let mut ops = FaultInjectingLockOps::default();
+
+    // Unlocking while already visible with valid data should NOT redundantly call set_visible(true).
+    apply_lock_transition(&state, false, &mut ops).unwrap();
+    assert_eq!(ops.lock_calls, vec![false]);
+    assert_eq!(ops.prepare_unlocked_calls, 1);
+    assert!(ops.visible_calls.is_empty());
+    assert!(!state.lock().unwrap().locked);
+
+    // apply_visibility_if_changed skips when visibility is unchanged, and calls once when changed.
+    let mut calls = Vec::new();
+    let changed_same = apply_visibility_if_changed(&state, true, |v| {
+        calls.push(v);
+        Ok(())
+    })
+    .unwrap();
+    assert!(!changed_same);
+    assert!(calls.is_empty());
+
+    let changed_hide = apply_visibility_if_changed(&state, false, |v| {
+        calls.push(v);
+        Ok(())
+    })
+    .unwrap();
+    assert!(changed_hide);
+    assert_eq!(calls, vec![false]);
+    assert!(!state.lock().unwrap().actually_visible);
 }

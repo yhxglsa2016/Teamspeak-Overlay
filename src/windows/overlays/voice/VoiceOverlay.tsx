@@ -18,11 +18,18 @@ import {
   type VoiceOverlaySettings,
   type VoiceOverlayViewState,
 } from "./voiceOverlayController";
+import { bootstrapVoiceOverlay } from "./voiceBootstrap";
+import {
+  EDIT_BUTTON_HEIGHT_PX,
+  EDIT_BUTTON_WIDTH_PX,
+  EDIT_HEADER_HEIGHT_PX,
+  EDIT_HEADER_WIDTH_PX,
+  EDIT_SURFACE_PADDING_PX,
+  resolveEditSurfaceStyle,
+} from "./voiceOverlayLayout";
 import "./activityFeed.css";
 
 const CONTENT_SIZE_DEBOUNCE_MS = 60;
-const EDIT_HEADER_WIDTH_PX = 200;
-const EDIT_BUTTON_WIDTH_PX = 68;
 
 function settingsFromRuntime(state: VoiceOverlayRuntimeState): VoiceOverlaySettings {
   return {
@@ -55,7 +62,6 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
 
   useEffect(() => {
     let disposed = false;
-    let unlisten: (() => void) | undefined;
 
     const controller = new VoiceOverlayController({
       transport: tauriVoiceTransport,
@@ -66,40 +72,35 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
       onError: () => console.error("语音状态事件订阅失败"),
     });
     controllerRef.current = controller;
-    void controller.start().catch(() => console.error("语音状态初始化失败"));
 
-    async function bootstrap() {
-      unlisten = await windowHandle.listen<OverlayStateSnapshot>(
-        OVERLAY_STATE_EVENT,
-        ({ payload }) => {
-          if (disposed) return;
-          setVoiceState(payload.voice);
-          controller.setOverlayState(settingsFromRuntime(payload.voice));
-        },
-      );
-      if (disposed) {
-        unlisten();
-        return;
-      }
-
-      // Hidden WebView can throttle animation frames; verify transparent styles right after mount.
-      for (const element of [document.documentElement, document.body]) {
-        if (getComputedStyle(element).backgroundColor !== "rgba(0, 0, 0, 0)") {
-          throw new Error("悬浮窗页面透明样式尚未就绪");
+    const bootstrap = bootstrapVoiceOverlay({
+      verifyTransparentSurface: () => {
+        // Hidden WebView can throttle animation frames; verify transparent styles right after mount.
+        for (const element of [document.documentElement, document.body]) {
+          if (getComputedStyle(element).backgroundColor !== "rgba(0, 0, 0, 0)") {
+            throw new Error("悬浮窗页面透明样式尚未就绪");
+          }
         }
-      }
+      },
+      listenOverlayState: (onVoiceState) =>
+        windowHandle.listen<OverlayStateSnapshot>(OVERLAY_STATE_EVENT, ({ payload }) => {
+          onVoiceState(payload.voice);
+        }),
+      startVoiceSync: () => controller.start(),
+      invokeOverlayReady: () => invoke<OverlayStateSnapshot>("overlay_ready"),
+      onOverlayState: (voice) => {
+        if (disposed) return;
+        setVoiceState(voice);
+        controller.setOverlayState(settingsFromRuntime(voice));
+      },
+      onError: (step) => {
+        console.error(`语音悬浮窗初始化步骤(${step})失败，将按退避策略重试`);
+      },
+    });
 
-      const snapshot = await invoke<OverlayStateSnapshot>("overlay_ready");
-      if (!disposed) {
-        setVoiceState(snapshot.voice);
-        controller.setOverlayState(settingsFromRuntime(snapshot.voice));
-      }
-    }
-
-    void bootstrap().catch(() => console.error("语音悬浮窗初始化失败"));
     return () => {
       disposed = true;
-      unlisten?.();
+      bootstrap.dispose();
       controller.dispose();
       controllerRef.current = null;
     };
@@ -195,16 +196,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
       className="voice-overlay-surface box-border h-screen w-screen select-none overflow-hidden"
       data-locked={locked}
       data-paused={paused}
-      style={
-        !locked
-          ? {
-              backgroundColor: "rgba(34, 197, 94, 0.06)",
-              outline: `1.5px dashed ${accent}`,
-              outlineOffset: "-4px",
-              borderRadius: "10px",
-            }
-          : undefined
-      }
+      style={!locked ? resolveEditSurfaceStyle(accent) : undefined}
     >
       <div
         ref={contentRef}
@@ -214,7 +206,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
           left: 0,
           boxSizing: "content-box",
           width: "max-content",
-          padding: 8,
+          padding: EDIT_SURFACE_PADDING_PX,
           display: "flex",
           flexDirection: "column",
           alignItems: alignRight ? "flex-end" : "flex-start",
@@ -224,9 +216,11 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
       >
         {!locked && (
           <header
-            className="mb-1.5 flex h-6 shrink-0 items-center justify-between gap-1.5 rounded-full bg-black/75 text-[10.5px] text-white/90"
+            className="mb-1.5 flex shrink-0 items-center justify-between gap-1.5 rounded-full bg-black/75 text-[10.5px] text-white/90"
             style={{
+              boxSizing: "border-box",
               width: EDIT_HEADER_WIDTH_PX,
+              height: EDIT_HEADER_HEIGHT_PX,
               paddingLeft: 8,
               paddingRight: 0,
             }}
@@ -237,7 +231,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
               onClick={handleQuickLock}
               style={{
                 width: EDIT_BUTTON_WIDTH_PX,
-                height: 20,
+                height: EDIT_BUTTON_HEIGHT_PX,
               }}
               className="flex shrink-0 items-center justify-center rounded-full bg-white/15 text-[10px] font-medium text-white hover:bg-white/25"
             >

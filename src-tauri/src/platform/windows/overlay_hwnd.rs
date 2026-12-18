@@ -33,7 +33,10 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::overlay::layout::{recompute_for_dpi_change, LogicalSize, PhysicalRect, BASE_DPI};
+use crate::overlay::layout::{
+    normalize_dpi, recompute_for_dpi_change, LogicalSize, PhysicalRect, BASE_DPI,
+    EDIT_QUICK_LOCK_BUTTON_LOGICAL_RECT,
+};
 
 const PASS_THROUGH: u32 = WS_EX_LAYERED | WS_EX_TRANSPARENT;
 const PINNED_STYLE: u32 = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
@@ -66,6 +69,66 @@ pub struct Recoveries {
     pub manual: u32,
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct QuickLockInteraction {
+    pressed: bool,
+}
+
+impl QuickLockInteraction {
+    fn on_lbutton_down(&mut self, rect: RECT, point: POINT, dpi: u32, user_scale: f64) -> bool {
+        let hit = classify_edit_hit(rect, point, dpi, user_scale) == EditHitZone::QuickLockButton;
+        self.pressed = hit;
+        hit
+    }
+
+    fn on_lbutton_up(&mut self, rect: RECT, point: POINT, dpi: u32, user_scale: f64) -> bool {
+        if !self.pressed {
+            return false;
+        }
+        self.pressed = false;
+        classify_edit_hit(rect, point, dpi, user_scale) == EditHitZone::QuickLockButton
+    }
+
+    fn cancel(&mut self) {
+        self.pressed = false;
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct DragSaveTracker {
+    drag_moved: bool,
+    has_pending_save: bool,
+}
+
+impl DragSaveTracker {
+    fn begin_drag(&mut self) {
+        self.drag_moved = false;
+    }
+
+    fn on_drag_move(&mut self) {
+        self.drag_moved = true;
+        self.has_pending_save = true;
+    }
+
+    fn end_drag(&mut self, commit_if_moved: bool) -> bool {
+        if commit_if_moved && self.drag_moved {
+            self.has_pending_save = true;
+        }
+        self.drag_moved = false;
+        self.has_pending_save
+    }
+
+    fn take_pending_save(&mut self) -> bool {
+        let pending = self.has_pending_save;
+        self.has_pending_save = false;
+        pending
+    }
+
+    fn clear_pending_save(&mut self) {
+        self.has_pending_save = false;
+    }
+}
+
 #[derive(Clone, Copy)]
 struct OverlayState {
     hwnd: HWND,
@@ -78,9 +141,9 @@ struct OverlayState {
     recoveries: Recoveries,
     last_recovery_error: Option<u32>,
     drag_offset: Option<POINT>,
-    drag_moved: bool,
+    drag_save: DragSaveTracker,
     drag_moves: u32,
-    quick_lock_pressed: bool,
+    quick_lock: QuickLockInteraction,
     base_logical: LogicalSize,
     user_scale: f64,
 }
@@ -204,9 +267,9 @@ pub(crate) fn initialize(
             recoveries: Recoveries::default(),
             last_recovery_error: None,
             drag_offset: None,
-            drag_moved: false,
+            drag_save: DragSaveTracker::default(),
             drag_moves: 0,
-            quick_lock_pressed: false,
+            quick_lock: QuickLockInteraction::default(),
             base_logical,
             user_scale,
         }));
@@ -246,7 +309,24 @@ pub fn mark_ready(show_now: bool) -> Result<()> {
     if !state.ready {
         update(|s| s.ready = true);
     }
-    set_visible(show_now)
+    if show_now {
+        set_visible(true)
+    } else {
+        Ok(())
+    }
+}
+
+pub fn apply_layout_bounds(
+    base_logical: LogicalSize,
+    user_scale: f64,
+    bounds: PhysicalRect,
+) -> Result<()> {
+    let _ = probe()?;
+    update(|s| {
+        s.base_logical = base_logical;
+        s.user_scale = user_scale;
+    });
+    set_bounds(bounds)
 }
 
 pub fn set_layout_metrics(base_logical: LogicalSize, user_scale: f64) -> Result<()> {
@@ -259,6 +339,21 @@ pub fn set_layout_metrics(base_logical: LogicalSize, user_scale: f64) -> Result<
     let dpi = window_dpi(state.hwnd);
     let next = recompute_for_dpi_change(current.left, current.top, base_logical, user_scale, dpi);
     set_bounds(next)
+}
+
+pub fn cancel_pending_drag_save() {
+    if let Some(state) = OVERLAY_STATE.get() {
+        // SAFETY: KillTimer on our own HWND is safe even if the timer is inactive.
+        unsafe { KillTimer(state.hwnd, DRAG_SAVE_TIMER_ID) };
+        update(|s| s.drag_save.clear_pending_save());
+    }
+}
+
+pub fn flush_pending_drag_save() -> bool {
+    let Some(state) = OVERLAY_STATE.get() else {
+        return false;
+    };
+    commit_pending_drag_save(state.hwnd)
 }
 
 pub fn set_bounds(bounds: PhysicalRect) -> Result<()> {
@@ -310,6 +405,9 @@ pub fn snapshot() -> Result<NativeSnapshot> {
 
 pub fn set_locked(locked: bool) -> Result<()> {
     let state = probe()?;
+    if locked {
+        let _ = commit_pending_drag_save(state.hwnd);
+    }
     if let Err(error) = apply_style(state.hwnd, locked) {
         let _ = apply_style(state.hwnd, state.locked);
         return Err(context("切换锁定样式", error));
@@ -317,13 +415,37 @@ pub fn set_locked(locked: bool) -> Result<()> {
     end_drag(state.hwnd, false);
     update(|state| {
         state.locked = locked;
-        state.quick_lock_pressed = false;
+        state.quick_lock.cancel();
     });
+    Ok(())
+}
+
+pub fn protective_hide() -> Result<()> {
+    let state = probe()?;
+    if visible(state.hwnd) {
+        position(
+            state.hwnd,
+            ptr::null_mut(),
+            0,
+            0,
+            STATIONARY | SWP_NOZORDER | SWP_HIDEWINDOW,
+        )
+        .map_err(|error| context("保护性隐藏悬浮窗", error))?;
+    }
+    end_drag(state.hwnd, false);
+    update(|s| s.quick_lock.cancel());
     Ok(())
 }
 
 pub fn set_visible(show: bool) -> Result<()> {
     let state = ready_probe()?;
+    let currently_visible = visible(state.hwnd);
+    if show == currently_visible {
+        if !show && state.drag_offset.is_some() {
+            end_drag(state.hwnd, false);
+        }
+        return Ok(());
+    }
     if show {
         let previous = foreground();
         let was_first_show = state.previous_foreground_preserved.is_none();
@@ -369,6 +491,14 @@ fn screen_point(lparam: LPARAM) -> POINT {
     }
 }
 
+fn client_to_screen(bounds: RECT, lparam: LPARAM) -> POINT {
+    let rel = screen_point(lparam);
+    POINT {
+        x: bounds.left.saturating_add(rel.x),
+        y: bounds.top.saturating_add(rel.y),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EditHitZone {
     QuickLockButton,
@@ -376,24 +506,52 @@ enum EditHitZone {
     Border,
 }
 
-fn classify_edit_hit(rect: RECT, point: POINT, dpi: u32, user_scale: f64) -> EditHitZone {
-    if point.x < rect.left || point.x >= rect.right || point.y < rect.top || point.y >= rect.bottom
-    {
-        return EditHitZone::Border;
-    }
+fn quick_lock_button_rect(rect: RECT, dpi: u32, user_scale: f64) -> RECT {
     let scale = if user_scale.is_finite() && user_scale > 0.0 {
         user_scale
     } else {
         1.0
     };
-    let px = |dip: f64| ((dip * scale) * f64::from(dpi) / f64::from(BASE_DPI)).round() as i32;
-    // Matches the top edit bar's right-aligned "锁定穿透" quick button:
-    // 8 DIP top/right inset, 24 DIP button height, 68 DIP button width.
-    let btn_right = rect.right - px(8.0);
-    let btn_left = (btn_right - px(68.0)).max(rect.left + px(8.0));
-    let btn_top = rect.top + px(8.0);
-    let btn_bottom = rect.top + px(34.0);
-    if point.x >= btn_left && point.x <= btn_right && point.y >= btn_top && point.y <= btn_bottom {
+    let effective_dpi = normalize_dpi(dpi);
+    let to_px = |dip: f64| -> i32 {
+        (dip * scale * f64::from(effective_dpi) / f64::from(BASE_DPI)).round() as i32
+    };
+    let button = EDIT_QUICK_LOCK_BUTTON_LOGICAL_RECT;
+    let left = rect
+        .left
+        .saturating_add(to_px(button.x))
+        .clamp(rect.left, rect.right);
+    let right = rect
+        .left
+        .saturating_add(to_px(button.x + button.width))
+        .clamp(left, rect.right);
+    let top = rect
+        .top
+        .saturating_add(to_px(button.y))
+        .clamp(rect.top, rect.bottom);
+    let bottom = rect
+        .top
+        .saturating_add(to_px(button.y + button.height))
+        .clamp(top, rect.bottom);
+    RECT {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+fn classify_edit_hit(rect: RECT, point: POINT, dpi: u32, user_scale: f64) -> EditHitZone {
+    if point.x < rect.left || point.x >= rect.right || point.y < rect.top || point.y >= rect.bottom
+    {
+        return EditHitZone::Border;
+    }
+    let button = quick_lock_button_rect(rect, dpi, user_scale);
+    if point.x >= button.left
+        && point.x < button.right
+        && point.y >= button.top
+        && point.y < button.bottom
+    {
         EditHitZone::QuickLockButton
     } else {
         EditHitZone::DragArea
@@ -402,7 +560,7 @@ fn classify_edit_hit(rect: RECT, point: POINT, dpi: u32, user_scale: f64) -> Edi
 
 fn begin_drag(hwnd: HWND, point: POINT) -> io::Result<()> {
     let rect = rect(hwnd)?;
-    // Cancel any pending debounced save while a new drag starts.
+    // Pause any pending debounced save while dragging without losing `has_pending_save`.
     // SAFETY: KillTimer on our own HWND is safe even if timer is inactive.
     unsafe { KillTimer(hwnd, DRAG_SAVE_TIMER_ID) };
     update(|state| {
@@ -410,7 +568,7 @@ fn begin_drag(hwnd: HWND, point: POINT) -> io::Result<()> {
             x: point.x - rect.left,
             y: point.y - rect.top,
         });
-        state.drag_moved = false;
+        state.drag_save.begin_drag();
     });
     // SAFETY: Capture is requested on the GUI thread for the app's own drag gesture.
     unsafe { SetCapture(hwnd) };
@@ -427,19 +585,17 @@ fn move_drag(hwnd: HWND, offset: POINT) -> io::Result<()> {
         SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
     )?;
     update(|state| {
-        state.drag_moved = true;
+        state.drag_save.on_drag_move();
         state.drag_moves = state.drag_moves.saturating_add(1);
     });
     Ok(())
 }
 
 fn end_drag(hwnd: HWND, commit_if_moved: bool) {
-    let should_schedule = OVERLAY_STATE
-        .get()
-        .is_some_and(|state| commit_if_moved && state.drag_moved);
+    let mut should_schedule = false;
     update(|state| {
         state.drag_offset = None;
-        state.drag_moved = false;
+        should_schedule = state.drag_save.end_drag(commit_if_moved);
     });
     // SAFETY: Release capture only if this thread's own overlay still holds it.
     unsafe {
@@ -451,6 +607,32 @@ fn end_drag(hwnd: HWND, commit_if_moved: bool) {
         // SAFETY: One-shot 300ms debounce timer on our own HWND; killed immediately on fire.
         unsafe { SetTimer(hwnd, DRAG_SAVE_TIMER_ID, DRAG_SAVE_DEBOUNCE_MS, None) };
     }
+}
+
+fn commit_pending_drag_save(hwnd: HWND) -> bool {
+    // SAFETY: Kill one-shot timer on fire/flush; never leave periodic timers running.
+    unsafe { KillTimer(hwnd, DRAG_SAVE_TIMER_ID) };
+    let mut had_pending = false;
+    update(|state| {
+        had_pending = state.drag_save.take_pending_save();
+    });
+    if !had_pending {
+        return false;
+    }
+    if let Ok(bounds) = rect(hwnd) {
+        let physical = PhysicalRect {
+            x: bounds.left,
+            y: bounds.top,
+            width: (bounds.right - bounds.left).max(1),
+            height: (bounds.bottom - bounds.top).max(1),
+        };
+        CALLBACKS.with(|slot| {
+            if let Some(callbacks) = slot.borrow().as_ref() {
+                (callbacks.on_position_committed)(physical);
+            }
+        });
+    }
+    true
 }
 
 fn recover(state: OverlayState, reason: Recovery) -> io::Result<()> {
@@ -545,7 +727,21 @@ unsafe extern "system" fn overlay_proc(
                 }
             }
             WM_LBUTTONDOWN => {
-                update(|s| s.quick_lock_pressed = true);
+                if let Ok(bounds) = rect(hwnd) {
+                    let point = client_to_screen(bounds, lparam);
+                    let mut interaction = state.quick_lock;
+                    let pressed = interaction.on_lbutton_down(
+                        bounds,
+                        point,
+                        window_dpi(hwnd),
+                        state.user_scale,
+                    );
+                    update(|s| s.quick_lock = interaction);
+                    if pressed {
+                        // SAFETY: Capture tracks pointer release even if the user moves off the button.
+                        unsafe { SetCapture(hwnd) };
+                    }
+                }
                 return 0;
             }
             WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
@@ -565,23 +761,40 @@ unsafe extern "system" fn overlay_proc(
                     end_drag(hwnd, true);
                     return 0;
                 }
-                if state.quick_lock_pressed {
-                    update(|s| s.quick_lock_pressed = false);
-                    CALLBACKS.with(|slot| {
-                        if let Some(callbacks) = slot.borrow().as_ref() {
-                            (callbacks.on_quick_lock)();
+                if state.quick_lock.pressed {
+                    // SAFETY: Release capture only if this thread's own overlay holds it.
+                    unsafe {
+                        if GetCapture() == hwnd {
+                            ReleaseCapture();
                         }
+                    }
+                    let mut interaction = state.quick_lock;
+                    let should_lock = rect(hwnd).is_ok_and(|bounds| {
+                        let point = client_to_screen(bounds, lparam);
+                        interaction.on_lbutton_up(bounds, point, window_dpi(hwnd), state.user_scale)
                     });
+                    if !should_lock {
+                        interaction.cancel();
+                    }
+                    update(|s| s.quick_lock = interaction);
+                    if should_lock {
+                        CALLBACKS.with(|slot| {
+                            if let Some(callbacks) = slot.borrow().as_ref() {
+                                (callbacks.on_quick_lock)();
+                            }
+                        });
+                    }
                     return 0;
                 }
             }
             WM_NCLBUTTONUP => end_drag(hwnd, true),
             WM_CANCELMODE => {
-                update(|s| s.quick_lock_pressed = false);
+                update(|s| s.quick_lock.cancel());
                 end_drag(hwnd, false);
             }
             WM_CAPTURECHANGED => {
-                let should_commit = state.drag_moved;
+                update(|s| s.quick_lock.cancel());
+                let should_commit = state.drag_save.drag_moved;
                 end_drag(hwnd, should_commit);
             }
             _ => (),
@@ -594,21 +807,7 @@ unsafe extern "system" fn overlay_proc(
             update(|state| state.activations = state.activations.saturating_add(1));
         }
         WM_TIMER if wparam == DRAG_SAVE_TIMER_ID => {
-            // SAFETY: Kill one-shot timer on fire; never leave periodic timers running.
-            unsafe { KillTimer(hwnd, DRAG_SAVE_TIMER_ID) };
-            if let Ok(bounds) = rect(hwnd) {
-                let physical = PhysicalRect {
-                    x: bounds.left,
-                    y: bounds.top,
-                    width: (bounds.right - bounds.left).max(1),
-                    height: (bounds.bottom - bounds.top).max(1),
-                };
-                CALLBACKS.with(|slot| {
-                    if let Some(callbacks) = slot.borrow().as_ref() {
-                        (callbacks.on_position_committed)(physical);
-                    }
-                });
-            }
+            let _ = commit_pending_drag_save(hwnd);
             return 0;
         }
         WM_DPICHANGED => {
@@ -687,11 +886,26 @@ fn locked_style(current: u32, locked: bool) -> u32 {
     }
 }
 
+fn verify_style(actual: u32, locked: bool) -> bool {
+    let has_pinned = (actual & PINNED_STYLE) == PINNED_STYLE;
+    let has_no_appwindow = (actual & WS_EX_APPWINDOW) == 0;
+    let pass_through_matches = if locked {
+        (actual & PASS_THROUGH) == PASS_THROUGH
+    } else {
+        (actual & PASS_THROUGH) == 0
+    };
+    has_pinned && has_no_appwindow && pass_through_matches
+}
+
 fn apply_style(hwnd: HWND, locked: bool) -> io::Result<()> {
     let current = ex_style(hwnd)?;
     let desired = locked_style(current, locked);
     if desired != current {
         write_ex_style(hwnd, desired)?;
+    }
+    let verified = ex_style(hwnd)?;
+    if !verify_style(verified, locked) {
+        return Err(io::Error::other("窗口扩展样式复核未生效"));
     }
     Ok(())
 }
@@ -796,23 +1010,203 @@ mod tests {
 
     #[test]
     fn edit_hit_distinguishes_quick_lock_button_and_drag_body_on_negative_monitor() {
+        // Edit window logical size 216x188 at 100% DPI / 1.0 scale on negative monitor.
         let rect = RECT {
             left: -500,
             top: -200,
-            right: -300,
-            bottom: -20,
+            right: -284,
+            bottom: -12,
         };
+        // Button rect is [left+140, left+208) x [top+10, top+30) = [-360, -292) x [-190, -170).
         assert_eq!(
-            classify_edit_hit(rect, POINT { x: -330, y: -180 }, 96, 1.0),
+            classify_edit_hit(rect, POINT { x: -360, y: -190 }, 96, 1.0),
             EditHitZone::QuickLockButton
         );
         assert_eq!(
-            classify_edit_hit(rect, POINT { x: -450, y: -180 }, 96, 1.0),
+            classify_edit_hit(rect, POINT { x: -293, y: -171 }, 96, 1.0),
+            EditHitZone::QuickLockButton
+        );
+        // Half-open upper bounds are excluded (belong to DragArea).
+        assert_eq!(
+            classify_edit_hit(rect, POINT { x: -292, y: -190 }, 96, 1.0),
             EditHitZone::DragArea
+        );
+        assert_eq!(
+            classify_edit_hit(rect, POINT { x: -360, y: -170 }, 96, 1.0),
+            EditHitZone::DragArea
+        );
+        // One pixel before left/top of button is DragArea.
+        assert_eq!(
+            classify_edit_hit(rect, POINT { x: -361, y: -190 }, 96, 1.0),
+            EditHitZone::DragArea
+        );
+        assert_eq!(
+            classify_edit_hit(rect, POINT { x: -360, y: -191 }, 96, 1.0),
+            EditHitZone::DragArea
+        );
+        // Outside window rect is Border.
+        assert_eq!(
+            classify_edit_hit(rect, POINT { x: -284, y: -180 }, 96, 1.0),
+            EditHitZone::Border
         );
         assert_eq!(
             classify_edit_hit(rect, POINT { x: -400, y: -100 }, 96, 1.0),
             EditHitZone::DragArea
         );
+    }
+
+    #[test]
+    fn edit_hit_scales_accurately_across_dpi_and_user_scale_with_half_open_bounds() {
+        for dpi in [96u32, 120, 144, 192] {
+            for user_scale in [0.75f64, 1.0, 1.5] {
+                let factor = user_scale * f64::from(dpi) / f64::from(BASE_DPI);
+                let origin_x = -800;
+                let origin_y = -300;
+                let width = (216.0 * factor).round() as i32;
+                let height = (188.0 * factor).round() as i32;
+                let rect = RECT {
+                    left: origin_x,
+                    top: origin_y,
+                    right: origin_x + width,
+                    bottom: origin_y + height,
+                };
+                let expected_left = origin_x + (140.0 * factor).round() as i32;
+                let expected_right = origin_x + (208.0 * factor).round() as i32;
+                let expected_top = origin_y + (10.0 * factor).round() as i32;
+                let expected_bottom = origin_y + (30.0 * factor).round() as i32;
+
+                // Inclusive lower corner and inner max pixel hit the quick-lock button.
+                assert_eq!(
+                    classify_edit_hit(
+                        rect,
+                        POINT {
+                            x: expected_left,
+                            y: expected_top
+                        },
+                        dpi,
+                        user_scale
+                    ),
+                    EditHitZone::QuickLockButton,
+                    "dpi={dpi}, scale={user_scale}"
+                );
+                assert_eq!(
+                    classify_edit_hit(
+                        rect,
+                        POINT {
+                            x: expected_right - 1,
+                            y: expected_bottom - 1
+                        },
+                        dpi,
+                        user_scale
+                    ),
+                    EditHitZone::QuickLockButton,
+                    "dpi={dpi}, scale={user_scale}"
+                );
+
+                // Exclusive upper bounds and just-before lower bounds fall into DragArea.
+                for miss in [
+                    POINT {
+                        x: expected_left - 1,
+                        y: expected_top,
+                    },
+                    POINT {
+                        x: expected_left,
+                        y: expected_top - 1,
+                    },
+                    POINT {
+                        x: expected_right,
+                        y: expected_top,
+                    },
+                    POINT {
+                        x: expected_left,
+                        y: expected_bottom,
+                    },
+                ] {
+                    assert_eq!(
+                        classify_edit_hit(rect, miss, dpi, user_scale),
+                        EditHitZone::DragArea,
+                        "dpi={dpi}, scale={user_scale}, point=({}, {})",
+                        miss.x,
+                        miss.y
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quick_lock_interaction_cancels_when_pointer_leaves_button_before_release() {
+        let rect = RECT {
+            left: 100,
+            top: 50,
+            right: 316,
+            bottom: 238,
+        };
+        let inside_btn = POINT { x: 260, y: 68 };
+        let on_drag_area = POINT { x: 150, y: 68 };
+        let outside_window = POINT { x: 400, y: 68 };
+
+        // Press inside + release inside -> triggers quick lock.
+        let mut interaction = QuickLockInteraction::default();
+        assert!(interaction.on_lbutton_down(rect, inside_btn, 96, 1.0));
+        assert!(interaction.on_lbutton_up(rect, inside_btn, 96, 1.0));
+        assert!(!interaction.pressed);
+
+        // Press inside + move to drag area + release -> does NOT trigger quick lock.
+        assert!(interaction.on_lbutton_down(rect, inside_btn, 96, 1.0));
+        assert!(!interaction.on_lbutton_up(rect, on_drag_area, 96, 1.0));
+        assert!(!interaction.pressed);
+
+        // Press inside + move outside window + release -> does NOT trigger quick lock.
+        assert!(interaction.on_lbutton_down(rect, inside_btn, 96, 1.0));
+        assert!(!interaction.on_lbutton_up(rect, outside_window, 96, 1.0));
+        assert!(!interaction.pressed);
+
+        // Press outside button + release inside button -> does NOT trigger quick lock.
+        assert!(!interaction.on_lbutton_down(rect, on_drag_area, 96, 1.0));
+        assert!(!interaction.on_lbutton_up(rect, inside_btn, 96, 1.0));
+
+        // Cancel clears pending pressed state.
+        assert!(interaction.on_lbutton_down(rect, inside_btn, 96, 1.0));
+        interaction.cancel();
+        assert!(!interaction.on_lbutton_up(rect, inside_btn, 96, 1.0));
+    }
+
+    #[test]
+    fn drag_save_tracker_preserves_pending_save_across_no_move_click_and_supports_flush() {
+        let mut tracker = DragSaveTracker::default();
+
+        // Drag with movement schedules debounced save.
+        tracker.begin_drag();
+        tracker.on_drag_move();
+        assert!(tracker.end_drag(true));
+        assert!(tracker.has_pending_save);
+
+        // Subsequent click without movement before timer fires must NOT drop pending save.
+        tracker.begin_drag();
+        assert!(tracker.has_pending_save);
+        assert!(tracker.end_drag(true));
+        assert!(tracker.has_pending_save);
+
+        // Flushing commits pending save once and clears it.
+        assert!(tracker.take_pending_save());
+        assert!(!tracker.has_pending_save);
+        assert!(!tracker.take_pending_save());
+
+        // Plain no-move click with no prior pending save does not schedule anything.
+        tracker.begin_drag();
+        assert!(!tracker.end_drag(true));
+        assert!(!tracker.has_pending_save);
+    }
+
+    #[test]
+    fn verify_style_checks_pinned_and_pass_through_bits() {
+        let locked = locked_style(0, true);
+        let unlocked = locked_style(0, false);
+        assert!(verify_style(locked, true));
+        assert!(!verify_style(locked, false));
+        assert!(verify_style(unlocked, false));
+        assert!(!verify_style(unlocked, true));
+        assert!(!verify_style(locked | WS_EX_APPWINDOW, true));
     }
 }

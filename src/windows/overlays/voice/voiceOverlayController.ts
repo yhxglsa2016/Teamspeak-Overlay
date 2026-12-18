@@ -171,7 +171,7 @@ export class VoiceOverlayController {
     this.onError = options.onError;
   }
 
-  /** 开始订阅语音通道；返回初始快照恢复完成的 promise */
+  /** 开始订阅语音通道；返回初始快照恢复完成的 promise（失败时清理订阅以便安全重试） */
   start(): Promise<void> {
     if (this.disposed) return Promise.resolve();
     if (this.started && this.subscription) {
@@ -186,8 +186,16 @@ export class VoiceOverlayController {
       },
     );
     this.subscription = subscription;
-    this.readyPromise = subscription.ready;
-    return subscription.ready;
+    const ready = subscription.ready.catch((error: unknown) => {
+      if (this.subscription === subscription) {
+        subscription.dispose();
+        this.subscription = null;
+        this.started = false;
+      }
+      throw error;
+    });
+    this.readyPromise = ready;
+    return ready;
   }
 
   dispose(): void {

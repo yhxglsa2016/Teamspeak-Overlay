@@ -29,6 +29,9 @@ pub(crate) fn shutdown_app(app: &AppHandle) {
             return;
         }
     }
+    if let Some(overlay) = app.try_state::<overlay::OverlayManager>() {
+        overlay.flush_pending_drag_save();
+    }
     if let Some(engine) = app.try_state::<sources::mock::MockEngine>() {
         if let Err(error) = engine.stop() {
             tracing::warn!(%error, "退出前停止 Mock 模拟失败");
