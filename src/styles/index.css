@@ -40,6 +40,19 @@ html[data-window="main"] {
   background-color: var(--win-base);
 }
 
+html[data-window="overlay-voice"],
+html[data-window="overlay-voice"] body,
+html[data-window="overlay-voice"] #root {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+html[data-window="overlay-voice"]::-webkit-scrollbar,
+html[data-window="overlay-voice"] body::-webkit-scrollbar {
+  display: none;
+}
+
 .voice-overlay-surface {
   background-color: transparent;
 }

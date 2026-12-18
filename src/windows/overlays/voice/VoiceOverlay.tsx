@@ -24,9 +24,12 @@ import { bootstrapVoiceOverlay } from "./voiceBootstrap";
 import {
   EDIT_BUTTON_HEIGHT_PX,
   EDIT_BUTTON_WIDTH_PX,
+  EDIT_HEADER_GAP_PX,
   EDIT_HEADER_HEIGHT_PX,
   EDIT_HEADER_WIDTH_PX,
   EDIT_SURFACE_PADDING_PX,
+  computeVoiceTopOffsetLogical,
+  measureUnscaledContentSize,
   resolveEditSurfaceStyle,
 } from "./voiceOverlayLayout";
 import "./activityFeed.css";
@@ -67,6 +70,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
   } | null>(null);
   const sizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const topOffsetRef = useRef(0);
+  const scaleRef = useRef(1);
   const lastActivityDirectionRef = useRef<ActivityFeedDirection>("above");
   const [feedRenderedCount, setFeedRenderedCount] = useState({
     above: 0,
@@ -158,11 +162,15 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
     feedDirection === "above"
       ? Math.max(activityItems.length, feedRenderedCount.above)
       : 0;
-  const topOffsetLogical =
-    locked && activityFeedEnabled && feedDirection === "above"
-      ? requiredActivityHeightPx(visibleAboveActivityCount)
-      : 0;
+  const topOffsetLogical = computeVoiceTopOffsetLogical({
+    locked,
+    activityFeedEnabled,
+    feedDirection,
+    visibleAboveActivityCount,
+    requiredAboveActivityHeightPx: requiredActivityHeightPx(visibleAboveActivityCount),
+  });
   topOffsetRef.current = topOffsetLogical;
+  scaleRef.current = scale;
 
   const scheduleContentSizeSync = useCallback(() => {
     if (sizeTimerRef.current) clearTimeout(sizeTimerRef.current);
@@ -170,8 +178,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
       sizeTimerRef.current = null;
       const element = contentRef.current;
       if (!element) return;
-      const width = Math.ceil(element.offsetWidth);
-      const height = Math.ceil(element.offsetHeight);
+      const { width, height } = measureUnscaledContentSize(element, scaleRef.current);
       if (width <= 0 || height <= 0) return;
       const topOffsetLogical = topOffsetRef.current;
       const last = lastSizeRef.current;
@@ -214,6 +221,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
     activityDirection,
     activityFeedEnabled,
     topOffsetLogical,
+    scale,
     feedRenderedCount,
     slots.length,
     hiddenCount,
@@ -251,7 +259,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
 
   return (
     <main
-      className="voice-overlay-surface box-border h-screen w-screen select-none overflow-hidden"
+      className="voice-overlay-surface relative box-border h-screen w-screen select-none overflow-hidden"
       data-locked={locked}
       data-paused={paused}
       style={!locked ? resolveEditSurfaceStyle(accent) : undefined}
@@ -274,16 +282,17 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
       >
         {!locked && (
           <header
-            className="mb-1.5 flex shrink-0 items-center justify-between gap-1.5 rounded-full bg-black/75 text-[10.5px] text-white/90"
+            className="flex shrink-0 items-center justify-between gap-1.5 rounded-full bg-black/75 text-[10.5px] text-white/90"
             style={{
               boxSizing: "border-box",
               width: EDIT_HEADER_WIDTH_PX,
               height: EDIT_HEADER_HEIGHT_PX,
+              marginBottom: EDIT_HEADER_GAP_PX,
               paddingLeft: 8,
               paddingRight: 0,
             }}
           >
-            <span className="truncate font-medium">语音悬浮窗 · 按住拖动位置</span>
+            <span className="truncate font-medium">语音悬浮窗 · 拖动</span>
             <button
               type="button"
               onClick={handleQuickLock}
@@ -298,7 +307,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
           </header>
         )}
 
-        {locked && activityFeedEnabled && feedDirection === "above" && (
+        {activityFeedEnabled && feedDirection === "above" && (
           <ActivityFeed
             items={activityItems}
             direction="above"
@@ -357,7 +366,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
           />
         )}
 
-        {locked && activityFeedEnabled && feedDirection === "below" && (
+        {activityFeedEnabled && feedDirection === "below" && (
           <ActivityFeed
             items={activityItems}
             direction="below"

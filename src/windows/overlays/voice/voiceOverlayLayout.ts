@@ -1,4 +1,5 @@
 import type { CSSProperties } from "react";
+import type { ActivityFeedDirection } from "./activityFeed";
 import { hexToRgb, rgbChannels, type RgbColor } from "./components/voiceCapsuleStyles";
 
 /**
@@ -8,6 +9,8 @@ import { hexToRgb, rgbChannels, type RgbColor } from "./components/voiceCapsuleS
 export const EDIT_SURFACE_PADDING_PX = 8;
 export const EDIT_HEADER_WIDTH_PX = 200;
 export const EDIT_HEADER_HEIGHT_PX = 24;
+export const EDIT_HEADER_GAP_PX = 6;
+export const EDIT_HEADER_TOTAL_HEIGHT_PX = EDIT_HEADER_HEIGHT_PX + EDIT_HEADER_GAP_PX;
 export const EDIT_BUTTON_WIDTH_PX = 68;
 export const EDIT_BUTTON_HEIGHT_PX = 20;
 export const EDIT_WINDOW_MIN_LOGICAL_WIDTH_PX =
@@ -31,6 +34,47 @@ export const EDIT_QUICK_LOCK_BUTTON_RECT: LogicalRect = {
   width: EDIT_BUTTON_WIDTH_PX,
   height: EDIT_BUTTON_HEIGHT_PX,
 };
+
+/**
+ * 计算成员列表上方的临时逻辑偏移量：
+ * - 未锁定编辑态包含顶部拖拽条（24px）及其下间距（6px），共 30px；
+ * - 启用动态条且向上展开时累加当前可见动态条占用高度。
+ * 该偏移仅作用于运行态 HWND 顶部上移，使成员列表在解锁、弹出动态条与锁定时保持屏幕 Y 锚点不变。
+ */
+export function computeVoiceTopOffsetLogical(params: {
+  readonly locked: boolean;
+  readonly activityFeedEnabled: boolean;
+  readonly feedDirection: ActivityFeedDirection;
+  readonly visibleAboveActivityCount: number;
+  readonly requiredAboveActivityHeightPx: number;
+}): number {
+  const editHeaderOffset = params.locked ? 0 : EDIT_HEADER_TOTAL_HEIGHT_PX;
+  const activityOffset =
+    params.activityFeedEnabled &&
+    params.feedDirection === "above" &&
+    params.visibleAboveActivityCount > 0
+      ? Math.max(0, params.requiredAboveActivityHeightPx)
+      : 0;
+  return editHeaderOffset + activityOffset;
+}
+
+/**
+ * 以向上取整的方式测量未缩放内容尺寸，避免 `offsetWidth`/`offsetHeight` 四舍五入
+ * 导致亚像素内容超出 WebView 视口并触发裁剪或滚动条。
+ */
+export function measureUnscaledContentSize(
+  element: Pick<HTMLElement, "offsetWidth" | "offsetHeight" | "getBoundingClientRect">,
+  scale: number,
+): { readonly width: number; readonly height: number } {
+  const safeScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
+  const rect = element.getBoundingClientRect();
+  const rectWidth = Number.isFinite(rect.width) && rect.width > 0 ? Math.ceil(rect.width / safeScale) : 0;
+  const rectHeight = Number.isFinite(rect.height) && rect.height > 0 ? Math.ceil(rect.height / safeScale) : 0;
+  return {
+    width: Math.max(Math.ceil(element.offsetWidth), rectWidth),
+    height: Math.max(Math.ceil(element.offsetHeight), rectHeight),
+  };
+}
 
 const FALLBACK_ACCENT_RGB: RgbColor = { r: 34, g: 197, b: 94 };
 

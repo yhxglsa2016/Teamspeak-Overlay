@@ -12,9 +12,10 @@ use super::{
     layout::{
         capture_position, ensure_rect_within_monitors, is_rect_fully_visible, logical_to_physical,
         physical_size_for, physical_to_logical, recompute_for_dpi_change,
-        resolve_anchored_placement, resolve_placement, should_overlay_be_visible,
-        top_offset_physical_px, LogicalSize, MonitorInfo, MonitorRect, PhysicalRect,
-        SAFE_FALLBACK_LOGICAL_X, SAFE_FALLBACK_LOGICAL_Y,
+        resolve_anchored_placement, resolve_drag_committed_placement, resolve_placement,
+        should_overlay_be_visible, top_offset_physical_px, transition_layout_for_lock, LogicalSize,
+        MonitorInfo, MonitorRect, PhysicalRect, EDIT_HEADER_TOTAL_HEIGHT_LOGICAL,
+        EDIT_WINDOW_MIN_LOGICAL_WIDTH, SAFE_FALLBACK_LOGICAL_X, SAFE_FALLBACK_LOGICAL_Y,
     },
     registry::{OverlayId, OverlayRegistry, OVERLAY_LYRICS},
     LockTransitionOps, ManagerState,
@@ -582,4 +583,143 @@ fn top_offset_is_runtime_only_and_never_changes_persisted_logical_y(
     })();
     let _ = std::fs::remove_dir_all(&directory);
     result
+}
+
+#[test]
+fn lock_unlock_transition_preserves_member_anchor_y_with_and_without_activity_feed() {
+    let monitors = dual_mixed_dpi_monitors();
+    let saved = VoiceOverlayPosition {
+        x: 120,
+        y: 260,
+        monitor_id: Some(r"\\.\DISPLAY1".into()),
+    };
+    let locked_size = LogicalSize {
+        width: 164.0,
+        height: 154.0,
+    };
+    let feed_offset = 75.0;
+
+    for user_scale in [1.0, 1.25, 1.5] {
+        let locked_base = resolve_placement(&saved, locked_size, user_scale, &monitors);
+        let anchor_top = locked_base.physical_rect.y;
+
+        // 锁定 -> 解锁编辑：宽度扩至 216，高度与 top_offset 同步加 30px，成员屏幕 Y 不动
+        let (unlocked_size, unlocked_offset) =
+            transition_layout_for_lock(locked_size, 0.0, true, false).unwrap();
+        assert_eq!(unlocked_size.width, EDIT_WINDOW_MIN_LOGICAL_WIDTH);
+        assert_eq!(
+            unlocked_size.height,
+            locked_size.height + EDIT_HEADER_TOTAL_HEIGHT_LOGICAL
+        );
+        assert_eq!(unlocked_offset, EDIT_HEADER_TOTAL_HEIGHT_LOGICAL);
+
+        let unlocked = resolve_anchored_placement(
+            &saved,
+            unlocked_size,
+            user_scale,
+            unlocked_offset,
+            &monitors,
+        );
+        let unlocked_offset_px = top_offset_physical_px(unlocked_offset, user_scale, 96);
+        assert_eq!(unlocked.physical_rect.y + unlocked_offset_px, anchor_top);
+
+        // 编辑态叠加 3 条向上展开动态条：offset = 30 + 75 = 105，成员屏幕 Y 仍不动
+        let unlocked_with_feed_size = LogicalSize {
+            width: unlocked_size.width,
+            height: unlocked_size.height + feed_offset,
+        };
+        let unlocked_with_feed_offset = unlocked_offset + feed_offset;
+        let unlocked_with_feed = resolve_anchored_placement(
+            &saved,
+            unlocked_with_feed_size,
+            user_scale,
+            unlocked_with_feed_offset,
+            &monitors,
+        );
+        let combined_offset_px = top_offset_physical_px(unlocked_with_feed_offset, user_scale, 96);
+        assert_eq!(
+            unlocked_with_feed.physical_rect.y + combined_offset_px,
+            anchor_top
+        );
+
+        // 带动态条直接点击「锁定穿透」：扣除 30px 编辑栏，保留 75px 动态条偏移，成员屏幕 Y 零跳变
+        let (relocked_size, relocked_offset) = transition_layout_for_lock(
+            unlocked_with_feed_size,
+            unlocked_with_feed_offset,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(relocked_size.height, locked_size.height + feed_offset);
+        assert_eq!(relocked_offset, feed_offset);
+
+        let relocked = resolve_anchored_placement(
+            &saved,
+            relocked_size,
+            user_scale,
+            relocked_offset,
+            &monitors,
+        );
+        let relocked_offset_px = top_offset_physical_px(relocked_offset, user_scale, 96);
+        assert_eq!(relocked.physical_rect.y + relocked_offset_px, anchor_top);
+    }
+}
+
+#[test]
+fn drag_commit_in_edit_mode_saves_member_anchor_without_bottom_edge_jump() {
+    let monitors = dual_mixed_dpi_monitors();
+    // 5 人编辑态总高 210（成员 180 + 顶部拖拽条 30），贴主屏底部 1040 放置：y = 830
+    let edit_size = LogicalSize {
+        width: EDIT_WINDOW_MIN_LOGICAL_WIDTH,
+        height: 210.0,
+    };
+    let bottom_dragged = PhysicalRect {
+        x: 120,
+        y: 830,
+        width: 216,
+        height: 210,
+    };
+    let committed = resolve_drag_committed_placement(
+        bottom_dragged,
+        edit_size,
+        1.0,
+        EDIT_HEADER_TOTAL_HEIGHT_LOGICAL,
+        &monitors,
+    );
+    assert_eq!(committed.physical_rect, bottom_dragged);
+    assert_eq!(committed.logical_x, 120);
+    assert_eq!(committed.logical_y, 860);
+
+    // 锁定后窗口高度降为 180、top_offset 归零，窗口顶部正好位于 860，成员列表零位移
+    let locked_after_drag = resolve_anchored_placement(
+        &VoiceOverlayPosition {
+            x: committed.logical_x,
+            y: committed.logical_y,
+            monitor_id: committed.monitor_id.clone(),
+        },
+        LogicalSize {
+            width: 164.0,
+            height: 180.0,
+        },
+        1.0,
+        0.0,
+        &monitors,
+    );
+    assert_eq!(locked_after_drag.physical_rect.y, 860);
+
+    // 拖出主屏顶边（y = -20）时先钳位窗口至 0，再记录成员锚点 logical_y = 30
+    let top_clamped = resolve_drag_committed_placement(
+        PhysicalRect {
+            x: 120,
+            y: -20,
+            width: 216,
+            height: 210,
+        },
+        edit_size,
+        1.0,
+        EDIT_HEADER_TOTAL_HEIGHT_LOGICAL,
+        &monitors,
+    );
+    assert_eq!(top_clamped.physical_rect.y, 0);
+    assert_eq!(top_clamped.logical_y, 30);
 }

@@ -18,11 +18,12 @@ use crate::{
 
 use self::{
     layout::{
-        ensure_rect_within_monitors, owner_monitor_for_rect, primary_monitor,
-        primary_safe_placement, resolve_anchored_placement, resolve_placement,
-        should_overlay_be_visible, top_offset_physical_px, work_area_logical_height_for,
+        ensure_rect_within_monitors, primary_monitor, primary_safe_placement,
+        resolve_anchored_placement, resolve_drag_committed_placement, resolve_placement,
+        should_overlay_be_visible, transition_layout_for_lock, work_area_logical_height_for,
         LogicalSize, PhysicalRect, ResolvedPlacement, BASE_DPI, DEFAULT_WORK_AREA_LOGICAL_HEIGHT,
-        EDIT_WINDOW_MIN_LOGICAL_WIDTH, SAFE_FALLBACK_LOGICAL_X, SAFE_FALLBACK_LOGICAL_Y,
+        EDIT_HEADER_TOTAL_HEIGHT_LOGICAL, EDIT_WINDOW_MIN_LOGICAL_WIDTH, SAFE_FALLBACK_LOGICAL_X,
+        SAFE_FALLBACK_LOGICAL_Y,
     },
     registry::{OverlayDescriptor, OverlayRegistry},
 };
@@ -84,7 +85,7 @@ pub(crate) struct ManagerState {
     pub(crate) has_valid_data: bool,
     pub(crate) voice_config: VoiceOverlayConfig,
     pub(crate) base_logical: LogicalSize,
-    /// 动态条向上展开时的临时顶部偏移（仅运行态，不写入 config.json）
+    /// 顶部临时偏移（编辑态拖拽条高度 + 向上展开动态条高度；仅运行态，不写入 config.json）
     pub(crate) top_offset_logical: f64,
     pub(crate) work_area_logical_height: i32,
     pub(crate) fell_back_to_primary: bool,
@@ -126,6 +127,9 @@ pub(crate) trait LockTransitionOps {
     fn prepare_unlocked_layout(&mut self) -> Result<(), String> {
         Ok(())
     }
+    fn prepare_locked_layout(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub(crate) fn apply_lock_transition(
@@ -155,18 +159,21 @@ pub(crate) fn apply_lock_transition(
         return Err(format!("切换解锁编辑失败，已保持原锁定状态：{error}"));
     }
 
-    let (ready, should_show, was_visible) = {
+    let (was_locked, ready, should_show, was_visible) = {
         let mut guard = state
             .lock()
             .map_err(|_| "悬浮窗管理器状态不可用".to_string())?;
+        let was_locked = guard.locked;
         guard.locked = locked;
         let show =
             should_overlay_be_visible(guard.voice_config.visible, locked, guard.has_valid_data);
-        (guard.ready, show, guard.actually_visible)
+        (was_locked, guard.ready, show, guard.actually_visible)
     };
 
     if !locked {
         ops.prepare_unlocked_layout()?;
+    } else if !was_locked {
+        ops.prepare_locked_layout()?;
     }
 
     if ready && should_show != was_visible {
@@ -204,6 +211,7 @@ pub(crate) fn apply_visibility_if_changed(
 
 struct NativeLockOps<'a> {
     manager: &'a OverlayManager,
+    was_locked: bool,
 }
 
 impl LockTransitionOps for NativeLockOps<'_> {
@@ -220,7 +228,13 @@ impl LockTransitionOps for NativeLockOps<'_> {
     }
 
     fn prepare_unlocked_layout(&mut self) -> Result<(), String> {
-        self.manager.ensure_edit_mode_width_within_monitors()
+        self.manager
+            .sync_layout_for_lock_change(self.was_locked, false)
+    }
+
+    fn prepare_locked_layout(&mut self) -> Result<(), String> {
+        self.manager
+            .sync_layout_for_lock_change(self.was_locked, true)
     }
 }
 
@@ -319,18 +333,12 @@ impl OverlayManager {
     }
 
     pub fn set_locked(&self, locked: bool) -> Result<OverlayStateSnapshot, String> {
-        let mut ops = NativeLockOps { manager: self };
+        let was_locked = self.lock()?.locked;
+        let mut ops = NativeLockOps {
+            manager: self,
+            was_locked,
+        };
         let result = apply_lock_transition(&self.state, locked, &mut ops);
-        if result.is_ok() && !locked {
-            let pending_clear = self.lock().ok().and_then(|guard| {
-                (guard.top_offset_logical > 0.0).then_some((guard.base_logical, 0.0))
-            });
-            if let Some((size, offset)) = pending_clear {
-                if let Err(error) = self.apply_protected_size(size, offset) {
-                    tracing::warn!(%error, "解锁编辑态重置动态条临时偏移失败");
-                }
-            }
-        }
         if let Ok(snapshot) = self.snapshot() {
             self.emit_state(&snapshot);
             if result.is_ok() {
@@ -524,11 +532,22 @@ impl OverlayManager {
         if !top_offset.is_finite() || top_offset < 0.0 {
             return Err("悬浮窗顶部偏移参数无效".into());
         }
+        let locked = self.lock()?.locked;
+        let min_width = if locked {
+            120.0
+        } else {
+            EDIT_WINDOW_MIN_LOGICAL_WIDTH
+        };
         let next_size = LogicalSize {
-            width: logical_width.clamp(120.0, 600.0),
+            width: logical_width.clamp(min_width, 600.0),
             height: logical_height.clamp(48.0, 900.0),
         };
-        self.apply_protected_size(next_size, top_offset.min(900.0))?;
+        let effective_top_offset = if locked {
+            top_offset.min(900.0)
+        } else {
+            top_offset.clamp(EDIT_HEADER_TOTAL_HEIGHT_LOGICAL, 900.0)
+        };
+        self.apply_protected_size(next_size, effective_top_offset)?;
         if let Ok(snapshot) = self.snapshot() {
             self.emit_state(&snapshot);
         }
@@ -571,8 +590,21 @@ impl OverlayManager {
             let app = self.app.clone();
             let _ = self.app.run_on_main_thread(move || {
                 let manager = app.state::<OverlayManager>();
+                let latest_show = {
+                    let Ok(guard) = manager.state.lock() else {
+                        return;
+                    };
+                    if !guard.ready {
+                        return;
+                    }
+                    should_overlay_be_visible(
+                        guard.voice_config.visible,
+                        guard.locked,
+                        guard.has_valid_data,
+                    )
+                };
                 if let Err(error) =
-                    apply_visibility_if_changed(&manager.state, show, windows::set_visible)
+                    apply_visibility_if_changed(&manager.state, latest_show, windows::set_visible)
                 {
                     tracing::warn!(%error, "跨线程同步悬浮窗可见性失败");
                 }
@@ -595,35 +627,13 @@ impl OverlayManager {
             )
         };
         let monitors = windows::enumerate_monitors();
-        let anchor_rect = if top_offset > 0.0 {
-            let dpi = owner_monitor_for_rect(physical_rect, &monitors)
-                .map(|monitor| monitor.effective_dpi())
-                .unwrap_or(BASE_DPI);
-            let offset_px = top_offset_physical_px(top_offset, scale, dpi);
-            PhysicalRect {
-                y: physical_rect.y.saturating_add(offset_px),
-                ..physical_rect
-            }
-        } else {
-            physical_rect
-        };
-        let anchor_resolved =
-            ensure_rect_within_monitors(anchor_rect, base_logical, scale, &monitors);
-        let resolved = if top_offset > 0.0 {
-            resolve_anchored_placement(
-                &VoiceOverlayPosition {
-                    x: anchor_resolved.logical_x,
-                    y: anchor_resolved.logical_y,
-                    monitor_id: anchor_resolved.monitor_id.clone(),
-                },
-                base_logical,
-                scale,
-                top_offset,
-                &monitors,
-            )
-        } else {
-            anchor_resolved
-        };
+        let resolved = resolve_drag_committed_placement(
+            physical_rect,
+            base_logical,
+            scale,
+            top_offset,
+            &monitors,
+        );
         if resolved.physical_rect != physical_rect {
             if let Err(error) = windows::set_bounds(resolved.physical_rect) {
                 tracing::warn!(%error, "拖拽越界后拉回工作区失败");
@@ -813,21 +823,17 @@ impl OverlayManager {
         })
     }
 
-    fn ensure_edit_mode_width_within_monitors(&self) -> Result<(), String> {
-        let base_logical = {
+    fn sync_layout_for_lock_change(&self, was_locked: bool, locked: bool) -> Result<(), String> {
+        let (base_logical, top_offset_logical) = {
             let guard = self.lock()?;
-            guard.base_logical
+            (guard.base_logical, guard.top_offset_logical)
         };
-        if base_logical.width >= EDIT_WINDOW_MIN_LOGICAL_WIDTH {
+        let Some((next_size, next_offset)) =
+            transition_layout_for_lock(base_logical, top_offset_logical, was_locked, locked)
+        else {
             return Ok(());
-        }
-        self.apply_protected_size(
-            LogicalSize {
-                width: EDIT_WINDOW_MIN_LOGICAL_WIDTH,
-                height: base_logical.height,
-            },
-            0.0,
-        )
+        };
+        self.apply_protected_size(next_size, next_offset)
     }
 
     fn apply_protected_size(

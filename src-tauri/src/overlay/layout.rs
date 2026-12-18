@@ -7,6 +7,9 @@ pub const DEFAULT_WORK_AREA_LOGICAL_HEIGHT: i32 = 1040;
 pub const EDIT_SURFACE_PADDING_LOGICAL: f64 = 8.0;
 pub const EDIT_HEADER_WIDTH_LOGICAL: f64 = 200.0;
 pub const EDIT_HEADER_HEIGHT_LOGICAL: f64 = 24.0;
+pub const EDIT_HEADER_GAP_LOGICAL: f64 = 6.0;
+pub const EDIT_HEADER_TOTAL_HEIGHT_LOGICAL: f64 =
+    EDIT_HEADER_HEIGHT_LOGICAL + EDIT_HEADER_GAP_LOGICAL;
 pub const EDIT_BUTTON_WIDTH_LOGICAL: f64 = 68.0;
 pub const EDIT_BUTTON_HEIGHT_LOGICAL: f64 = 20.0;
 pub const EDIT_WINDOW_MIN_LOGICAL_WIDTH: f64 =
@@ -603,6 +606,89 @@ pub fn ensure_rect_within_monitors(
 
     // 3. Target monitor unavailable (e.g. unplugged) or cannot fit the window: fallback to primary.
     primary_safe_placement(primary, base_logical, user_scale, true)
+}
+
+/// 锁定/解锁切换时同步估算窗口尺寸与顶部临时偏移（编辑态含 30px 顶部拖拽条），
+/// 使成员列表在 React 回传实测尺寸前即保持屏幕 Y 锚点不跳动。
+pub fn transition_layout_for_lock(
+    base_logical: LogicalSize,
+    top_offset_logical: f64,
+    was_locked: bool,
+    locked: bool,
+) -> Option<(LogicalSize, f64)> {
+    let current_offset = normalized_top_offset(top_offset_logical);
+    match (was_locked, locked) {
+        (true, false) => Some((
+            LogicalSize {
+                width: base_logical.width.max(EDIT_WINDOW_MIN_LOGICAL_WIDTH),
+                height: (base_logical.height + EDIT_HEADER_TOTAL_HEIGHT_LOGICAL).min(900.0),
+            },
+            (current_offset + EDIT_HEADER_TOTAL_HEIGHT_LOGICAL).min(900.0),
+        )),
+        (false, true) => Some((
+            LogicalSize {
+                width: base_logical.width,
+                height: (base_logical.height - EDIT_HEADER_TOTAL_HEIGHT_LOGICAL).max(48.0),
+            },
+            (current_offset - EDIT_HEADER_TOTAL_HEIGHT_LOGICAL).max(0.0),
+        )),
+        (false, false) => {
+            if base_logical.width < EDIT_WINDOW_MIN_LOGICAL_WIDTH
+                || current_offset < EDIT_HEADER_TOTAL_HEIGHT_LOGICAL
+            {
+                Some((
+                    LogicalSize {
+                        width: base_logical.width.max(EDIT_WINDOW_MIN_LOGICAL_WIDTH),
+                        height: base_logical.height,
+                    },
+                    current_offset.max(EDIT_HEADER_TOTAL_HEIGHT_LOGICAL),
+                ))
+            } else {
+                None
+            }
+        }
+        (true, true) => None,
+    }
+}
+
+/// 拖拽提交时先按完整窗口矩形做工作区越界保护，再扣除运行态顶部偏移反算成员锚点逻辑 Y，
+/// 避免靠近屏幕顶部/底部拖拽松手时出现锚点误钳位或跳变。
+pub fn resolve_drag_committed_placement(
+    physical_rect: PhysicalRect,
+    base_logical: LogicalSize,
+    user_scale: f64,
+    top_offset_logical: f64,
+    monitors: &[MonitorInfo],
+) -> ResolvedPlacement {
+    let clamped = ensure_rect_within_monitors(physical_rect, base_logical, user_scale, monitors);
+    let offset = normalized_top_offset(top_offset_logical);
+    if offset <= 0.0 {
+        return clamped;
+    }
+
+    let offset_px = top_offset_physical_px(offset, user_scale, clamped.dpi);
+    let anchor_logical_y = clamped
+        .monitor_id
+        .as_deref()
+        .and_then(|id| monitors.iter().find(|monitor| monitor.id == id))
+        .map(|monitor| {
+            let anchor_physical_y = clamped
+                .physical_rect
+                .y
+                .saturating_add(offset_px)
+                .clamp(monitor.work_area.top, monitor.work_area.bottom);
+            physical_to_logical(anchor_physical_y - monitor.work_area.top, clamped.dpi)
+        })
+        .unwrap_or_else(|| {
+            clamped
+                .logical_y
+                .saturating_add(physical_to_logical(offset_px, clamped.dpi))
+        });
+
+    ResolvedPlacement {
+        logical_y: anchor_logical_y,
+        ..clamped
+    }
 }
 
 pub fn work_area_logical_height_for(
