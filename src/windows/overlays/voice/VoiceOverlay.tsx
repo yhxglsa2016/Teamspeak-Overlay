@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { WebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { OverlayAlign } from "../../../types/config";
 import {
   OVERLAY_STATE_EVENT,
@@ -16,6 +16,7 @@ import { ActivityFeed } from "./components/ActivityFeed";
 import { OverflowBadge } from "./components/OverflowBadge";
 import { VoiceCapsule } from "./components/VoiceCapsule";
 import { tauriVoiceTransport } from "./voiceTransport";
+import { recordCommittedTalk } from "./voicePerf";
 import {
   DEFAULT_VOICE_OVERLAY_SETTINGS,
   VoiceOverlayController,
@@ -133,6 +134,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
   const align: OverlayAlign = alignRight ? "right" : "left";
   const scale = clampScale(voiceState?.scale ?? 1);
   const paused = voiceState ? !voiceState.actuallyVisible : true;
+  useLayoutEffect(() => recordCommittedTalk(viewState, !paused), [viewState, paused]);
 
   const slots = viewState?.slots ?? [];
   const hasLiveMembers = slots.length > 0;

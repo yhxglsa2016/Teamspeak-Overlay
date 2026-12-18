@@ -5,6 +5,7 @@ import type {
   VoiceDeltaEvent,
   VoiceSnapshot,
 } from "../../../types/voice";
+import { tagTalkFrame, type MeasuredDelta } from "./voicePerf";
 
 export interface VoiceSyncState {
   snapshot: VoiceSnapshot | null;
@@ -41,21 +42,22 @@ function installSnapshot(
   return { snapshot, sequence, activities: keepActivity ? state.activities : [] };
 }
 
-export function receiveDelta(state: VoiceSyncState, delta: VoiceDeltaEvent): VoiceSyncState | null {
+export function receiveDelta(state: VoiceSyncState, delta: MeasuredDelta): VoiceSyncState | null {
   if (!state.snapshot) return null;
   const version = compareVersion(delta, state.snapshot);
   if (version < 0 || (version === 0 && delta.sequence <= state.sequence)) return state;
   if (version > 0 || delta.sequence !== state.sequence + 1) return null;
 
-  const members = state.snapshot.members;
+  const snapshot = {
+    ...state.snapshot,
+    updatedAtMs: delta.timestampMs,
+    members: applyMemberDelta(state.snapshot.members, delta),
+  };
+  if (delta.perfFrame) tagTalkFrame(snapshot, state.snapshot, delta);
   return {
     ...state,
     sequence: delta.sequence,
-    snapshot: {
-      ...state.snapshot,
-      updatedAtMs: delta.timestampMs,
-      members: applyMemberDelta(members, delta),
-    },
+    snapshot,
   };
 }
 

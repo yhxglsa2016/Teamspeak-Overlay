@@ -20,6 +20,7 @@ fn main() -> tauri_build::Result<()> {
             "set_hotkey_recording",
             "get_voice_snapshot",
             "get_source_status",
+            "record_perf_frame",
             "get_mock_state",
             "start_mock_preset",
             "run_mock_script",

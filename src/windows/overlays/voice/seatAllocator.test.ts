@@ -88,6 +88,32 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it("120 人轮流发言时保留其他行位，并在单帧预算内完成席位分配", () => {
+  const roster = makeTeam(120);
+  let previous = run(roster, 8, 0);
+  const timings: number[] = [];
+  for (let round = 0; round < 400; round++) {
+    const nowMs = round * 2000 + 2000;
+    const talker = roster[(round + 8) % roster.length];
+    const members = replaceMember(roster, talker.id, { talkStatus: "talking", talkStartedAtMs: nowMs });
+    const start = performance.now();
+    const result = run(members, 8, nowMs, previous.nextState);
+    timings.push(performance.now() - start);
+    expect(result.slots).toHaveLength(8);
+    expect(result.hiddenCount).toBe(112);
+    expect(result.hiddenTalkingCount).toBe(0);
+    expect(visualStatusOf(result, talker.id)).toBe("talking");
+    for (const seat of result.slots) {
+      const original = previous.slots.find(({ member }) => member.id === seat.member.id);
+      if (original) expect(seat.slotIndex).toBe(original.slotIndex);
+    }
+    previous = result;
+  }
+  const p95 = timings.sort((a, b) => a - b)[Math.ceil(timings.length * 0.95) - 1];
+  console.info(`120 人席位分配 P95 ${p95.toFixed(3)} ms（${timings.length} 次）`);
+  expect(p95).toBeLessThan(16);
+});
+
 describe("seatAllocator 常量与边界", () => {
   it("导出约定的时间常量", () => {
     expect(TALK_END_VISUAL_HOLD_MS).toBe(250);

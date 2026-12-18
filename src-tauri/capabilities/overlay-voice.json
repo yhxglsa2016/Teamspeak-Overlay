@@ -9,6 +9,7 @@
     "allow-lock-voice-overlay",
     "allow-set-voice-overlay-content-size",
     "allow-save-voice-overlay-position",
-    "allow-get-voice-snapshot"
+    "allow-get-voice-snapshot",
+    "allow-record-perf-frame"
   ]
 }

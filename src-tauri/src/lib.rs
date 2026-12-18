@@ -168,6 +168,7 @@ pub enum StartupError {
 
 pub fn run() -> Result<(), StartupError> {
     logging::initialize()?;
+    voice::perf::initialize();
     let invoke: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
         commands::overlay::overlay_ready,
         commands::overlay::overlay_status,
@@ -188,6 +189,7 @@ pub fn run() -> Result<(), StartupError> {
         system::set_hotkey_recording,
         commands::voice::get_voice_snapshot,
         commands::voice::get_source_status,
+        voice::perf::record_perf_frame,
         commands::mock::get_mock_state,
         commands::mock::start_mock_preset,
         commands::mock::run_mock_script,
@@ -531,7 +533,8 @@ mod tests {
                 "allow-lock-voice-overlay",
                 "allow-set-voice-overlay-content-size",
                 "allow-save-voice-overlay-position",
-                "allow-get-voice-snapshot"
+                "allow-get-voice-snapshot",
+                "allow-record-perf-frame"
             ])
         );
     }

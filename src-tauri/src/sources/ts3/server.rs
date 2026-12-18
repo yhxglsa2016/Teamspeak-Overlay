@@ -20,7 +20,7 @@ use tokio::{
     time::Instant,
 };
 
-use crate::security::BridgeSecret;
+use crate::{security::BridgeSecret, voice::perf::Receipt};
 
 use super::{
     auth::auth_err,
@@ -375,6 +375,7 @@ async fn handle_connection(
                 match read_result {
                     Ok(0) => break,
                     Ok(bytes_read) => {
+                        let receipt = Receipt::capture();
                         let messages = match decoder.feed(&read_buffer[..bytes_read]) {
                             Ok(messages) => messages,
                             Err(error) => {
@@ -386,11 +387,20 @@ async fn handle_connection(
                             }
                         };
                         for message in messages {
-                            if !deliver_outcome(&mut stream, &sink, session.expire_chunks()).await {
+                            if !deliver_outcome(&mut stream, &sink, session.expire_chunks(), None).await {
                                 break 'connection;
                             }
                             let was_authenticated = session.is_authenticated();
-                            if !deliver_outcome(&mut stream, &sink, session.handle_message(message)).await {
+                            let sample = receipt.and_then(|receipt| {
+                                let seq = match &message {
+                                    Message::Snapshot(frame) => frame.header.seq,
+                                    Message::SnapshotChunk(frame) => frame.header.seq,
+                                    Message::Delta(frame) => frame.header.seq,
+                                    _ => return None,
+                                };
+                                Some((receipt, seq))
+                            });
+                            if !deliver_outcome(&mut stream, &sink, session.handle_message(message), sample).await {
                                 break 'connection;
                             }
                             if session.is_authenticated() {
@@ -426,7 +436,7 @@ async fn handle_connection(
                         tracing::info!("TS3 Bridge 插件长时间无数据帧，主动断开连接");
                         break;
                     }
-                    if !deliver_outcome(&mut stream, &sink, session.expire_chunks()).await {
+                    if !deliver_outcome(&mut stream, &sink, session.expire_chunks(), None).await {
                         break;
                     }
                     if now >= next_ping {
@@ -456,6 +466,7 @@ async fn deliver_outcome(
     stream: &mut TcpStream,
     sink: &EventSink,
     outcome: SessionOutcome,
+    sample: Option<(Receipt, u64)>,
 ) -> bool {
     for response in outcome.responses {
         if let Err(error) = write_message(stream, &response).await {
@@ -464,7 +475,11 @@ async fn deliver_outcome(
         }
     }
     for event in outcome.events {
-        sink(event);
+        if let Some((receipt, seq)) = sample {
+            receipt.observe(seq, || sink(event));
+        } else {
+            sink(event);
+        }
     }
     !outcome.close
 }
@@ -1140,6 +1155,87 @@ mod tests {
             })
             .expect("应收到重组后的快照");
         assert_eq!(snapshot, payload);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn large_snapshot_reassembles_before_burst_deltas() {
+        let (server, addr, events) = spawn_default_server();
+        let mut client = TestClient::connect(addr).await;
+        let auth = client.authenticate(&TEST_TOKEN, "1.0.0").await;
+        let mut payload = sample_payload("large");
+        let template = payload.members[0].clone();
+        payload.members = (1..=120)
+            .map(|client_id| SnapshotMember {
+                client_id,
+                nickname: format!("Perf {client_id} {}", "压测".repeat(92)),
+                is_self: client_id == 1,
+                ..template.clone()
+            })
+            .collect();
+        payload.self_client_id = 1;
+        let text = encode_snapshot_payload(&payload);
+        assert!(text.len() > 65536);
+
+        let chars: Vec<_> = text.chars().collect();
+        let mut wire = String::new();
+        let mut seq = 0;
+        let mut append = |message| {
+            wire.push_str(&encode_message(&message));
+            wire.push('\n');
+        };
+        for (index, part) in chars.chunks(8192).enumerate() {
+            seq += 1;
+            append(Message::SnapshotChunk(SnapshotChunk {
+                header: DataFrameHeader {
+                    bridge_session_id: auth.bridge_session_id.clone(),
+                    voice_session_id: 7,
+                    seq,
+                },
+                chunk_index: index as u32,
+                total_chunks: chars.len().div_ceil(8192) as u32,
+                data: part.iter().collect(),
+            }));
+        }
+        let expected: Vec<_> = (1..=320).map(|index| 1 + index % 120).collect();
+        for &client_id in &expected {
+            seq += 1;
+            append(delta_message(&auth.bridge_session_id, 7, seq, client_id));
+        }
+        let start = Instant::now();
+        client.write_raw(wire.as_bytes()).await.unwrap();
+        let current = wait_for_events(&events, |events| {
+            events
+                .iter()
+                .filter(|event| matches!(event, BridgeEvent::Delta { .. }))
+                .count()
+                >= expected.len()
+        })
+        .await;
+        let data: Vec<_> = current
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    BridgeEvent::Snapshot { .. } | BridgeEvent::Delta { .. }
+                )
+            })
+            .collect();
+        assert!(
+            matches!(data[0], BridgeEvent::Snapshot { payload: rebuilt, .. } if *rebuilt == payload)
+        );
+        let actual: Vec<_> = data[1..]
+            .iter()
+            .map(|event| match event {
+                BridgeEvent::Delta { payload, .. } => payload.client_id,
+                _ => panic!("增量之前只应收到一个快照"),
+            })
+            .collect();
+        assert_eq!(actual, expected);
+        eprintln!(
+            "120 人快照和 320 条增量发布耗时 {:.3} ms",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
         server.shutdown().await;
     }
 

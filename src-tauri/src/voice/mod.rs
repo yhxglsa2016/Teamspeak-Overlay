@@ -1,4 +1,5 @@
 pub mod events;
+pub(crate) mod perf;
 
 use std::sync::Mutex;
 
