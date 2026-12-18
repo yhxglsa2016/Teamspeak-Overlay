@@ -250,7 +250,8 @@ export interface ChannelActivityEvent {
   - 初始快照中 `away` / `isRecording` / `prioritySpeaker` 若缺失，默认视为 `false`；增量事件中**字段缺失表示保持原值**，只有明确的 `false` / `0` 才覆盖已有布尔状态。
   - 缺失 `clientId` 的 `clientSelfPropertyUpdated` 自动绑定到当前连接的 `selfClientId`。
   - 未知 ID / 非法枚举不得凭空创建成员；频道外耳语（非当前频道成员发来）不得把对方写入当前频道成员列表。
-  - 不假设 `connectStatusChanged` 必然等同于用户切换服务器 Tab，按 M0 实测样本实现当前连接跟踪。
+  - 归档脱敏样本中 `auth.connections[].status` 可能被脱敏为 `[REDACTED]`、未列入白名单的事件类型可能被遮蔽为 `[REDACTED]`：解析器须无副作用忽略未知/被遮蔽事件；当 `currentConnectionId === 0` 且连接 `status` 无法解析时，以携带 `clientId` / `clientInfos` 快照数据的活跃连接作为回退候选（真实客户端仍以 `status === 4` 为主判定）。
+  - 当前连接跟踪与静默重置规则：初始以 `auth.currentConnectionId` 为准（为 `0` 时按上条回退）；多服务器并发时各 `connectionId` 状态独立缓存，非当前连接的后台更新不产生活跃会话事件；非当前连接完成就绪同步时切换为当前连接；当前连接收到 `connectStatusChanged status === 0` 断开时回退至其余就绪连接；若出现显式 `currentConnectionIdChanged` / `currentConnectionChanged` / `activeConnectionChanged` 事件则按其切换。连接切换、重连重置、自己切换频道与 `Synchronizing` 阶段均通过重置/完整快照静默处理，不生成成员进出动态事件；仅在当前连接 `Ready` 状态下他人的真实进出频道生成动态。
 
 ---
 
@@ -518,3 +519,4 @@ export interface ChannelActivityEvent {
 | 2026-12-18 | G1 实机 UI 修复同步：§4.2 与 §5.3 统一编辑态顶部拖拽条（`30px`）与向上展开动态条的运行态 `topOffsetLogical` 锚点偏移语义，消除锁/解锁跳变与拖拽底边误钳位，并支持未锁定编辑态实时渲染动态条；修正 §6.1 笔误（“最新媒体/显隐状态”→“最新位置/显隐状态”）。 |
 | 2026-12-18 | G1 实机零跳动升级：§4.2 与 §5.3 将向上展开动态条升级为固定 `76px` 透明槽位（底对齐堆叠、按最大 3 条高度稳定判向、编辑态位于虚线框外且 Win32 命中区同步偏移），增减成员与动态条进出时 HWND 顶部坐标零变化，彻底消除跨进程异步重绘导致的成员列表上下抖动。 |
 | 2026-12-18 | M2-T1 同步：§3.3 补充 TS6 DPAPI 密钥文件路径与原子替换、认证响应 `apiKey` 转发前移除、`Authenticated` 与 `Synchronizing → Ready` 分离、`Repair` 清钥重新配对、异常断连/超时进入 `Rejected`、连接/认证超时默认值及可注入抖动约定。 |
+| 2026-12-18 | M2-T2 同步：§3.3 补充归档脱敏样本 `connections[].status` 被遮蔽时的活跃快照回退容错、未知/遮蔽事件忽略规则，以及多连接并发当前连接跟踪、就绪切换、断线回退与静默重置/仅 Ready 生成进出动态的会话状态机约定。 |
