@@ -61,7 +61,7 @@ set_target_properties(ts_overlay_bridge PROPERTIES
     MSVC_RUNTIME_LIBRARY MultiThreaded
     OUTPUT_NAME ts_overlay_bridge_win64
 )
-target_compile_options(ts_overlay_bridge PRIVATE /W4 /EHsc)
+target_compile_options(ts_overlay_bridge PRIVATE /W4 /EHsc /utf-8)
 target_compile_definitions(ts_overlay_bridge PRIVATE WIN32_LEAN_AND_MEAN)
 target_include_directories(ts_overlay_bridge SYSTEM PRIVATE "${ts3_sdk_root}/include")
 

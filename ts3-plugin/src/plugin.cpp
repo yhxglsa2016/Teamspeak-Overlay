@@ -3,8 +3,8 @@
 namespace {
 constexpr auto pluginName = "TeamSpeak Overlay Bridge";
 constexpr auto pluginVersion = "1.0.0";
-constexpr auto pluginAuthor = "TeamSpeak Overlay";
-constexpr auto pluginDescription = "Verifies the TeamSpeak 3 plugin lifecycle for TeamSpeak Overlay.";
+constexpr auto pluginAuthor = "yhxglsa2016";
+constexpr auto pluginDescription = "TeamSpeak Overlay 语音悬浮窗桥接插件（M0 生命周期验证版）";
 constexpr int pluginApiVersion = 26;
 
 decltype(TS3Functions::logMessage) logMessage = nullptr;
