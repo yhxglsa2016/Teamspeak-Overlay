@@ -8,7 +8,7 @@ use std::{
     env, fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{compiler_fence, AtomicU64, Ordering},
 };
 
 use thiserror::Error;
@@ -40,10 +40,99 @@ pub enum SecurityError {
     },
 }
 
+/// Reliably zero sensitive bytes using volatile writes so the compiler cannot elide
+/// clearing before buffer deallocation.
+pub(crate) fn secure_zero_slice(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned, uniquely borrowed mutable reference inside
+        // the live slice `bytes`.
+        unsafe {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+struct ZeroizingBuffer(Vec<u8>);
+
+impl ZeroizingBuffer {
+    fn from_slice(bytes: &[u8]) -> Self {
+        Self(bytes.to_vec())
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.0.as_mut_ptr()
+    }
+}
+
+impl Drop for ZeroizingBuffer {
+    fn drop(&mut self) {
+        secure_zero_slice(&mut self.0);
+    }
+}
+
+/// RAII guard for a Windows DPAPI output `CRYPT_INTEGER_BLOB` allocated via `LocalAlloc`.
+/// Guarantees deterministic `LocalFree` on drop and optional volatile zeroing of plaintext
+/// buffers before freeing.
+#[cfg(windows)]
+pub(crate) struct DpapiBlobGuard {
+    blob: windows_sys::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB,
+    zero_on_drop: bool,
+}
+
+#[cfg(windows)]
+impl DpapiBlobGuard {
+    pub(crate) fn new(zero_on_drop: bool) -> Self {
+        Self {
+            blob: windows_sys::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB::default(),
+            zero_on_drop,
+        }
+    }
+
+    fn as_mut_ptr(
+        &mut self,
+    ) -> *mut windows_sys::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB {
+        &mut self.blob
+    }
+
+    fn as_slice(&self) -> Option<&[u8]> {
+        if self.blob.pbData.is_null() || self.blob.cbData == 0 {
+            return None;
+        }
+        // SAFETY: `CryptProtectData` / `CryptUnprotectData` populated `pbData` with a
+        // valid, readable `LocalAlloc` buffer of `cbData` bytes that remains owned by this
+        // guard until `LocalFree` runs in `Drop`.
+        Some(unsafe { std::slice::from_raw_parts(self.blob.pbData, self.blob.cbData as usize) })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DpapiBlobGuard {
+    fn drop(&mut self) {
+        if !self.blob.pbData.is_null() {
+            if self.zero_on_drop && self.blob.cbData > 0 {
+                // SAFETY: `pbData` points to a non-null writable `LocalAlloc` buffer of
+                // `cbData` bytes exclusively owned by this guard; zeroing completes before
+                // `LocalFree` releases the allocation.
+                let plaintext = unsafe {
+                    std::slice::from_raw_parts_mut(self.blob.pbData, self.blob.cbData as usize)
+                };
+                secure_zero_slice(plaintext);
+            }
+            // SAFETY: `pbData` was allocated by Windows DPAPI (`LocalAlloc`), has not been
+            // freed yet, and is cleared to null immediately afterward to prevent double-free.
+            unsafe {
+                windows_sys::Win32::Foundation::LocalFree(self.blob.pbData.cast());
+            }
+            self.blob.pbData = std::ptr::null_mut();
+            self.blob.cbData = 0;
+        }
+    }
+}
+
 /// Protect bytes with Windows DPAPI in the CurrentUser scope.
 #[cfg(windows)]
 pub fn protect_bytes(plaintext: &[u8]) -> Result<Vec<u8>, SecurityError> {
-    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
         CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
@@ -52,13 +141,15 @@ pub fn protect_bytes(plaintext: &[u8]) -> Result<Vec<u8>, SecurityError> {
         return Err(SecurityError::InvalidSecret);
     }
     let length = u32::try_from(plaintext.len()).map_err(|_| SecurityError::InvalidSecret)?;
-    let mut input_bytes = plaintext.to_vec();
+    let mut input_bytes = ZeroizingBuffer::from_slice(plaintext);
     let input = CRYPT_INTEGER_BLOB {
         cbData: length,
         pbData: input_bytes.as_mut_ptr(),
     };
-    let mut output = CRYPT_INTEGER_BLOB::default();
-    // All pointers remain valid for the duration of the synchronous DPAPI call.
+    let mut output_guard = DpapiBlobGuard::new(false);
+    // SAFETY: `input.pbData` points to `length` readable bytes inside `input_bytes`, which
+    // outlives this synchronous FFI call; `output_guard.as_mut_ptr()` points to a valid
+    // initialized `CRYPT_INTEGER_BLOB` whose allocated `pbData` is freed in `Drop`.
     let ok = unsafe {
         CryptProtectData(
             &input,
@@ -67,31 +158,22 @@ pub fn protect_bytes(plaintext: &[u8]) -> Result<Vec<u8>, SecurityError> {
             std::ptr::null(),
             std::ptr::null(),
             CRYPTPROTECT_UI_FORBIDDEN,
-            &mut output,
+            output_guard.as_mut_ptr(),
         )
     };
 
-    let result = if ok == 0 || output.pbData.is_null() || output.cbData == 0 {
-        Err(SecurityError::ProtectFailed)
-    } else {
-        let bytes =
-            unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
-        Ok(bytes)
-    };
-
-    if !output.pbData.is_null() {
-        unsafe {
-            LocalFree(output.pbData.cast());
-        }
+    if ok == 0 {
+        return Err(SecurityError::ProtectFailed);
     }
-    input_bytes.fill(0);
-    result
+    output_guard
+        .as_slice()
+        .map(|bytes| bytes.to_vec())
+        .ok_or(SecurityError::ProtectFailed)
 }
 
 /// Decrypt bytes protected by Windows DPAPI in the CurrentUser scope.
 #[cfg(windows)]
 pub fn unprotect_bytes(ciphertext: &[u8]) -> Result<Vec<u8>, SecurityError> {
-    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
         CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
@@ -100,13 +182,16 @@ pub fn unprotect_bytes(ciphertext: &[u8]) -> Result<Vec<u8>, SecurityError> {
         return Err(SecurityError::UnprotectFailed);
     }
     let length = u32::try_from(ciphertext.len()).map_err(|_| SecurityError::UnprotectFailed)?;
-    let mut input_bytes = ciphertext.to_vec();
+    let mut input_bytes = ZeroizingBuffer::from_slice(ciphertext);
     let input = CRYPT_INTEGER_BLOB {
         cbData: length,
         pbData: input_bytes.as_mut_ptr(),
     };
-    let mut output = CRYPT_INTEGER_BLOB::default();
-    // All pointers remain valid for the duration of the synchronous DPAPI call.
+    let mut output_guard = DpapiBlobGuard::new(true);
+    // SAFETY: `input.pbData` points to `length` readable bytes inside `input_bytes`, which
+    // outlives this synchronous FFI call; `output_guard.as_mut_ptr()` points to a valid
+    // initialized `CRYPT_INTEGER_BLOB` whose plaintext `pbData` is volatile-zeroed and
+    // freed via `LocalFree` when `output_guard` drops.
     let ok = unsafe {
         CryptUnprotectData(
             &input,
@@ -115,23 +200,17 @@ pub fn unprotect_bytes(ciphertext: &[u8]) -> Result<Vec<u8>, SecurityError> {
             std::ptr::null(),
             std::ptr::null(),
             CRYPTPROTECT_UI_FORBIDDEN,
-            &mut output,
+            output_guard.as_mut_ptr(),
         )
     };
 
-    let result = if ok == 0 || output.pbData.is_null() || output.cbData == 0 {
-        Err(SecurityError::UnprotectFailed)
-    } else {
-        Ok(unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec())
-    };
-
-    if !output.pbData.is_null() {
-        unsafe {
-            LocalFree(output.pbData.cast());
-        }
+    if ok == 0 {
+        return Err(SecurityError::UnprotectFailed);
     }
-    input_bytes.fill(0);
-    result
+    output_guard
+        .as_slice()
+        .map(|bytes| bytes.to_vec())
+        .ok_or(SecurityError::UnprotectFailed)
 }
 
 #[cfg(not(windows))]
@@ -179,9 +258,14 @@ impl Ts6ApiKeyStore {
             Ok(bytes) => {
                 let plaintext =
                     unprotect_bytes(&bytes).map_err(|_| SecurityError::CorruptSecret)?;
-                String::from_utf8(plaintext)
-                    .map(Some)
-                    .map_err(|_| SecurityError::CorruptSecret)
+                match String::from_utf8(plaintext) {
+                    Ok(secret) => Ok(Some(secret)),
+                    Err(error) => {
+                        let mut raw = error.into_bytes();
+                        secure_zero_slice(&mut raw);
+                        Err(SecurityError::CorruptSecret)
+                    }
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(source) => Err(SecurityError::Io {
@@ -291,7 +375,8 @@ fn replace(source: &Path, target: &Path) -> io::Result<()> {
 
     let source = wide(source)?;
     let target = wide(target)?;
-    // Both buffers are null-terminated and remain alive through this same-directory move.
+    // SAFETY: Both `source` and `target` are valid null-terminated UTF-16 buffers with no
+    // interior NULs and remain alive for the entire synchronous `MoveFileExW` call.
     let moved = unsafe {
         MoveFileExW(
             source.as_ptr(),

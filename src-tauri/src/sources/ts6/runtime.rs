@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicU16, Ordering},
         Arc, Mutex,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use thiserror::Error;
@@ -31,9 +31,12 @@ use crate::{
 };
 
 use super::{
-    auth::{AuthStatus, Ts6AuthClient, Ts6AuthConfig},
+    auth::{AuthStatus, Ts6AuthClient, Ts6AuthConfig, Ts6AuthEvent, Ts6Frame},
     session::{SessionOutput, Ts6Session},
 };
+
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const RUNTIME_ABORT_JOIN_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Error)]
 pub enum Ts6RuntimeError {
@@ -111,15 +114,22 @@ impl Ts6Runtime {
             .map_err(|_| Ts6RuntimeError::Unavailable)
     }
 
-    /// 优雅停止认证与协议任务，等待后台任务完全退出后返回。
+    /// 优雅停止认证与协议任务，带总体有界超时保护，绝不永久阻塞调用线程。
     pub async fn shutdown(&self) {
         let _ = self.commands.send(RuntimeCommand::Stop);
         let join = match self.join.lock() {
             Ok(mut guard) => guard.take(),
             Err(poisoned) => poisoned.into_inner().take(),
         };
-        if let Some(join) = join {
-            let _ = join.await;
+        if let Some(mut join) = join {
+            if tokio::time::timeout(RUNTIME_SHUTDOWN_TIMEOUT, &mut join)
+                .await
+                .is_err()
+            {
+                tracing::warn!("等待 TS6 运行时优雅退出超时，强制中止后台任务");
+                join.abort();
+                let _ = tokio::time::timeout(RUNTIME_ABORT_JOIN_TIMEOUT, join).await;
+            }
         }
     }
 }
@@ -144,14 +154,31 @@ fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn is_post_auth_state(state: Ts6AuthState) -> bool {
+    matches!(
+        state,
+        Ts6AuthState::Authenticated | Ts6AuthState::Synchronizing | Ts6AuthState::Ready
+    )
+}
+
+fn is_terminal_auth_state(state: Ts6AuthState) -> bool {
+    matches!(
+        state,
+        Ts6AuthState::Disconnected | Ts6AuthState::Rejected | Ts6AuthState::Incompatible
+    )
+}
+
 struct Driver {
     coordinator: Arc<SourceCoordinator>,
     key_store: Ts6ApiKeyStore,
     config: Ts6AuthConfig,
     session: Ts6Session,
     client: Option<Ts6AuthClient>,
+    events_open: bool,
     auth_rx: Option<watch::Receiver<AuthStatus>>,
     auth_state: AuthStatus,
+    active_gen: Option<u64>,
+    min_accepted_gen: u64,
     arbiter_session_id: Option<DecimalId>,
     last_status: Option<Ts6Status>,
 }
@@ -168,8 +195,11 @@ impl Driver {
             config,
             session: Ts6Session::new(),
             client: None,
+            events_open: false,
             auth_rx: None,
             auth_state: AuthStatus::default(),
+            active_gen: None,
+            min_accepted_gen: 0,
             arbiter_session_id: None,
             last_status: None,
         }
@@ -177,15 +207,20 @@ impl Driver {
 
     fn start_client(&mut self) {
         self.client = None;
+        self.events_open = false;
         self.auth_rx = None;
+        self.active_gen = None;
+        self.min_accepted_gen = 0;
         match Ts6AuthClient::spawn(self.config.clone(), self.key_store.clone()) {
             Ok(client) => {
                 self.auth_state = client.status();
                 self.auth_rx = Some(client.subscribe_status());
+                self.events_open = true;
                 self.client = Some(client);
             }
             Err(error) => {
                 self.auth_state = AuthStatus {
+                    connection_gen: 0,
                     state: Ts6AuthState::Disconnected,
                     last_error: Some(format!("启动 TS6 适配器失败：{error}")),
                 };
@@ -195,11 +230,15 @@ impl Driver {
     }
 
     fn publish_status(&mut self) {
+        let post_auth = is_post_auth_state(self.auth_state.state) && self.active_gen.is_some();
+        let ready = post_auth && self.session.is_ready();
+        let in_server = post_auth
+            && self.session.current_connection_id().is_some()
+            && (self.session.current_channel_id().is_some() || self.session.is_ready());
         let status = Ts6Status {
             auth_state: self.auth_state.state,
-            in_server: self.session.current_connection_id().is_some()
-                && (self.session.current_channel_id().is_some() || self.session.is_ready()),
-            ready: self.session.is_ready(),
+            in_server,
+            ready,
             last_error: self.auth_state.last_error.clone(),
         };
         if !status.ready {
@@ -215,32 +254,102 @@ impl Driver {
     }
 
     fn advance_auth_sync(&mut self) {
-        let Some(client) = &self.client else {
+        let (Some(client), Some(connection_gen)) = (&self.client, self.active_gen) else {
             return;
         };
+        let auth_state = self.auth_state.state;
+        if !is_post_auth_state(auth_state) {
+            return;
+        }
         let session_ready = self.session.is_ready();
-        let auth_state = client.status().state;
         if session_ready {
             if auth_state == Ts6AuthState::Authenticated {
-                let _ = client.begin_synchronizing();
+                let _ = client.begin_synchronizing_for(connection_gen);
             }
             if matches!(
                 auth_state,
                 Ts6AuthState::Authenticated | Ts6AuthState::Synchronizing
-            ) && client.mark_sync_ready().is_err()
+            ) && client.mark_sync_ready_for(connection_gen).is_err()
             {
                 tracing::warn!("推进 TS6 频道同步就绪状态失败");
             }
         } else if matches!(
             auth_state,
             Ts6AuthState::Authenticated | Ts6AuthState::Ready
-        ) && client.begin_synchronizing().is_err()
+        ) && client.begin_synchronizing_for(connection_gen).is_err()
         {
             tracing::warn!("推进 TS6 同步中状态失败");
         }
     }
 
-    fn handle_auth_update(&mut self) {
+    fn apply_auth_status(&mut self, status: AuthStatus) {
+        if status.connection_gen > 0 && status.connection_gen < self.min_accepted_gen {
+            return;
+        }
+        if status.connection_gen == 0 && self.min_accepted_gen > 0 {
+            return;
+        }
+
+        if status.connection_gen > 0
+            && self
+                .active_gen
+                .is_some_and(|active| active != status.connection_gen)
+        {
+            self.reset_session_state();
+        }
+
+        if is_terminal_auth_state(status.state) {
+            if status.connection_gen > 0 {
+                self.min_accepted_gen = self
+                    .min_accepted_gen
+                    .max(status.connection_gen.saturating_add(1));
+            }
+            self.active_gen = None;
+            self.reset_session_state();
+            self.auth_state = status;
+        } else {
+            self.active_gen = (status.connection_gen > 0).then_some(status.connection_gen);
+            if !is_post_auth_state(status.state) {
+                self.reset_session_state();
+            }
+            self.auth_state = status;
+        }
+        self.advance_auth_sync();
+        self.publish_status();
+    }
+
+    fn drain_stale_events(&mut self) {
+        let mut newer_events = Vec::new();
+        if let Some(client) = self.client.as_mut() {
+            loop {
+                match client.events().try_recv() {
+                    Ok(event) => {
+                        let event_gen = match &event {
+                            Ts6AuthEvent::Status(status) => status.connection_gen,
+                            Ts6AuthEvent::Frame(frame) => frame.connection_gen,
+                        };
+                        if event_gen > 0 && event_gen < self.min_accepted_gen {
+                            continue;
+                        }
+                        if event_gen == 0 && self.min_accepted_gen > 0 {
+                            continue;
+                        }
+                        newer_events.push(event);
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        self.events_open = false;
+                        break;
+                    }
+                }
+            }
+        }
+        for event in newer_events {
+            self.handle_auth_event(event);
+        }
+    }
+
+    fn handle_auth_watch_update(&mut self) {
         let Some(status) = self
             .auth_rx
             .as_mut()
@@ -248,25 +357,38 @@ impl Driver {
         else {
             return;
         };
-        let previous = self.auth_state.state;
-        let next = status.state;
-        let was_post_auth = matches!(
-            previous,
-            Ts6AuthState::Authenticated | Ts6AuthState::Synchronizing | Ts6AuthState::Ready
-        );
-        let session_has_state = self.session.current_connection_id().is_some()
-            || !self.session.view(unix_ms()).members.is_empty();
-        self.auth_state = status;
-        if matches!(
-            next,
-            Ts6AuthState::Disconnected | Ts6AuthState::Rejected | Ts6AuthState::Incompatible
-        ) && (was_post_auth || session_has_state)
+        // 常规状态迁移走有序事件流；watch 兜底终态断连（含通道饱和）与跨代切换，避免乱序回退。
+        if !self.events_open
+            || is_terminal_auth_state(status.state)
+            || status.connection_gen > self.auth_state.connection_gen
         {
-            let _ = self.session.disconnect(unix_ms());
-            self.arbiter_session_id = None;
+            let terminal = is_terminal_auth_state(status.state);
+            self.apply_auth_status(status);
+            if terminal {
+                self.drain_stale_events();
+            }
         }
-        self.advance_auth_sync();
+    }
+
+    fn handle_watch_closed(&mut self) {
+        self.auth_rx = None;
+        if let Some(gen) = self.active_gen.take() {
+            self.min_accepted_gen = self.min_accepted_gen.max(gen.saturating_add(1));
+        }
+        self.reset_session_state();
+        self.auth_state = AuthStatus {
+            connection_gen: self.auth_state.connection_gen,
+            state: Ts6AuthState::Disconnected,
+            last_error: self.auth_state.last_error.clone(),
+        };
         self.publish_status();
+    }
+
+    fn handle_auth_event(&mut self, event: Ts6AuthEvent) {
+        match event {
+            Ts6AuthEvent::Status(status) => self.apply_auth_status(status),
+            Ts6AuthEvent::Frame(frame) => self.handle_frame(frame),
+        }
     }
 
     fn submit_member_delta(
@@ -299,12 +421,20 @@ impl Driver {
         }
     }
 
-    fn handle_frame(&mut self, frame: String) {
+    fn handle_frame(&mut self, frame: Ts6Frame) {
+        if frame.connection_gen == 0
+            || frame.connection_gen < self.min_accepted_gen
+            || self.active_gen != Some(frame.connection_gen)
+            || !is_post_auth_state(self.auth_state.state)
+        {
+            return;
+        }
+
         let now = unix_ms();
         let before_ready = self.session.is_ready();
         let before_connection = self.session.current_connection_id();
         let before_channel = self.session.current_channel_id();
-        let outputs = self.session.handle_json(now, &frame);
+        let outputs = self.session.handle_json(now, &frame.payload);
         let after_connection = self.session.current_connection_id();
         let after_channel = self.session.current_channel_id();
         let had_reset = outputs
@@ -389,7 +519,10 @@ impl Driver {
             return;
         }
         self.arbiter_session_id = Some(request.session_id);
-        if !self.session.is_ready() {
+        if !is_post_auth_state(self.auth_state.state)
+            || self.active_gen.is_none()
+            || !self.session.is_ready()
+        {
             return;
         }
         let now = unix_ms();
@@ -410,17 +543,22 @@ impl Driver {
 
     fn handle_repair(&mut self) {
         self.reset_session_state();
+        self.active_gen = None;
         self.auth_state = AuthStatus::default();
-        self.publish_status();
         match &self.client {
-            Some(client) => {
-                if let Err(error) = client.repair() {
+            Some(client) => match client.repair_with_barrier() {
+                Ok(barrier) => {
+                    self.min_accepted_gen = self.min_accepted_gen.max(barrier.saturating_add(1));
+                    self.publish_status();
+                    self.drain_stale_events();
+                }
+                Err(error) => {
                     tracing::warn!(%error, "发起 TS6 重新配对失败");
                     self.auth_state.last_error = Some(format!("发起重新配对失败：{error}"));
                     self.last_status = None;
                     self.publish_status();
                 }
-            }
+            },
             None => {
                 self.auth_state.last_error = Some("TS6 适配器尚未启动，无法重新配对".into());
                 self.last_status = None;
@@ -430,29 +568,29 @@ impl Driver {
     }
 
     async fn handle_set_port(&mut self, port: u16) {
-        if let Some(client) = self.client.take() {
-            client.shutdown().await;
-        }
-        self.auth_rx = None;
+        self.stop_client().await;
         self.config.port = port;
         self.reset_session_state();
         self.auth_state = AuthStatus::default();
+        self.min_accepted_gen = 0;
         self.publish_status();
         self.start_client();
     }
 
     async fn stop_client(&mut self) {
+        self.events_open = false;
+        self.auth_rx = None;
+        self.active_gen = None;
         if let Some(client) = self.client.take() {
             client.shutdown().await;
         }
-        self.auth_rx = None;
     }
 }
 
 enum Wake {
     Command(Option<RuntimeCommand>),
-    AuthStatus,
-    Frame(Option<String>),
+    AuthEvent(Option<Ts6AuthEvent>),
+    AuthWatch(Result<(), watch::error::RecvError>),
 }
 
 async fn run_supervisor(
@@ -468,20 +606,18 @@ async fn run_supervisor(
         let wake = tokio::select! {
             biased;
             command = command_rx.recv() => Wake::Command(command),
-            _ = async {
-                match driver.auth_rx.as_mut() {
-                    Some(rx) => {
-                        let _ = rx.changed().await;
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            } => Wake::AuthStatus,
-            frame = async {
+            event = async {
                 match driver.client.as_mut() {
-                    Some(client) => client.frames().recv().await,
-                    None => std::future::pending::<Option<String>>().await,
+                    Some(client) if driver.events_open => client.events().recv().await,
+                    _ => std::future::pending::<Option<Ts6AuthEvent>>().await,
                 }
-            } => Wake::Frame(frame),
+            } => Wake::AuthEvent(event),
+            changed = async {
+                match driver.auth_rx.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending::<Result<(), watch::error::RecvError>>().await,
+                }
+            } => Wake::AuthWatch(changed),
         };
 
         match wake {
@@ -499,12 +635,12 @@ async fn run_supervisor(
             Wake::Command(Some(RuntimeCommand::Resync(request))) => {
                 driver.handle_resync(request);
             }
-            Wake::AuthStatus => driver.handle_auth_update(),
-            Wake::Frame(Some(frame)) => driver.handle_frame(frame),
-            Wake::Frame(None) => {
-                // 帧通道关闭通常伴随认证连接关闭，继续等待认证状态更新或停止命令。
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            Wake::AuthEvent(Some(event)) => driver.handle_auth_event(event),
+            Wake::AuthEvent(None) => {
+                driver.events_open = false;
             }
+            Wake::AuthWatch(Ok(())) => driver.handle_auth_watch_update(),
+            Wake::AuthWatch(Err(_)) => driver.handle_watch_closed(),
         }
     }
     tracing::info!("TS6 运行时适配器已停止");
@@ -1670,5 +1806,355 @@ mod tests {
     fn runtime_error_display_is_chinese() {
         assert!(Ts6RuntimeError::InvalidPort.to_string().contains("端口"));
         assert!(Ts6RuntimeError::NoRuntime.to_string().contains("运行时"));
+    }
+
+    #[tokio::test]
+    async fn p101_disconnect_before_stale_auth_frame_never_resurrects_members() {
+        let directory = TestDirectory::new().unwrap();
+        let (store, coordinator, _recorded) =
+            setup_coordinator(DataSourceMode::Auto, PreferredSource::Ts6);
+        let key_store = Ts6ApiKeyStore::in_directory(directory.path());
+        let mut driver = Driver::new(Arc::clone(&coordinator), test_auth_config(5899), key_store);
+
+        driver.apply_auth_status(AuthStatus {
+            connection_gen: 1,
+            state: Ts6AuthState::Authenticated,
+            last_error: None,
+        });
+        // 紧接着发生断线（模拟 biased select! 先处理 watch 断线，再消费通道残留旧帧）。
+        driver.apply_auth_status(AuthStatus {
+            connection_gen: 1,
+            state: Ts6AuthState::Disconnected,
+            last_error: Some(
+                "TS6 Remote Apps 连接已断开（关闭码 1006，分类码：CONNECTION_CLOSED）".into(),
+            ),
+        });
+
+        let stale_snapshot = auth_ready_frame(
+            None,
+            1,
+            (10, "StaleSelf"),
+            (11, "StalePeer"),
+            (1, "StaleChannel"),
+        )
+        .to_string();
+        // 旧代号的状态回放与快照帧都必须被彻底丢弃。
+        driver.handle_auth_event(Ts6AuthEvent::Status(AuthStatus {
+            connection_gen: 1,
+            state: Ts6AuthState::Authenticated,
+            last_error: None,
+        }));
+        driver.handle_auth_event(Ts6AuthEvent::Frame(Ts6Frame {
+            connection_gen: 1,
+            payload: stale_snapshot,
+        }));
+
+        let status = coordinator.source_status().unwrap();
+        assert_eq!(status.ts6.auth_state, Ts6AuthState::Disconnected);
+        assert!(!status.ts6.ready);
+        assert!(!status.ts6.in_server);
+        assert_eq!(status.active_source, DataSourceKind::None);
+        assert!(store.snapshot().unwrap().members.is_empty());
+    }
+
+    #[tokio::test]
+    async fn p101_repair_drops_all_queued_frames_from_previous_generation() {
+        let directory = TestDirectory::new().unwrap();
+        let handler: ServerHandler = Arc::new(move |mut socket, _| {
+            Box::pin(async move {
+                let _ = read_json(&mut socket).await;
+                drain_until_close(&mut socket).await;
+            })
+        });
+        let server = spawn_server(handler).await.unwrap();
+        let (store, coordinator, _recorded) =
+            setup_coordinator(DataSourceMode::Auto, PreferredSource::Ts6);
+        let key_store = Ts6ApiKeyStore::in_directory(directory.path());
+        let mut driver = Driver::new(
+            Arc::clone(&coordinator),
+            test_auth_config(server.port),
+            key_store,
+        );
+        driver.start_client();
+
+        // 先让第 1 代进入就绪并写入旧成员。
+        driver.apply_auth_status(AuthStatus {
+            connection_gen: 1,
+            state: Ts6AuthState::Authenticated,
+            last_error: None,
+        });
+        driver.handle_frame(Ts6Frame {
+            connection_gen: 1,
+            payload: auth_ready_frame(None, 1, (10, "OldSelf"), (11, "OldPeer"), (1, "OldChannel"))
+                .to_string(),
+        });
+        assert!(coordinator.source_status().unwrap().ts6.ready);
+
+        // 触发 repair：设置代号屏障并清空旧会话。
+        driver.handle_repair();
+        assert!(!coordinator.source_status().unwrap().ts6.ready);
+        assert!(driver.min_accepted_gen >= 2);
+
+        // 旧连接（gen=1）积压的状态与业务帧到达时必须 100% 丢弃。
+        driver.handle_auth_event(Ts6AuthEvent::Status(AuthStatus {
+            connection_gen: 1,
+            state: Ts6AuthState::Ready,
+            last_error: None,
+        }));
+        driver.handle_auth_event(Ts6AuthEvent::Frame(Ts6Frame {
+            connection_gen: 1,
+            payload: auth_ready_frame(None, 1, (10, "OldSelf"), (11, "OldPeer"), (1, "OldChannel"))
+                .to_string(),
+        }));
+        driver.handle_auth_event(Ts6AuthEvent::Frame(Ts6Frame {
+            connection_gen: 1,
+            payload: json!({
+                "type": "talkStatusChanged",
+                "payload": {"connectionId": 1, "clientId": 11, "status": 1, "isWhisper": false}
+            })
+            .to_string(),
+        }));
+
+        let status = coordinator.source_status().unwrap();
+        assert_eq!(status.ts6.auth_state, Ts6AuthState::Disconnected);
+        assert!(!status.ts6.ready);
+        assert_eq!(status.active_source, DataSourceKind::None);
+        assert!(store.snapshot().unwrap().members.is_empty());
+
+        // 新代号连接到达后可正常恢复。
+        let new_gen = driver.min_accepted_gen;
+        driver.apply_auth_status(AuthStatus {
+            connection_gen: new_gen,
+            state: Ts6AuthState::Authenticated,
+            last_error: None,
+        });
+        driver.handle_frame(Ts6Frame {
+            connection_gen: new_gen,
+            payload: auth_ready_frame(None, 2, (20, "NewSelf"), (21, "NewPeer"), (2, "NewChannel"))
+                .to_string(),
+        });
+        let status = coordinator.source_status().unwrap();
+        assert!(status.ts6.ready);
+        assert_eq!(status.active_source, DataSourceKind::Ts6);
+
+        driver.stop_client().await;
+    }
+
+    #[tokio::test]
+    async fn p204_watch_channel_close_clears_receiver_and_resets_ready_state() {
+        let directory = TestDirectory::new().unwrap();
+        let (_store, coordinator, _recorded) =
+            setup_coordinator(DataSourceMode::Auto, PreferredSource::Ts6);
+        let key_store = Ts6ApiKeyStore::in_directory(directory.path());
+        let mut driver = Driver::new(Arc::clone(&coordinator), test_auth_config(5899), key_store);
+        let (tx, rx) = watch::channel(AuthStatus::default());
+        driver.auth_rx = Some(rx);
+        drop(tx);
+
+        driver.apply_auth_status(AuthStatus {
+            connection_gen: 1,
+            state: Ts6AuthState::Authenticated,
+            last_error: None,
+        });
+        driver.handle_frame(Ts6Frame {
+            connection_gen: 1,
+            payload: auth_ready_frame(None, 1, (10, "Self"), (11, "Peer"), (1, "Lobby"))
+                .to_string(),
+        });
+        assert!(coordinator.source_status().unwrap().ts6.ready);
+
+        driver.handle_watch_closed();
+        assert!(driver.auth_rx.is_none());
+        assert!(driver.active_gen.is_none());
+        let status = coordinator.source_status().unwrap();
+        assert_eq!(status.ts6.auth_state, Ts6AuthState::Disconnected);
+        assert!(!status.ts6.ready);
+        assert!(!status.ts6.in_server);
+    }
+
+    #[tokio::test]
+    async fn saturated_queue_shutdown_repair_and_set_port_never_deadlock() {
+        let directory = TestDirectory::new().unwrap();
+        let flooded = Arc::new(Notify::new());
+        let flooded_a = Arc::clone(&flooded);
+        let handler_a: ServerHandler = Arc::new(move |mut socket, _| {
+            let flooded_a = Arc::clone(&flooded_a);
+            Box::pin(async move {
+                let _ = read_json(&mut socket).await;
+                send_frame(
+                    &mut socket,
+                    auth_ready_frame(Some("sat-a"), 1, (10, "SelfA"), (11, "PeerA"), (1, "A")),
+                )
+                .await;
+                for seq in 0..128u32 {
+                    let frame = json!({
+                        "type": "talkStatusChanged",
+                        "payload": {"connectionId": 1, "clientId": 11, "status": seq % 2, "isWhisper": false}
+                    });
+                    if socket
+                        .send(Message::Text(frame.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if seq == 96 {
+                        flooded_a.notify_one();
+                    }
+                }
+                flooded_a.notify_one();
+                drain_until_close(&mut socket).await;
+            })
+        });
+        let handler_b: ServerHandler = Arc::new(move |mut socket, _| {
+            Box::pin(async move {
+                let _ = read_json(&mut socket).await;
+                send_frame(
+                    &mut socket,
+                    auth_ready_frame(Some("sat-b"), 2, (20, "SelfB"), (21, "PeerB"), (2, "B")),
+                )
+                .await;
+                for seq in 0..128u32 {
+                    let frame = json!({
+                        "type": "talkStatusChanged",
+                        "payload": {"connectionId": 2, "clientId": 21, "status": seq % 2, "isWhisper": false}
+                    });
+                    if socket
+                        .send(Message::Text(frame.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                drain_until_close(&mut socket).await;
+            })
+        });
+        let server_a = spawn_server(handler_a).await.unwrap();
+        let server_b = spawn_server(handler_b).await.unwrap();
+        let (store, coordinator, _recorded) =
+            setup_coordinator(DataSourceMode::Auto, PreferredSource::Ts6);
+        let (runtime, _key_store) = spawn_runtime(&coordinator, server_a.port, &directory);
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), flooded.notified()).await;
+
+        let repair_started = StdInstant::now();
+        runtime.repair().unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), flooded.notified()).await;
+        assert!(repair_started.elapsed() < Duration::from_secs(1));
+
+        let switch_started = StdInstant::now();
+        runtime.set_port(server_b.port).unwrap();
+        wait_until(
+            || {
+                store.snapshot().is_ok_and(|snap| {
+                    snap.source == DataSourceKind::Ts6 && snap.connection_id == Some(DecimalId(2))
+                })
+            },
+            "饱和流下切端口至 B 并就绪",
+        )
+        .await;
+        assert!(switch_started.elapsed() < Duration::from_secs(2));
+
+        let shutdown_started = StdInstant::now();
+        tokio::time::timeout(Duration::from_secs(1), runtime.shutdown())
+            .await
+            .expect("饱和流下 shutdown 不得死锁");
+        assert!(shutdown_started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn hanging_tcp_handshake_shutdown_exits_within_bound() {
+        let directory = TestDirectory::new().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(Notify::new());
+        let accepted_server = Arc::clone(&accepted);
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            accepted_server.notify_one();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let (_store, coordinator, _recorded) =
+            setup_coordinator(DataSourceMode::Auto, PreferredSource::Ts6);
+        let key_store = Ts6ApiKeyStore::in_directory(directory.path());
+        let mut config = test_auth_config(port);
+        config.connect_timeout = Duration::from_secs(10);
+        let runtime = Ts6Runtime::spawn(Arc::clone(&coordinator), config, key_store).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), accepted.notified())
+            .await
+            .expect("应已建立 TCP 连接并停在握手阶段");
+
+        let started = StdInstant::now();
+        tokio::time::timeout(Duration::from_secs(1), runtime.shutdown())
+            .await
+            .expect("握手挂起时 shutdown 应在 1s 内干净退出");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mock_random_thread_and_ts6_shutdown_together_without_deadlock() {
+        let directory = TestDirectory::new().unwrap();
+        let handler: ServerHandler = Arc::new(move |mut socket, _| {
+            Box::pin(async move {
+                let _ = read_json(&mut socket).await;
+                send_frame(
+                    &mut socket,
+                    auth_ready_frame(
+                        Some("both-key"),
+                        1,
+                        (10, "Self"),
+                        (11, "Alice"),
+                        (1, "Lobby"),
+                    ),
+                )
+                .await;
+                drain_until_close(&mut socket).await;
+            })
+        });
+        let server = spawn_server(handler).await.unwrap();
+        let (store, coordinator, _recorded) =
+            setup_coordinator(DataSourceMode::Auto, PreferredSource::Ts6);
+        let (runtime, _key_store) = spawn_runtime(&coordinator, server.port, &directory);
+        let engine = MockEngine::with_coordinator(Arc::clone(&coordinator));
+
+        wait_until(
+            || {
+                store
+                    .snapshot()
+                    .is_ok_and(|snap| snap.source == DataSourceKind::Ts6)
+            },
+            "TS6 就绪",
+        )
+        .await;
+
+        let random_state = engine.start_random(Some(42)).unwrap();
+        assert!(random_state.enabled);
+        assert!(random_state.random_running);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let started = StdInstant::now();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::stop_background_services(Some(&runtime), Some(&engine)),
+        )
+        .await
+        .expect("TS6 与 Mock 随机线程并发退出不得死锁");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(matches!(
+            runtime.repair(),
+            Err(Ts6RuntimeError::Unavailable)
+        ));
+        let mock_after = engine.state().unwrap();
+        assert!(!mock_after.enabled);
+        assert!(!mock_after.random_running);
+        assert_eq!(store.snapshot().unwrap().source, DataSourceKind::None);
+        assert_eq!(
+            coordinator.source_status().unwrap().active_source,
+            DataSourceKind::None
+        );
     }
 }

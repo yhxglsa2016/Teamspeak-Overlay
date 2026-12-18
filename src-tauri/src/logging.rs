@@ -1,6 +1,8 @@
 //! Construct safe fields before passing adapter data to tracing at any level.
 
 use serde_json::Value;
+use tracing::level_filters::LevelFilter;
+use tracing_subscriber::{filter::Targets, layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::StartupError;
 
@@ -13,9 +15,20 @@ const SECRET_KEYS: [&str; 5] = [
     "serverProof",
 ];
 
+/// Build the tracing target filter. Even if the default log level is raised to DEBUG or TRACE
+/// in the future, `tungstenite` and `tokio_tungstenite` remain capped at `WARN` so raw
+/// WebSocket frames (which may contain `apiKey`) can never be logged by transport dependencies.
+pub(crate) fn build_log_targets(default_level: LevelFilter) -> Targets {
+    Targets::new()
+        .with_default(default_level)
+        .with_target("tungstenite", LevelFilter::WARN)
+        .with_target("tokio_tungstenite", LevelFilter::WARN)
+}
+
 pub(crate) fn initialize() -> Result<(), StartupError> {
-    tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
+    tracing_subscriber::registry()
+        .with(build_log_targets(LevelFilter::INFO))
+        .with(tracing_subscriber::fmt::layer())
         .try_init()
         .map_err(|_| StartupError::Logging)
 }
@@ -130,5 +143,39 @@ mod tests {
         assert_eq!(server_summary("example.net:9987"), "服务器地址长度=16");
         assert_eq!(server_summary("127.0.0.1"), "服务器地址长度=9");
         assert_eq!(uid_summary("ZGVtbw=="), "UID 长度=8");
+    }
+
+    #[test]
+    fn websocket_dependencies_are_capped_at_warn_even_under_trace_default() {
+        let targets = build_log_targets(LevelFilter::TRACE);
+        assert!(targets.would_enable("teamspeak_overlay::sources::ts6", &tracing::Level::TRACE));
+        assert!(targets.would_enable("teamspeak_overlay::sources::ts6", &tracing::Level::DEBUG));
+        for dep_target in [
+            "tungstenite",
+            "tungstenite::protocol",
+            "tokio_tungstenite",
+            "tokio_tungstenite::compat",
+        ] {
+            assert!(
+                !targets.would_enable(dep_target, &tracing::Level::TRACE),
+                "{dep_target} TRACE must be suppressed"
+            );
+            assert!(
+                !targets.would_enable(dep_target, &tracing::Level::DEBUG),
+                "{dep_target} DEBUG must be suppressed"
+            );
+            assert!(
+                !targets.would_enable(dep_target, &tracing::Level::INFO),
+                "{dep_target} INFO must be suppressed"
+            );
+            assert!(
+                targets.would_enable(dep_target, &tracing::Level::WARN),
+                "{dep_target} WARN should remain enabled"
+            );
+            assert!(
+                targets.would_enable(dep_target, &tracing::Level::ERROR),
+                "{dep_target} ERROR should remain enabled"
+            );
+        }
     }
 }

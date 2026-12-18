@@ -4,21 +4,32 @@
 //! communicating through an event channel and a command channel; closing or cancelling the
 //! client shuts down and joins that task so no background task leaks.
 
-use std::{fmt, time::Duration};
+use std::{fmt, io, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
 use thiserror::Error;
-use tokio::{net::TcpStream, sync::mpsc, task::JoinHandle};
+use tokio::{
+    net::TcpStream,
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
 use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{protocol::Message, Error as TungsteniteError},
+    connect_async_with_config,
+    tungstenite::{
+        protocol::{Message, WebSocketConfig},
+        Error as TungsteniteError,
+    },
     MaybeTlsStream, WebSocketStream,
 };
 
 pub const DEFAULT_TS6_PORT: u16 = 5899;
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 4_000_000;
+pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+const EVENT_CHANNEL_CAPACITY: usize = 64;
 const COMMAND_CHANNEL_CAPACITY: usize = 16;
+const CLOSE_FRAME_TIMEOUT: Duration = Duration::from_millis(250);
+const CLOSE_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
+const ABORT_JOIN_TIMEOUT: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Error)]
 pub enum TransportError {
@@ -47,7 +58,7 @@ impl Default for TransportConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum TransportEvent {
     Opened,
     Message(String),
@@ -61,15 +72,53 @@ pub enum TransportEvent {
     },
 }
 
-#[derive(Debug)]
+impl fmt::Debug for TransportEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Opened => formatter.write_str("Opened"),
+            Self::Message(payload) => formatter
+                .debug_tuple("Message")
+                .field(&format_args!("[REDACTED; len={}]", payload.len()))
+                .finish(),
+            Self::Closed { code, reason } => formatter
+                .debug_struct("Closed")
+                .field("code", code)
+                .field("reason", &reason.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::Failed { .. } => formatter
+                .debug_struct("Failed")
+                .field("message", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
 enum TransportCommand {
     SendText(String),
     Close,
     Cancel,
 }
 
+impl fmt::Debug for TransportCommand {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SendText(_) => formatter.write_str("SendText([REDACTED])"),
+            Self::Close => formatter.write_str("Close"),
+            Self::Cancel => formatter.write_str("Cancel"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShutdownMode {
+    Running,
+    GracefulClose,
+    Cancel,
+}
+
 pub struct TransportClient {
     commands: mpsc::Sender<TransportCommand>,
+    shutdown: watch::Sender<ShutdownMode>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -98,11 +147,13 @@ impl TransportClient {
         let handle =
             tokio::runtime::Handle::try_current().map_err(|_| TransportError::NoRuntime)?;
         let (command_tx, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
-        let (event_tx, event_rx) = mpsc::channel(64);
-        let join = handle.spawn(run_transport(config, event_tx, command_rx));
+        let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        let (shutdown_tx, shutdown_rx) = watch::channel(ShutdownMode::Running);
+        let join = handle.spawn(run_transport(config, event_tx, command_rx, shutdown_rx));
         Ok((
             Self {
                 commands: command_tx,
+                shutdown: shutdown_tx,
                 join: Some(join),
             },
             event_rx,
@@ -116,27 +167,36 @@ impl TransportClient {
             .map_err(|_| TransportError::Closed)
     }
 
-    /// Close the WebSocket gracefully and wait for the transport task to finish.
+    /// Close the WebSocket gracefully and wait up to a bounded timeout for the transport task to finish.
     pub async fn close(mut self) {
-        let _ = self.commands.send(TransportCommand::Close).await;
+        let _ = self.shutdown.send_replace(ShutdownMode::GracefulClose);
+        let _ = self.commands.try_send(TransportCommand::Close);
         self.join_task().await;
     }
 
-    /// Actively cancel the WebSocket and wait for the transport task to finish.
+    /// Actively cancel the WebSocket and wait up to a bounded timeout for the transport task to finish.
     pub async fn cancel(mut self) {
-        let _ = self.commands.send(TransportCommand::Cancel).await;
+        let _ = self.shutdown.send_replace(ShutdownMode::Cancel);
+        let _ = self.commands.try_send(TransportCommand::Cancel);
         self.join_task().await;
     }
 
     async fn join_task(&mut self) {
-        if let Some(join) = self.join.take() {
-            let _ = join.await;
+        if let Some(mut join) = self.join.take() {
+            if tokio::time::timeout(CLOSE_JOIN_TIMEOUT, &mut join)
+                .await
+                .is_err()
+            {
+                join.abort();
+                let _ = tokio::time::timeout(ABORT_JOIN_TIMEOUT, join).await;
+            }
         }
     }
 }
 
 impl Drop for TransportClient {
     fn drop(&mut self) {
+        let _ = self.shutdown.send_replace(ShutdownMode::Cancel);
         if let Some(join) = self.join.take() {
             let _ = self.commands.try_send(TransportCommand::Cancel);
             join.abort();
@@ -144,16 +204,43 @@ impl Drop for TransportClient {
     }
 }
 
+async fn wait_shutdown(shutdown_rx: &mut watch::Receiver<ShutdownMode>) -> ShutdownMode {
+    let current = *shutdown_rx.borrow();
+    if current != ShutdownMode::Running {
+        return current;
+    }
+    match shutdown_rx
+        .wait_for(|mode| *mode != ShutdownMode::Running)
+        .await
+    {
+        Ok(mode) => *mode,
+        Err(_) => ShutdownMode::Cancel,
+    }
+}
+
+async fn send_graceful_close<S>(sink: &mut S)
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    let _ = tokio::time::timeout(CLOSE_FRAME_TIMEOUT, async {
+        let _ = sink.send(Message::Close(None)).await;
+        let _ = sink.flush().await;
+    })
+    .await;
+}
+
 async fn run_transport(
     config: TransportConfig,
     event_tx: mpsc::Sender<TransportEvent>,
     command_rx: mpsc::Receiver<TransportCommand>,
+    mut shutdown_rx: watch::Receiver<ShutdownMode>,
 ) {
     let uri = match TransportClient::endpoint_uri(config.port) {
         Ok(uri) => uri,
         Err(error) => {
-            send_event(
+            let _ = send_event(
                 &event_tx,
+                &mut shutdown_rx,
                 TransportEvent::Failed {
                     message: error.to_string(),
                 },
@@ -163,13 +250,25 @@ async fn run_transport(
         }
     };
 
-    let connection =
-        tokio::time::timeout(config.connect_timeout, connect_async(uri.as_str())).await;
+    let ws_config = WebSocketConfig::default()
+        .max_message_size(Some(config.max_message_bytes))
+        .max_frame_size(Some(config.max_message_bytes));
+
+    let connection = tokio::select! {
+        biased;
+        _ = wait_shutdown(&mut shutdown_rx) => return,
+        result = tokio::time::timeout(
+            config.connect_timeout,
+            connect_async_with_config(uri.as_str(), Some(ws_config), false),
+        ) => result,
+    };
+
     let (socket, _response) = match connection {
         Ok(Ok(pair)) => pair,
         Ok(Err(error)) => {
-            send_event(
+            let _ = send_event(
                 &event_tx,
+                &mut shutdown_rx,
                 TransportEvent::Failed {
                     message: connect_error_message(&error),
                 },
@@ -178,8 +277,9 @@ async fn run_transport(
             return;
         }
         Err(_) => {
-            send_event(
+            let _ = send_event(
                 &event_tx,
+                &mut shutdown_rx,
                 TransportEvent::Failed {
                     message: "连接 TS6 Remote Apps 超时".into(),
                 },
@@ -188,11 +288,23 @@ async fn run_transport(
             return;
         }
     };
-    if event_tx.send(TransportEvent::Opened).await.is_err() {
+
+    if !send_event(&event_tx, &mut shutdown_rx, TransportEvent::Opened).await {
+        if *shutdown_rx.borrow() == ShutdownMode::GracefulClose {
+            let (mut sink, _stream) = socket.split();
+            send_graceful_close(&mut sink).await;
+        }
         return;
     }
 
-    run_connected(socket, config.max_message_bytes, event_tx, command_rx).await;
+    run_connected(
+        socket,
+        config.max_message_bytes,
+        event_tx,
+        command_rx,
+        shutdown_rx,
+    )
+    .await;
 }
 
 async fn run_connected(
@@ -200,29 +312,50 @@ async fn run_connected(
     max_message_bytes: usize,
     event_tx: mpsc::Sender<TransportEvent>,
     mut command_rx: mpsc::Receiver<TransportCommand>,
+    mut shutdown_rx: watch::Receiver<ShutdownMode>,
 ) {
     let (mut sink, mut stream) = socket.split();
     loop {
         tokio::select! {
+            biased;
+            mode = wait_shutdown(&mut shutdown_rx) => {
+                if mode == ShutdownMode::GracefulClose {
+                    send_graceful_close(&mut sink).await;
+                }
+                break;
+            }
             command = command_rx.recv() => {
                 match command {
                     Some(TransportCommand::SendText(text)) => {
-                        if let Err(error) = sink.send(Message::Text(text.into())).await {
-                            send_closed_error(&event_tx, &error).await;
-                            break;
+                        let send_outcome = tokio::select! {
+                            biased;
+                            mode = wait_shutdown(&mut shutdown_rx) => Err(Some(mode)),
+                            result = sink.send(Message::Text(text.into())) => match result {
+                                Ok(()) => Ok(()),
+                                Err(error) => {
+                                    send_closed_error(&event_tx, &mut shutdown_rx, &error).await;
+                                    Err(None)
+                                }
+                            },
+                        };
+                        match send_outcome {
+                            Ok(()) => {}
+                            Err(Some(ShutdownMode::GracefulClose)) => {
+                                send_graceful_close(&mut sink).await;
+                                break;
+                            }
+                            Err(_) => break,
                         }
                     }
-                    Some(TransportCommand::Close) | Some(TransportCommand::Cancel) => {
-                        let _ = sink.send(Message::Close(None)).await;
-                        let _ = sink.flush().await;
-                        send_event(&event_tx, TransportEvent::Closed {
-                            code: Some(1000),
-                            reason: Some("客户端主动关闭".into()),
-                        }).await;
+                    Some(TransportCommand::Close) => {
+                        send_graceful_close(&mut sink).await;
+                        break;
+                    }
+                    Some(TransportCommand::Cancel) => {
                         break;
                     }
                     None => {
-                        let _ = sink.send(Message::Close(None)).await;
+                        send_graceful_close(&mut sink).await;
                         break;
                     }
                 }
@@ -231,18 +364,21 @@ async fn run_connected(
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         if text.len() > max_message_bytes {
-                            send_event(&event_tx, TransportEvent::Closed {
+                            let _ = send_event(&event_tx, &mut shutdown_rx, TransportEvent::Closed {
                                 code: None,
                                 reason: Some("收到的 TS6 消息超过大小上限".into()),
                             }).await;
                             break;
                         }
-                        if event_tx.send(TransportEvent::Message(text.to_string())).await.is_err() {
+                        if !send_event(&event_tx, &mut shutdown_rx, TransportEvent::Message(text.to_string())).await {
+                            if *shutdown_rx.borrow() == ShutdownMode::GracefulClose {
+                                send_graceful_close(&mut sink).await;
+                            }
                             break;
                         }
                     }
                     Some(Ok(Message::Binary(_))) => {
-                        send_event(&event_tx, TransportEvent::Closed {
+                        let _ = send_event(&event_tx, &mut shutdown_rx, TransportEvent::Closed {
                             code: None,
                             reason: Some("收到非文本帧".into()),
                         }).await;
@@ -250,17 +386,21 @@ async fn run_connected(
                     }
                     Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
                     Some(Ok(Message::Close(frame))) => {
-                        let (code, reason) = close_details(frame);
-                        let _ = sink.send(Message::Close(None)).await;
-                        send_event(&event_tx, TransportEvent::Closed { code, reason }).await;
+                        let code = close_code(frame);
+                        send_graceful_close(&mut sink).await;
+                        // 严禁把远端自由文本 reason 透传到上层错误字段。
+                        let _ = send_event(&event_tx, &mut shutdown_rx, TransportEvent::Closed {
+                            code,
+                            reason: None,
+                        }).await;
                         break;
                     }
                     Some(Err(error)) => {
-                        send_closed_error(&event_tx, &error).await;
+                        send_closed_error(&event_tx, &mut shutdown_rx, &error).await;
                         break;
                     }
                     None => {
-                        send_event(&event_tx, TransportEvent::Closed {
+                        let _ = send_event(&event_tx, &mut shutdown_rx, TransportEvent::Closed {
                             code: None,
                             reason: Some("连接被对端异常中断".into()),
                         }).await;
@@ -272,37 +412,46 @@ async fn run_connected(
     }
 }
 
-fn close_details(
-    frame: Option<tokio_tungstenite::tungstenite::protocol::CloseFrame>,
-) -> (Option<u16>, Option<String>) {
-    match frame {
-        Some(frame) => {
-            let reason = frame.reason.to_string();
-            (
-                Some(u16::from(frame.code)),
-                (!reason.is_empty()).then_some(reason),
-            )
-        }
-        None => (None, None),
-    }
+fn close_code(frame: Option<tokio_tungstenite::tungstenite::protocol::CloseFrame>) -> Option<u16> {
+    frame.map(|frame| u16::from(frame.code))
 }
 
 fn connect_error_message(error: &TungsteniteError) -> String {
     match error {
-        TungsteniteError::Io(source) => format!("无法连接 TS6 Remote Apps：{source}"),
+        TungsteniteError::Io(source) => match source.kind() {
+            io::ErrorKind::ConnectionRefused => "无法连接 TS6 Remote Apps（本地端口未监听）".into(),
+            io::ErrorKind::TimedOut => "连接 TS6 Remote Apps 超时".into(),
+            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted => {
+                "无法连接 TS6 Remote Apps（本地连接被重置）".into()
+            }
+            _ => "无法连接 TS6 Remote Apps（本地网络错误）".into(),
+        },
         _ => "无法连接 TS6 Remote Apps".into(),
     }
 }
 
-async fn send_closed_error(event_tx: &mpsc::Sender<TransportEvent>, error: &TungsteniteError) {
+async fn send_closed_error(
+    event_tx: &mpsc::Sender<TransportEvent>,
+    shutdown_rx: &mut watch::Receiver<ShutdownMode>,
+    error: &TungsteniteError,
+) {
     let reason = match error {
+        TungsteniteError::Capacity(_) => "收到的 TS6 消息超过大小上限".to_owned(),
         TungsteniteError::Protocol(_) => "连接被对端异常中断".to_owned(),
         TungsteniteError::ConnectionClosed => "连接已关闭".to_owned(),
-        TungsteniteError::Io(source) => format!("连接异常中断：{source}"),
+        TungsteniteError::Io(source) => match source.kind() {
+            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted => {
+                "连接被对端重置".to_owned()
+            }
+            io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof => "连接意外中断".to_owned(),
+            io::ErrorKind::TimedOut => "连接读写超时".to_owned(),
+            _ => "连接异常中断".to_owned(),
+        },
         _ => "连接异常中断".to_owned(),
     };
-    send_event(
+    let _ = send_event(
         event_tx,
+        shutdown_rx,
         TransportEvent::Closed {
             code: None,
             reason: Some(reason),
@@ -311,8 +460,19 @@ async fn send_closed_error(event_tx: &mpsc::Sender<TransportEvent>, error: &Tung
     .await;
 }
 
-async fn send_event(event_tx: &mpsc::Sender<TransportEvent>, event: TransportEvent) {
-    let _ = event_tx.send(event).await;
+async fn send_event(
+    event_tx: &mpsc::Sender<TransportEvent>,
+    shutdown_rx: &mut watch::Receiver<ShutdownMode>,
+    event: TransportEvent,
+) -> bool {
+    if *shutdown_rx.borrow() != ShutdownMode::Running {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_shutdown(shutdown_rx) => false,
+        result = event_tx.send(event) => result.is_ok(),
+    }
 }
 
 #[cfg(test)]
@@ -486,6 +646,190 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), client.cancel())
             .await
             .map_err(|_| "cancel timeout")?;
+        server.await?.map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn saturated_event_queue_close_and_cancel_do_not_deadlock(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for use_graceful_close in [true, false] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+            let port = listener.local_addr()?.port();
+            let flooded = std::sync::Arc::new(tokio::sync::Notify::new());
+            let flooded_server = std::sync::Arc::clone(&flooded);
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await?;
+                let mut socket = accept_async(stream).await?;
+                for index in 0..128u32 {
+                    let payload = format!(r#"{{"type":"ping","seq":{index}}}"#);
+                    if socket.send(Message::Text(payload.into())).await.is_err() {
+                        break;
+                    }
+                    if index == 96 {
+                        flooded_server.notify_one();
+                    }
+                }
+                flooded_server.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                    while let Some(frame) = socket.next().await {
+                        if matches!(frame, Ok(Message::Close(_)) | Err(_)) {
+                            break;
+                        }
+                    }
+                })
+                .await;
+                Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+            });
+
+            let (client, _events) = TransportClient::spawn(test_config(port))?;
+            // 故意不消费 `_events`，让容量 64 的事件通道彻底饱和并阻塞 transport 发送。
+            let _ = tokio::time::timeout(Duration::from_secs(2), flooded.notified()).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let started = std::time::Instant::now();
+            if use_graceful_close {
+                tokio::time::timeout(Duration::from_secs(1), client.close())
+                    .await
+                    .map_err(|_| "saturated queue close deadlocked")?;
+            } else {
+                tokio::time::timeout(Duration::from_secs(1), client.cancel())
+                    .await
+                    .map_err(|_| "saturated queue cancel deadlocked")?;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "close/cancel must return well under 1s, got {:?}",
+                started.elapsed()
+            );
+            server.await?.map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hanging_tcp_handshake_close_exits_promptly() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        let accepted = std::sync::Arc::new(tokio::sync::Notify::new());
+        let accepted_server = std::sync::Arc::clone(&accepted);
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await?;
+            accepted_server.notify_one();
+            // 接受 TCP 连接后永远不返回 HTTP 101 升级响应。
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+        });
+
+        let mut config = test_config(port);
+        config.connect_timeout = Duration::from_secs(10);
+        let (client, _events) = TransportClient::spawn(config)?;
+        tokio::time::timeout(Duration::from_secs(2), accepted.notified())
+            .await
+            .map_err(|_| "tcp accept timeout")?;
+
+        let started = std::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(1), client.close())
+            .await
+            .map_err(|_| "close hung during tcp handshake")?;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_is_rejected_and_default_limit_is_4_mib(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(DEFAULT_MAX_MESSAGE_BYTES, 4 * 1024 * 1024);
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            let mut socket = accept_async(stream).await?;
+            let oversized = "x".repeat(4096);
+            let _ = socket.send(Message::Text(oversized.into())).await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), socket.next()).await;
+            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+        });
+
+        let mut config = test_config(port);
+        config.max_message_bytes = 1024;
+        let (client, mut events) = TransportClient::spawn(config)?;
+        let opened = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .map_err(|_| "open timeout")?
+            .ok_or("event channel closed")?;
+        assert_eq!(opened, TransportEvent::Opened);
+
+        let closed = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .map_err(|_| "oversized close timeout")?
+            .ok_or("event channel closed")?;
+        assert!(matches!(closed, TransportEvent::Closed { code: None, .. }));
+        client.cancel().await;
+        server.await?.map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn debug_and_peer_close_reason_never_leak_secret_marker(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        const SECRET: &str = "SUPER_SECRET_KEY_12345";
+        let events = [
+            TransportEvent::Message(format!(r#"{{"apiKey":"{SECRET}"}}"#)),
+            TransportEvent::Closed {
+                code: Some(1008),
+                reason: Some(format!("peer error {SECRET}")),
+            },
+            TransportEvent::Failed {
+                message: format!("failed {SECRET}"),
+            },
+        ];
+        for event in &events {
+            assert!(
+                !format!("{event:?}").contains(SECRET),
+                "TransportEvent Debug must redact sensitive payload"
+            );
+        }
+        let command = TransportCommand::SendText(format!(r#"{{"apiKey":"{SECRET}"}}"#));
+        assert!(
+            !format!("{command:?}").contains(SECRET),
+            "TransportCommand Debug must redact payload"
+        );
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            let mut socket = accept_async(stream).await?;
+            socket
+                .send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Policy,
+                    reason: format!("policy violation {SECRET}").into(),
+                })))
+                .await?;
+            let _ = socket.next().await;
+            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+        });
+
+        let (client, mut rx) = TransportClient::spawn(test_config(port))?;
+        let mut closed_event = None;
+        for _ in 0..3 {
+            let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .map_err(|_| "close recv timeout")?
+                .ok_or("event channel closed")?;
+            if let TransportEvent::Closed { code, reason } = event {
+                closed_event = Some((code, reason));
+                break;
+            }
+        }
+        let (code, reason) = closed_event.ok_or("missing closed event")?;
+        assert_eq!(code, Some(1008));
+        assert_eq!(reason, None);
+        client.cancel().await;
         server.await?.map_err(|error| error.to_string())?;
         Ok(())
     }

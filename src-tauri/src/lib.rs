@@ -30,6 +30,20 @@ use crate::sources::{
 #[derive(Default)]
 struct ShutdownState(AtomicBool);
 
+pub(crate) async fn stop_background_services(
+    runtime: Option<&Ts6Runtime>,
+    mock_engine: Option<&sources::mock::MockEngine>,
+) {
+    if let Some(runtime) = runtime {
+        runtime.shutdown().await;
+    }
+    if let Some(engine) = mock_engine {
+        if let Err(error) = engine.stop() {
+            tracing::warn!(%error, "退出前停止 Mock 模拟失败");
+        }
+    }
+}
+
 pub(crate) fn shutdown_app(app: &AppHandle) {
     if let Some(state) = app.try_state::<ShutdownState>() {
         if state.0.swap(true, Ordering::AcqRel) {
@@ -39,16 +53,10 @@ pub(crate) fn shutdown_app(app: &AppHandle) {
     if let Some(overlay) = app.try_state::<overlay::OverlayManager>() {
         overlay.flush_pending_drag_save();
     }
-    if let Some(runtime) = app.try_state::<Option<Arc<Ts6Runtime>>>() {
-        if let Some(runtime) = runtime.as_ref() {
-            tauri::async_runtime::block_on(runtime.shutdown());
-        }
-    }
-    if let Some(engine) = app.try_state::<sources::mock::MockEngine>() {
-        if let Err(error) = engine.stop() {
-            tracing::warn!(%error, "退出前停止 Mock 模拟失败");
-        }
-    }
+    let runtime_state = app.try_state::<Option<Arc<Ts6Runtime>>>();
+    let runtime = runtime_state.as_deref().and_then(Option::as_deref);
+    let mock_state = app.try_state::<sources::mock::MockEngine>();
+    tauri::async_runtime::block_on(stop_background_services(runtime, mock_state.as_deref()));
     app.exit(0);
 }
 

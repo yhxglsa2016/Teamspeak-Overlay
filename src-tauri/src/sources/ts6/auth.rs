@@ -7,7 +7,10 @@
 use std::{
     fmt,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -42,7 +45,11 @@ pub const TS6_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(180);
+pub const AUTH_EVENT_CHANNEL_CAPACITY: usize = 256;
 const AUTH_TIMER_IDLE: Duration = Duration::from_secs(24 * 60 * 60);
+const TRANSPORT_CLOSE_TIMEOUT: Duration = Duration::from_millis(800);
+const AUTH_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1_200);
+const AUTH_ABORT_JOIN_TIMEOUT: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Error)]
 pub enum AuthError {
@@ -188,8 +195,43 @@ impl Ts6AuthConfig {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AuthStatus {
+    pub connection_gen: u64,
     pub state: Ts6AuthState,
     pub last_error: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Ts6Frame {
+    pub connection_gen: u64,
+    pub payload: String,
+}
+
+impl fmt::Debug for Ts6Frame {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Ts6Frame")
+            .field("connection_gen", &self.connection_gen)
+            .field(
+                "payload",
+                &format_args!("[REDACTED; len={}]", self.payload.len()),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Ts6AuthEvent {
+    Status(AuthStatus),
+    Frame(Ts6Frame),
+}
+
+impl fmt::Debug for Ts6AuthEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Status(status) => formatter.debug_tuple("Status").field(status).finish(),
+            Self::Frame(frame) => formatter.debug_tuple("Frame").field(frame).finish(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,7 +240,7 @@ pub enum AuthFailureKind {
     Incompatible,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AuthInput {
     StartConnecting,
     SocketOpened {
@@ -227,6 +269,46 @@ pub enum AuthInput {
     SyncReady,
     Repair,
     Stop,
+}
+
+impl fmt::Debug for AuthInput {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StartConnecting => formatter.write_str("StartConnecting"),
+            Self::SocketOpened { has_existing_key } => formatter
+                .debug_struct("SocketOpened")
+                .field("has_existing_key", has_existing_key)
+                .finish(),
+            Self::AuthRequestSent => formatter.write_str("AuthRequestSent"),
+            Self::AuthSucceeded { new_api_key } => formatter
+                .debug_struct("AuthSucceeded")
+                .field("new_api_key", &new_api_key.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::AuthFailed { kind, message } => formatter
+                .debug_struct("AuthFailed")
+                .field("kind", kind)
+                .field("message", &message.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::AuthMalformed { .. } => formatter
+                .debug_struct("AuthMalformed")
+                .field("reason", &"[REDACTED]")
+                .finish(),
+            Self::AuthTimeout => formatter.write_str("AuthTimeout"),
+            Self::TransportFailed { .. } => formatter
+                .debug_struct("TransportFailed")
+                .field("reason", &"[REDACTED]")
+                .finish(),
+            Self::ConnectionClosed { code, reason } => formatter
+                .debug_struct("ConnectionClosed")
+                .field("code", code)
+                .field("reason", &reason.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::BeginSynchronizing => formatter.write_str("BeginSynchronizing"),
+            Self::SyncReady => formatter.write_str("SyncReady"),
+            Self::Repair => formatter.write_str("Repair"),
+            Self::Stop => formatter.write_str("Stop"),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -292,7 +374,12 @@ impl AuthMachine {
     }
 
     pub fn status(&self) -> AuthStatus {
+        self.status_with_gen(0)
+    }
+
+    pub fn status_with_gen(&self, connection_gen: u64) -> AuthStatus {
         AuthStatus {
+            connection_gen,
             state: self.state,
             last_error: self.last_error.clone(),
         }
@@ -368,28 +455,30 @@ impl AuthMachine {
                 }
                 _ => Err(AuthTransitionError),
             },
-            AuthInput::AuthFailed { kind, message } => match self.state {
+            AuthInput::AuthFailed { kind, message: _ } => match self.state {
                 Authenticating | AwaitingApproval => {
                     self.state = match kind {
                         AuthFailureKind::Rejected => Rejected,
                         AuthFailureKind::Incompatible => Incompatible,
                     };
-                    self.last_error = Some(match message.filter(|text| !text.trim().is_empty()) {
-                        Some(message) => format!("TS6 认证失败：{message}"),
-                        None => match kind {
-                            AuthFailureKind::Rejected => "TS6 认证被拒绝或授权已撤销".into(),
-                            AuthFailureKind::Incompatible => "TS6 协议不兼容".into(),
-                        },
+                    // 严禁把远端自由文本 message 写入 last_error，仅使用本地固定文案与安全分类码。
+                    self.last_error = Some(match kind {
+                        AuthFailureKind::Rejected => {
+                            "TS6 认证被拒绝或授权已撤销（分类码：AUTH_REJECTED）".into()
+                        }
+                        AuthFailureKind::Incompatible => {
+                            "TS6 协议不兼容（分类码：AUTH_INCOMPATIBLE）".into()
+                        }
                     });
                     self.pairing_flow = false;
                     Ok(effects)
                 }
                 _ => Err(AuthTransitionError),
             },
-            AuthInput::AuthMalformed { reason } => match self.state {
+            AuthInput::AuthMalformed { reason: _ } => match self.state {
                 Authenticating | AwaitingApproval => {
                     self.state = Incompatible;
-                    self.last_error = Some(format!("TS6 协议响应不兼容：{reason}"));
+                    self.last_error = Some("TS6 协议响应不兼容（分类码：AUTH_MALFORMED）".into());
                     self.pairing_flow = false;
                     Ok(effects)
                 }
@@ -397,56 +486,68 @@ impl AuthMachine {
             },
             AuthInput::AuthTimeout => match self.state {
                 Authenticating => {
-                    effects.push(self.schedule_retry(Some("等待 TS6 认证响应超时".into())));
+                    effects.push(self.schedule_retry(Some(
+                        "等待 TS6 认证响应超时（分类码：AUTH_TIMEOUT）".into(),
+                    )));
                     Ok(effects)
                 }
                 AwaitingApproval => {
                     self.state = Rejected;
-                    self.last_error =
-                        Some("等待用户授权超时，请重新配对或检查 TS6 授权状态".into());
+                    self.last_error = Some(
+                        "等待用户授权超时，请重新配对或检查 TS6 授权状态（分类码：APPROVAL_TIMEOUT）"
+                            .into(),
+                    );
                     self.pairing_flow = false;
                     Ok(effects)
                 }
                 _ => Err(AuthTransitionError),
             },
-            AuthInput::TransportFailed { reason } => match self.state {
-                Connecting => {
-                    effects.push(
-                        self.schedule_retry(Some(format!("连接 TS6 Remote Apps 失败：{reason}"))),
-                    );
-                    Ok(effects)
+            AuthInput::TransportFailed { reason } => {
+                let (safe_reason, code) = classify_transport_failure(&reason);
+                match self.state {
+                    Connecting => {
+                        effects.push(self.schedule_retry(Some(format!(
+                            "连接 TS6 Remote Apps 失败：{safe_reason}（分类码：{code}）"
+                        ))));
+                        Ok(effects)
+                    }
+                    Authenticating => {
+                        effects.push(self.schedule_retry(Some(format!(
+                            "TS6 认证连接中断：{safe_reason}（分类码：{code}）"
+                        ))));
+                        Ok(effects)
+                    }
+                    AwaitingApproval => {
+                        self.state = Rejected;
+                        self.last_error = Some(
+                            "等待授权期间连接异常中断，请重新配对（分类码：APPROVAL_INTERRUPTED）"
+                                .into(),
+                        );
+                        self.pairing_flow = false;
+                        Ok(effects)
+                    }
+                    Authenticated | Synchronizing | Ready => {
+                        effects.push(self.schedule_retry(Some(format!(
+                            "TS6 Remote Apps 连接中断：{safe_reason}（分类码：{code}）"
+                        ))));
+                        Ok(effects)
+                    }
+                    _ => Err(AuthTransitionError),
                 }
-                Authenticating => {
-                    effects.push(self.schedule_retry(Some(format!("TS6 认证连接中断：{reason}"))));
-                    Ok(effects)
-                }
-                AwaitingApproval => {
-                    self.state = Rejected;
-                    self.last_error = Some("等待授权期间连接异常中断，请重新配对".into());
-                    self.pairing_flow = false;
-                    Ok(effects)
-                }
-                Authenticated | Synchronizing | Ready => {
-                    effects.push(
-                        self.schedule_retry(Some(format!("TS6 Remote Apps 连接中断：{reason}"))),
-                    );
-                    Ok(effects)
-                }
-                _ => Err(AuthTransitionError),
-            },
-            AuthInput::ConnectionClosed { code, reason } => {
-                let description = close_description(code, reason.as_deref());
+            }
+            AuthInput::ConnectionClosed { code, reason: _ } => {
+                let description = close_description(code);
                 match self.state {
                     Connecting | Authenticating | Authenticated | Synchronizing | Ready => {
                         effects.push(self.schedule_retry(Some(format!(
-                            "TS6 Remote Apps 连接已断开（{description}）"
+                            "TS6 Remote Apps 连接已断开（{description}，分类码：CONNECTION_CLOSED）"
                         ))));
                         Ok(effects)
                     }
                     AwaitingApproval => {
                         self.state = Rejected;
                         self.last_error = Some(format!(
-                            "授权请求被拒绝或连接异常中断（{description}），请重新配对"
+                            "授权请求被拒绝或连接异常中断（{description}，分类码：APPROVAL_REJECTED），请重新配对"
                         ));
                         self.pairing_flow = false;
                         Ok(effects)
@@ -473,18 +574,28 @@ impl AuthMachine {
     }
 }
 
-fn close_description(code: Option<u16>, reason: Option<&str>) -> String {
-    let code_part = match code {
+fn close_description(code: Option<u16>) -> String {
+    match code {
         Some(code) => format!("关闭码 {code}"),
         None => "异常断开，等效关闭码 1006".to_owned(),
-    };
-    match reason.filter(|text| !text.is_empty()) {
-        Some(reason) => format!("{code_part}，{reason}"),
-        None => code_part,
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+fn classify_transport_failure(reason: &str) -> (&'static str, &'static str) {
+    if reason.contains("队列过载") {
+        ("事件队列过载，正在重连同步", "EVENT_BACKPRESSURE")
+    } else if reason.contains("超时") {
+        ("连接超时", "TRANSPORT_TIMEOUT")
+    } else if reason.contains("端口") {
+        ("端口配置无效", "INVALID_PORT")
+    } else if reason.contains("运行时") {
+        ("异步运行时不可用", "NO_RUNTIME")
+    } else {
+        ("本地连接不可达或中断", "TRANSPORT_FAILED")
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub enum AuthResponse {
     Success {
         api_key: Option<String>,
@@ -493,6 +604,22 @@ pub enum AuthResponse {
         kind: AuthFailureKind,
         message: Option<String>,
     },
+}
+
+impl fmt::Debug for AuthResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Success { api_key } => formatter
+                .debug_struct("Success")
+                .field("api_key", &api_key.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::Failure { kind, message } => formatter
+                .debug_struct("Failure")
+                .field("kind", kind)
+                .field("message", &message.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
@@ -602,28 +729,61 @@ pub fn build_auth_request(api_key: Option<&str>) -> Result<String, serde_json::E
     serde_json::to_string(&request)
 }
 
-/// Remove the `apiKey` field before forwarding the successful `auth` frame to downstream
-/// protocol parsing so the secret never travels beyond this module.
-fn strip_api_key_from_auth_frame(text: &str) -> Option<String> {
-    let mut value: Value = serde_json::from_str(text).ok()?;
-    if let Some(payload) = value.get_mut("payload").and_then(Value::as_object_mut) {
-        payload.remove("apiKey");
+const SENSITIVE_FRAME_KEYS: [&str; 5] = [
+    "apiKey",
+    "token",
+    "tokenDpapi",
+    "clientProof",
+    "serverProof",
+];
+
+fn is_sensitive_frame_key(key: &str) -> bool {
+    SENSITIVE_FRAME_KEYS
+        .iter()
+        .any(|secret| key.trim().eq_ignore_ascii_case(secret))
+}
+
+fn strip_sensitive_keys_recursive(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            fields.retain(|key, _| !is_sensitive_frame_key(key));
+            for child in fields.values_mut() {
+                strip_sensitive_keys_recursive(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_sensitive_keys_recursive(item);
+            }
+        }
+        _ => {}
     }
+}
+
+/// Strip sensitive credential keys (including `apiKey`) recursively from every JSON frame
+/// forwarded to downstream protocol parsing so secrets never leave this module.
+fn sanitize_downstream_frame(text: &str) -> Option<String> {
+    let mut value: Value = serde_json::from_str(text).ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    strip_sensitive_keys_recursive(&mut value);
     serde_json::to_string(&value).ok()
 }
 
 #[derive(Debug)]
 enum AuthCommand {
     Repair,
-    BeginSynchronizing,
-    SyncReady,
+    BeginSynchronizing { connection_gen: Option<u64> },
+    SyncReady { connection_gen: Option<u64> },
     Stop,
 }
 
 pub struct Ts6AuthClient {
     status: watch::Receiver<AuthStatus>,
-    frames: mpsc::UnboundedReceiver<String>,
+    events: mpsc::Receiver<Ts6AuthEvent>,
     commands: mpsc::UnboundedSender<AuthCommand>,
+    next_gen: Arc<AtomicU64>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -643,14 +803,21 @@ impl Ts6AuthClient {
         let handle = tokio::runtime::Handle::try_current().map_err(|_| AuthError::NoRuntime)?;
         let (status_tx, status_rx) = watch::channel(AuthStatus::default());
         let (command_tx, command_rx) = mpsc::unbounded_channel();
-        let (frame_tx, frame_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::channel(AUTH_EVENT_CHANNEL_CAPACITY);
+        let next_gen = Arc::new(AtomicU64::new(1));
         let join = handle.spawn(run_supervisor(
-            config, store, command_rx, status_tx, frame_tx,
+            config,
+            store,
+            command_rx,
+            status_tx,
+            event_tx,
+            Arc::clone(&next_gen),
         ));
         Ok(Self {
             status: status_rx,
-            frames: frame_rx,
+            events: event_rx,
             commands: command_tx,
+            next_gen,
             join: Some(join),
         })
     }
@@ -663,25 +830,49 @@ impl Ts6AuthClient {
         self.status.clone()
     }
 
-    /// Stream of raw frames received after authentication (including the successful `auth`
-    /// frame so downstream parsing can build the initial snapshot).
-    pub fn frames(&mut self) -> &mut mpsc::UnboundedReceiver<String> {
-        &mut self.frames
+    /// Unified bounded ordered stream of auth status changes and sanitized post-auth frames,
+    /// each tagged with its monotonic `connection_gen`.
+    pub fn events(&mut self) -> &mut mpsc::Receiver<Ts6AuthEvent> {
+        &mut self.events
     }
 
     /// Explicit re-pairing: clears the stored key and immediately reconnects in pairing mode.
     pub fn repair(&self) -> Result<(), AuthError> {
-        self.send_command(AuthCommand::Repair)
+        self.repair_with_barrier().map(|_| ())
+    }
+
+    /// Explicit re-pairing returning a generation barrier strictly below the next connection's
+    /// `connection_gen`, allowing callers to discard any queued events from older connections.
+    pub(crate) fn repair_with_barrier(&self) -> Result<u64, AuthError> {
+        let barrier = self.next_gen.fetch_add(1, Ordering::AcqRel);
+        self.send_command(AuthCommand::Repair)?;
+        Ok(barrier)
     }
 
     /// Advance from `Authenticated` to `Synchronizing` when channel parsing starts.
     pub fn begin_synchronizing(&self) -> Result<(), AuthError> {
-        self.send_command(AuthCommand::BeginSynchronizing)
+        self.send_command(AuthCommand::BeginSynchronizing {
+            connection_gen: None,
+        })
+    }
+
+    pub(crate) fn begin_synchronizing_for(&self, connection_gen: u64) -> Result<(), AuthError> {
+        self.send_command(AuthCommand::BeginSynchronizing {
+            connection_gen: Some(connection_gen),
+        })
     }
 
     /// Advance from `Synchronizing` to `Ready` once the current channel is fully synchronized.
     pub fn mark_sync_ready(&self) -> Result<(), AuthError> {
-        self.send_command(AuthCommand::SyncReady)
+        self.send_command(AuthCommand::SyncReady {
+            connection_gen: None,
+        })
+    }
+
+    pub(crate) fn mark_sync_ready_for(&self, connection_gen: u64) -> Result<(), AuthError> {
+        self.send_command(AuthCommand::SyncReady {
+            connection_gen: Some(connection_gen),
+        })
     }
 
     fn send_command(&self, command: AuthCommand) -> Result<(), AuthError> {
@@ -690,19 +881,27 @@ impl Ts6AuthClient {
             .map_err(|_| AuthError::Unavailable)
     }
 
-    /// Gracefully stop the supervisor and transport, waiting until all tasks exit.
+    /// Gracefully stop the supervisor and transport, waiting up to a bounded timeout until exit.
     pub async fn shutdown(mut self) {
         let _ = self.commands.send(AuthCommand::Stop);
-        if let Some(join) = self.join.take() {
-            let _ = join.await;
+        if let Some(mut join) = self.join.take() {
+            if tokio::time::timeout(AUTH_SHUTDOWN_TIMEOUT, &mut join)
+                .await
+                .is_err()
+            {
+                tracing::warn!("等待 TS6 认证任务退出超时，强制中止任务");
+                join.abort();
+                let _ = tokio::time::timeout(AUTH_ABORT_JOIN_TIMEOUT, join).await;
+            }
         }
     }
 }
 
 impl Drop for Ts6AuthClient {
     fn drop(&mut self) {
-        if self.join.take().is_some() {
-            let _ = self.commands.send(AuthCommand::Stop);
+        let _ = self.commands.send(AuthCommand::Stop);
+        if let Some(join) = self.join.take() {
+            join.abort();
         }
     }
 }
@@ -726,8 +925,15 @@ enum WakeUp {
     Timer,
 }
 
-fn publish_status(status_tx: &watch::Sender<AuthStatus>, machine: &AuthMachine) {
-    status_tx.send_replace(machine.status());
+fn publish_status(
+    status_tx: &watch::Sender<AuthStatus>,
+    event_tx: &mpsc::Sender<Ts6AuthEvent>,
+    machine: &AuthMachine,
+    connection_gen: u64,
+) {
+    let status = machine.status_with_gen(connection_gen);
+    status_tx.send_replace(status.clone());
+    let _ = event_tx.try_send(Ts6AuthEvent::Status(status));
 }
 
 fn retry_attempt(effects: &[AuthEffect]) -> Option<u32> {
@@ -779,6 +985,8 @@ fn perform_repair(
     cached_key: &mut Option<String>,
     machine: &mut AuthMachine,
     status_tx: &watch::Sender<AuthStatus>,
+    event_tx: &mpsc::Sender<Ts6AuthEvent>,
+    connection_gen: u64,
 ) {
     match store.clear() {
         Ok(true) => tracing::info!("已清除本地 TS6 授权密钥，准备重新配对"),
@@ -789,7 +997,7 @@ fn perform_repair(
     if let Ok(effects) = machine.step(AuthInput::Repair) {
         apply_key_effects(store, cached_key, &effects);
     }
-    publish_status(status_tx, machine);
+    publish_status(status_tx, event_tx, machine, connection_gen);
 }
 
 async fn run_supervisor(
@@ -797,10 +1005,12 @@ async fn run_supervisor(
     store: Ts6ApiKeyStore,
     mut command_rx: mpsc::UnboundedReceiver<AuthCommand>,
     status_tx: watch::Sender<AuthStatus>,
-    frame_tx: mpsc::UnboundedSender<String>,
+    event_tx: mpsc::Sender<Ts6AuthEvent>,
+    next_gen: Arc<AtomicU64>,
 ) {
     let mut machine = AuthMachine::new();
     let mut cached_key = load_initial_key(&store);
+    let mut current_gen: u64 = 0;
     let mut mode = RunMode::StartConnect;
 
     'outer: loop {
@@ -810,7 +1020,8 @@ async fn run_supervisor(
                     mode = RunMode::WaitCommands;
                     continue;
                 }
-                publish_status(&status_tx, &machine);
+                current_gen = next_gen.fetch_add(1, Ordering::AcqRel);
+                publish_status(&status_tx, &event_tx, &machine, current_gen);
                 let transport_config = TransportConfig {
                     port: config.port,
                     connect_timeout: config.connect_timeout,
@@ -824,11 +1035,12 @@ async fn run_supervisor(
                             machine: &mut machine,
                             cached_key: &mut cached_key,
                             status_tx: &status_tx,
-                            frame_tx: &frame_tx,
+                            event_tx: &event_tx,
                             command_rx: &mut command_rx,
                             transport: Some(transport),
-                            events,
+                            events: Some(events),
                             auth_timer: Box::pin(sleep(AUTH_TIMER_IDLE)),
+                            connection_gen: current_gen,
                         };
                         match session.run().await {
                             SessionOutcome::Retry { attempt } => {
@@ -849,7 +1061,7 @@ async fn run_supervisor(
                             other => other.to_string(),
                         };
                         if let Ok(effects) = machine.step(AuthInput::TransportFailed { reason }) {
-                            publish_status(&status_tx, &machine);
+                            publish_status(&status_tx, &event_tx, &machine, current_gen);
                             mode = match retry_attempt(&effects) {
                                 Some(attempt) => RunMode::Backoff { attempt },
                                 None => RunMode::WaitCommands,
@@ -867,15 +1079,12 @@ async fn run_supervisor(
                 tokio::pin!(timer);
                 loop {
                     tokio::select! {
-                        _ = &mut timer => {
-                            mode = RunMode::StartConnect;
-                            break;
-                        }
+                        biased;
                         command = command_rx.recv() => {
                             match command {
                                 None | Some(AuthCommand::Stop) => {
                                     let _ = machine.step(AuthInput::Stop);
-                                    publish_status(&status_tx, &machine);
+                                    publish_status(&status_tx, &event_tx, &machine, current_gen);
                                     break 'outer;
                                 }
                                 Some(AuthCommand::Repair) => {
@@ -884,21 +1093,31 @@ async fn run_supervisor(
                                         &mut cached_key,
                                         &mut machine,
                                         &status_tx,
+                                        &event_tx,
+                                        current_gen,
                                     );
                                     mode = RunMode::StartConnect;
                                     break;
                                 }
-                                Some(AuthCommand::BeginSynchronizing) => {
-                                    if machine.step(AuthInput::BeginSynchronizing).is_ok() {
-                                        publish_status(&status_tx, &machine);
+                                Some(AuthCommand::BeginSynchronizing { connection_gen }) => {
+                                    if connection_gen.is_none_or(|gen| gen == current_gen)
+                                        && machine.step(AuthInput::BeginSynchronizing).is_ok()
+                                    {
+                                        publish_status(&status_tx, &event_tx, &machine, current_gen);
                                     }
                                 }
-                                Some(AuthCommand::SyncReady) => {
-                                    if machine.step(AuthInput::SyncReady).is_ok() {
-                                        publish_status(&status_tx, &machine);
+                                Some(AuthCommand::SyncReady { connection_gen }) => {
+                                    if connection_gen.is_none_or(|gen| gen == current_gen)
+                                        && machine.step(AuthInput::SyncReady).is_ok()
+                                    {
+                                        publish_status(&status_tx, &event_tx, &machine, current_gen);
                                     }
                                 }
                             }
+                        }
+                        _ = &mut timer => {
+                            mode = RunMode::StartConnect;
+                            break;
                         }
                     }
                 }
@@ -907,22 +1126,33 @@ async fn run_supervisor(
                 match command_rx.recv().await {
                     None | Some(AuthCommand::Stop) => {
                         let _ = machine.step(AuthInput::Stop);
-                        publish_status(&status_tx, &machine);
+                        publish_status(&status_tx, &event_tx, &machine, current_gen);
                         break 'outer;
                     }
                     Some(AuthCommand::Repair) => {
-                        perform_repair(&store, &mut cached_key, &mut machine, &status_tx);
+                        perform_repair(
+                            &store,
+                            &mut cached_key,
+                            &mut machine,
+                            &status_tx,
+                            &event_tx,
+                            current_gen,
+                        );
                         mode = RunMode::StartConnect;
                         break;
                     }
-                    Some(AuthCommand::BeginSynchronizing) => {
-                        if machine.step(AuthInput::BeginSynchronizing).is_ok() {
-                            publish_status(&status_tx, &machine);
+                    Some(AuthCommand::BeginSynchronizing { connection_gen }) => {
+                        if connection_gen.is_none_or(|gen| gen == current_gen)
+                            && machine.step(AuthInput::BeginSynchronizing).is_ok()
+                        {
+                            publish_status(&status_tx, &event_tx, &machine, current_gen);
                         }
                     }
-                    Some(AuthCommand::SyncReady) => {
-                        if machine.step(AuthInput::SyncReady).is_ok() {
-                            publish_status(&status_tx, &machine);
+                    Some(AuthCommand::SyncReady { connection_gen }) => {
+                        if connection_gen.is_none_or(|gen| gen == current_gen)
+                            && machine.step(AuthInput::SyncReady).is_ok()
+                        {
+                            publish_status(&status_tx, &event_tx, &machine, current_gen);
                         }
                     }
                 }
@@ -938,16 +1168,22 @@ struct Session<'a> {
     machine: &'a mut AuthMachine,
     cached_key: &'a mut Option<String>,
     status_tx: &'a watch::Sender<AuthStatus>,
-    frame_tx: &'a mpsc::UnboundedSender<String>,
+    event_tx: &'a mpsc::Sender<Ts6AuthEvent>,
     command_rx: &'a mut mpsc::UnboundedReceiver<AuthCommand>,
     transport: Option<TransportClient>,
-    events: mpsc::Receiver<TransportEvent>,
+    events: Option<mpsc::Receiver<TransportEvent>>,
     auth_timer: Pin<Box<Sleep>>,
+    connection_gen: u64,
 }
 
 impl<'a> Session<'a> {
     fn publish(&self) {
-        publish_status(self.status_tx, self.machine);
+        publish_status(
+            self.status_tx,
+            self.event_tx,
+            self.machine,
+            self.connection_gen,
+        );
     }
 
     fn arm_auth_timer(&mut self) {
@@ -963,8 +1199,13 @@ impl<'a> Session<'a> {
     }
 
     async fn close_transport(&mut self) {
+        // 先关闭并丢弃事件接收端，立即解除传输任务可能阻塞在 event_tx.send 上的背压死锁。
+        if let Some(mut events) = self.events.take() {
+            events.close();
+            drop(events);
+        }
         if let Some(transport) = self.transport.take() {
-            transport.close().await;
+            let _ = tokio::time::timeout(TRANSPORT_CLOSE_TIMEOUT, transport.close()).await;
         }
     }
 
@@ -972,6 +1213,26 @@ impl<'a> Session<'a> {
         match self.transport.as_ref() {
             Some(transport) => transport.send_text(text).await,
             None => Err(TransportError::Closed),
+        }
+    }
+
+    async fn forward_frame(&mut self, text: &str) -> Option<SessionOutcome> {
+        let sanitized = sanitize_downstream_frame(text)?;
+        let frame = Ts6Frame {
+            connection_gen: self.connection_gen,
+            payload: sanitized,
+        };
+        match self.event_tx.try_send(Ts6AuthEvent::Frame(frame)) {
+            Ok(()) => None,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(
+                    connection_gen = self.connection_gen,
+                    "TS6 下游帧通道饱和，触发断连重连重建快照"
+                );
+                self.handle_transport_failed("TS6 事件队列过载".into())
+                    .await
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => None,
         }
     }
 
@@ -985,17 +1246,28 @@ impl<'a> Session<'a> {
             }
             Some(AuthCommand::Repair) => {
                 self.close_transport().await;
-                perform_repair(self.store, self.cached_key, self.machine, self.status_tx);
+                perform_repair(
+                    self.store,
+                    self.cached_key,
+                    self.machine,
+                    self.status_tx,
+                    self.event_tx,
+                    self.connection_gen,
+                );
                 Some(SessionOutcome::RestartImmediate)
             }
-            Some(AuthCommand::BeginSynchronizing) => {
-                if self.machine.step(AuthInput::BeginSynchronizing).is_ok() {
+            Some(AuthCommand::BeginSynchronizing { connection_gen }) => {
+                if connection_gen.is_none_or(|gen| gen == self.connection_gen)
+                    && self.machine.step(AuthInput::BeginSynchronizing).is_ok()
+                {
                     self.publish();
                 }
                 None
             }
-            Some(AuthCommand::SyncReady) => {
-                if self.machine.step(AuthInput::SyncReady).is_ok() {
+            Some(AuthCommand::SyncReady { connection_gen }) => {
+                if connection_gen.is_none_or(|gen| gen == self.connection_gen)
+                    && self.machine.step(AuthInput::SyncReady).is_ok()
+                {
                     self.publish();
                 }
                 None
@@ -1051,6 +1323,7 @@ impl<'a> Session<'a> {
         self.arm_auth_timer();
         tracing::info!(
             pairing = !has_existing_key,
+            connection_gen = self.connection_gen,
             "已向 TS6 Remote Apps 发送认证请求"
         );
         None
@@ -1069,10 +1342,12 @@ impl<'a> Session<'a> {
                         apply_key_effects(self.store, self.cached_key, &effects);
                         self.publish();
                         self.disarm_auth_timer();
-                        if let Some(sanitized) = strip_api_key_from_auth_frame(&text) {
-                            let _ = self.frame_tx.send(sanitized);
-                        }
-                        tracing::info!(new_key_issued = issued_new_key, "TS6 Remote Apps 认证成功");
+                        tracing::info!(
+                            new_key_issued = issued_new_key,
+                            connection_gen = self.connection_gen,
+                            "TS6 Remote Apps 认证成功"
+                        );
+                        return self.forward_frame(&text).await;
                     }
                     None
                 }
@@ -1082,6 +1357,7 @@ impl<'a> Session<'a> {
                     self.close_transport().await;
                     tracing::warn!(
                         state = ?self.machine.state(),
+                        connection_gen = self.connection_gen,
                         "TS6 Remote Apps 认证未通过，已停止自动重试"
                     );
                     Some(SessionOutcome::Halted)
@@ -1092,14 +1368,14 @@ impl<'a> Session<'a> {
                     });
                     self.publish();
                     self.close_transport().await;
-                    tracing::warn!("TS6 认证响应结构不兼容，已停止自动重试");
+                    tracing::warn!(
+                        connection_gen = self.connection_gen,
+                        "TS6 认证响应结构不兼容，已停止自动重试"
+                    );
                     Some(SessionOutcome::Halted)
                 }
             },
-            Authenticated | Synchronizing | Ready => {
-                let _ = self.frame_tx.send(text);
-                None
-            }
+            Authenticated | Synchronizing | Ready => self.forward_frame(&text).await,
             _ => None,
         }
     }
@@ -1167,7 +1443,12 @@ impl<'a> Session<'a> {
             let wake = tokio::select! {
                 biased;
                 command = self.command_rx.recv() => WakeUp::Command(command),
-                event = self.events.recv() => WakeUp::Event(event),
+                event = async {
+                    match self.events.as_mut() {
+                        Some(events) => events.recv().await,
+                        None => std::future::pending::<Option<TransportEvent>>().await,
+                    }
+                } => WakeUp::Event(event),
                 _ = self.auth_timer.as_mut() => WakeUp::Timer,
             };
             let outcome = match wake {
@@ -1346,11 +1627,9 @@ mod tests {
         })?;
         assert!(effects.is_empty());
         assert_eq!(rejected.state(), Rejected);
-        assert!(rejected
-            .status()
-            .last_error
-            .unwrap_or_default()
-            .contains("key revoked"));
+        let rejected_error = rejected.status().last_error.unwrap_or_default();
+        assert!(!rejected_error.contains("key revoked"));
+        assert!(rejected_error.contains("AUTH_REJECTED"));
         assert!(rejected.step(AuthInput::StartConnecting).is_err());
 
         let mut incompatible = reach_authenticating(true)?;
@@ -1464,7 +1743,7 @@ mod tests {
         assert_eq!(empty_key, AuthResponse::Success { api_key: None });
         let no_payload = parse_auth_response(r#"{"type":"auth","status":{"code":0}}"#)?;
         assert_eq!(no_payload, AuthResponse::Success { api_key: None });
-        let sanitized = strip_api_key_from_auth_frame(
+        let sanitized = sanitize_downstream_frame(
             r#"{"type":"auth","status":{"code":0},"payload":{"apiKey":"secret","connections":[{"id":"1"}]}}"#,
         )
         .ok_or("sanitize failed")?;
@@ -1709,10 +1988,16 @@ mod tests {
         assert!(client.status().last_error.is_none());
         assert_eq!(store.load()?, Some("old-key".into()));
 
-        let forwarded = tokio::time::timeout(Duration::from_secs(2), client.frames().recv())
-            .await
-            .map_err(|_| "frame timeout")?
-            .ok_or("frame channel closed")?;
+        let forwarded = loop {
+            let event = tokio::time::timeout(Duration::from_secs(2), client.events().recv())
+                .await
+                .map_err(|_| "frame timeout")?
+                .ok_or("event channel closed")?;
+            if let Ts6AuthEvent::Frame(frame) = event {
+                assert_eq!(frame.connection_gen, 1);
+                break frame.payload;
+            }
+        };
         assert!(forwarded.contains("\"connections\""));
         assert!(request_rx.try_recv().is_err());
 
@@ -1910,6 +2195,365 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(250)).await;
         assert_eq!(server.accepts.load(Ordering::SeqCst), 1);
         tokio::time::timeout(Duration::from_secs(2), client.shutdown())
+            .await
+            .map_err(|_| "shutdown timeout")?;
+        Ok(())
+    }
+
+    #[test]
+    fn secret_marker_is_redacted_in_debug_last_error_and_all_downstream_frames(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        const SECRET: &str = "SUPER_SECRET_KEY_12345";
+
+        let debug_samples = [
+            format!(
+                "{:?}",
+                AuthInput::AuthSucceeded {
+                    new_api_key: Some(SECRET.into())
+                }
+            ),
+            format!(
+                "{:?}",
+                AuthInput::AuthFailed {
+                    kind: AuthFailureKind::Rejected,
+                    message: Some(format!("rejected {SECRET}")),
+                }
+            ),
+            format!(
+                "{:?}",
+                AuthInput::AuthMalformed {
+                    reason: format!("bad frame {SECRET}"),
+                }
+            ),
+            format!(
+                "{:?}",
+                AuthInput::TransportFailed {
+                    reason: format!("io err {SECRET}"),
+                }
+            ),
+            format!(
+                "{:?}",
+                AuthInput::ConnectionClosed {
+                    code: Some(1008),
+                    reason: Some(format!("closed {SECRET}")),
+                }
+            ),
+            format!(
+                "{:?}",
+                AuthResponse::Success {
+                    api_key: Some(SECRET.into()),
+                }
+            ),
+            format!(
+                "{:?}",
+                AuthResponse::Failure {
+                    kind: AuthFailureKind::Incompatible,
+                    message: Some(format!("proto {SECRET}")),
+                }
+            ),
+            format!("{:?}", AuthEffect::SaveApiKey(SECRET.into())),
+            format!(
+                "{:?}",
+                Ts6AuthEvent::Frame(Ts6Frame {
+                    connection_gen: 1,
+                    payload: format!(r#"{{"apiKey":"{SECRET}"}}"#),
+                })
+            ),
+        ];
+        for rendered in &debug_samples {
+            assert!(
+                !rendered.contains(SECRET),
+                "Debug output leaked secret: {rendered}"
+            );
+        }
+
+        // AuthMachine::step 绝不把远端/外部自由文本拼入 last_error。
+        let auth_inputs = [
+            AuthInput::AuthFailed {
+                kind: AuthFailureKind::Rejected,
+                message: Some(format!("revoked {SECRET}")),
+            },
+            AuthInput::AuthFailed {
+                kind: AuthFailureKind::Incompatible,
+                message: Some(format!("version {SECRET}")),
+            },
+            AuthInput::AuthMalformed {
+                reason: format!("malformed {SECRET}"),
+            },
+            AuthInput::TransportFailed {
+                reason: format!("transport {SECRET}"),
+            },
+            AuthInput::ConnectionClosed {
+                code: Some(1008),
+                reason: Some(format!("peer close {SECRET}")),
+            },
+        ];
+        for input in auth_inputs {
+            let mut machine = AuthMachine::new();
+            machine.step(AuthInput::StartConnecting)?;
+            machine.step(AuthInput::SocketOpened {
+                has_existing_key: true,
+            })?;
+            machine.step(AuthInput::AuthRequestSent)?;
+            let _ = machine.step(input)?;
+            let last_error = machine.status().last_error.unwrap_or_default();
+            assert!(!last_error.is_empty());
+            assert!(
+                !last_error.contains(SECRET),
+                "last_error leaked remote text: {last_error}"
+            );
+        }
+
+        // 所有转发到下游的帧（含嵌套、大小写变体与 Unicode 转义）均须剔除敏感键。
+        let frames = [
+            format!(
+                r#"{{"type":"auth","status":{{"code":0}},"payload":{{"apiKey":"{SECRET}","connections":[]}}}}"#
+            ),
+            format!(
+                r#"{{"type":"talkStatusChanged","apiKey":"{SECRET}","payload":{{"nested":{{"\u0061piKey":"{SECRET}","TOKEN":"{SECRET}"}},"clientId":1}}}}"#
+            ),
+            format!(
+                r#"{{"type":"auth","payload":{{"content":{{"apiKey":"{SECRET}","tokenDpapi":"{SECRET}"}}}}}}"#
+            ),
+        ];
+        for raw in &frames {
+            let sanitized = sanitize_downstream_frame(raw).ok_or("sanitize failed")?;
+            assert!(
+                !sanitized.contains(SECRET),
+                "sanitized frame leaked secret: {sanitized}"
+            );
+            assert!(!sanitized.to_ascii_lowercase().contains("apikey"));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn end_to_end_remote_errors_close_reason_and_post_auth_apikey_never_leak(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        const SECRET: &str = "SUPER_SECRET_KEY_12345";
+        let directory = TestDirectory::new()?;
+        let store = Ts6ApiKeyStore::in_directory(directory.path());
+
+        let handler: ServerHandler = Arc::new(move |mut socket, index| {
+            Box::pin(async move {
+                let _ = read_json(&mut socket).await;
+                if index == 0 {
+                    let response = format!(
+                        r#"{{"type":"auth","status":{{"code":7,"message":"denied {SECRET}"}}}}"#
+                    );
+                    let _ = socket.send(Message::Text(response.into())).await;
+                    drain_until_close(&mut socket).await;
+                } else {
+                    let auth_ok = format!(
+                        r#"{{"type":"auth","status":{{"code":0}},"payload":{{"apiKey":"{SECRET}","connections":[],"currentConnectionId":0}}}}"#
+                    );
+                    let _ = socket.send(Message::Text(auth_ok.into())).await;
+                    let post_auth = format!(
+                        r#"{{"type":"talkStatusChanged","payload":{{"connectionId":1,"clientId":2,"status":1,"apiKey":"{SECRET}"}}}}"#
+                    );
+                    let _ = socket.send(Message::Text(post_auth.into())).await;
+                    let _ = socket
+                        .send(Message::Close(Some(CloseFrame {
+                            code: CloseCode::Policy,
+                            reason: format!("closed {SECRET}").into(),
+                        })))
+                        .await;
+                    drain_until_close(&mut socket).await;
+                }
+            })
+        });
+        let server = spawn_server(handler).await?;
+        let mut client = Ts6AuthClient::spawn(test_config(server.port), store.clone())?;
+        let mut status_rx = client.subscribe_status();
+
+        let rejected = wait_for_state(&mut status_rx, Rejected, Duration::from_secs(2)).await;
+        let err = rejected.last_error.unwrap_or_default();
+        assert!(!err.contains(SECRET));
+        assert!(err.contains("AUTH_REJECTED"));
+
+        client.repair()?;
+
+        // 从统一有序事件流中依次读取 Authenticated、2 条脱敏帧与 Disconnected，避免 watch 合并跳过中间态。
+        let mut received_frames = Vec::new();
+        let mut saw_authenticated = false;
+        let mut disconnected_error = None;
+        let deadline = StdInstant::now() + Duration::from_secs(3);
+        while (received_frames.len() < 2 || disconnected_error.is_none())
+            && StdInstant::now() < deadline
+        {
+            match tokio::time::timeout(Duration::from_millis(500), client.events().recv()).await {
+                Ok(Some(Ts6AuthEvent::Status(status)))
+                    if status.connection_gen > rejected.connection_gen =>
+                {
+                    if status.state == Authenticated {
+                        saw_authenticated = true;
+                    } else if status.state == Disconnected {
+                        disconnected_error = status.last_error;
+                    }
+                }
+                Ok(Some(Ts6AuthEvent::Frame(frame)))
+                    if frame.connection_gen > rejected.connection_gen =>
+                {
+                    assert!(
+                        !frame.payload.contains(SECRET),
+                        "downstream frame leaked secret: {}",
+                        frame.payload
+                    );
+                    received_frames.push(frame);
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(saw_authenticated, "should observe Authenticated on gen > 1");
+        assert_eq!(received_frames.len(), 2);
+        let err = disconnected_error.ok_or("missing Disconnected status after peer close")?;
+        assert!(
+            !err.contains(SECRET),
+            "close reason leaked into last_error: {err}"
+        );
+        assert!(err.contains("1008"));
+        client.shutdown().await;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn saturated_transport_queue_shutdown_and_repair_complete_within_one_second(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TestDirectory::new()?;
+        let store = Ts6ApiKeyStore::in_directory(directory.path());
+        let flooded = Arc::new(Notify::new());
+        let flooded_server = Arc::clone(&flooded);
+
+        let handler: ServerHandler = Arc::new(move |mut socket, _index| {
+            let flooded_server = Arc::clone(&flooded_server);
+            Box::pin(async move {
+                let _ = read_json(&mut socket).await;
+                let auth_ok = r#"{"type":"auth","status":{"code":0},"payload":{"apiKey":"flood-key","connections":[],"currentConnectionId":0}}"#;
+                if socket.send(Message::Text(auth_ok.into())).await.is_err() {
+                    return;
+                }
+                for seq in 0..96u32 {
+                    let frame = format!(
+                        r#"{{"type":"talkStatusChanged","payload":{{"connectionId":1,"clientId":1,"status":{},"seq":{seq}}}}}"#,
+                        seq % 2
+                    );
+                    if socket.send(Message::Text(frame.into())).await.is_err() {
+                        break;
+                    }
+                    if seq == 80 {
+                        flooded_server.notify_one();
+                    }
+                }
+                flooded_server.notify_one();
+                drain_until_close(&mut socket).await;
+            })
+        });
+        let server = spawn_server(handler).await?;
+        let mut client = Ts6AuthClient::spawn(test_config(server.port), store)?;
+        let mut status_rx = client.subscribe_status();
+
+        wait_for_state(&mut status_rx, Authenticated, Duration::from_secs(2)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), flooded.notified()).await;
+
+        let repair_started = StdInstant::now();
+        let barrier = client.repair_with_barrier()?;
+        // 清理旧代号积压事件后，新代号应迅速完成重连并进入 Authenticated。
+        while client.events().try_recv().is_ok() {}
+        let deadline = StdInstant::now() + Duration::from_secs(1);
+        loop {
+            let current = status_rx.borrow_and_update().clone();
+            if current.state == Authenticated && current.connection_gen > barrier {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(StdInstant::now());
+            if remaining.is_zero() {
+                panic!("repair under saturated queue timed out: {current:?}");
+            }
+            let _ = tokio::time::timeout(remaining, status_rx.changed()).await;
+        }
+        assert!(repair_started.elapsed() < Duration::from_secs(1));
+
+        // 再次让队列积压且完全不消费，直接 shutdown 必须在 1s 内无死锁退出。
+        let _ = tokio::time::timeout(Duration::from_secs(2), flooded.notified()).await;
+        let shutdown_started = StdInstant::now();
+        tokio::time::timeout(Duration::from_secs(1), client.shutdown())
+            .await
+            .map_err(|_| "shutdown under saturated queue deadlocked")?;
+        assert!(shutdown_started.elapsed() < Duration::from_secs(1));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn bounded_event_channel_backpressure_triggers_recoverable_reconnect(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TestDirectory::new()?;
+        let store = Ts6ApiKeyStore::in_directory(directory.path());
+
+        let handler: ServerHandler = Arc::new(move |mut socket, index| {
+            Box::pin(async move {
+                let _ = read_json(&mut socket).await;
+                let auth_ok = r#"{"type":"auth","status":{"code":0},"payload":{"apiKey":"bp-key","connections":[],"currentConnectionId":0}}"#;
+                if socket.send(Message::Text(auth_ok.into())).await.is_err() {
+                    return;
+                }
+                if index == 0 {
+                    // 超过有界事件队列容量 256，触发背压断连重连。
+                    for seq in 0..(AUTH_EVENT_CHANNEL_CAPACITY + 64) {
+                        let frame = format!(
+                            r#"{{"type":"talkStatusChanged","payload":{{"connectionId":1,"clientId":1,"status":1,"seq":{seq}}}}}"#
+                        );
+                        if socket.send(Message::Text(frame.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                drain_until_close(&mut socket).await;
+            })
+        });
+        let server = spawn_server(handler).await?;
+        let mut client = Ts6AuthClient::spawn(test_config(server.port), store)?;
+        let mut status_rx = client.subscribe_status();
+
+        // 等待第 1 代触发背压断连（EVENT_BACKPRESSURE）。
+        let deadline = StdInstant::now() + Duration::from_secs(2);
+        let overflow_gen = loop {
+            let current = status_rx.borrow_and_update().clone();
+            if current.state == Disconnected
+                && current
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|err| err.contains("EVENT_BACKPRESSURE"))
+            {
+                break current.connection_gen;
+            }
+            let remaining = deadline.saturating_duration_since(StdInstant::now());
+            if remaining.is_zero() {
+                panic!("未观测到 EVENT_BACKPRESSURE 断连，当前状态: {current:?}");
+            }
+            let _ = tokio::time::timeout(remaining, status_rx.changed()).await;
+        };
+
+        // 模拟下游在收到断连后释放旧代号积压事件，随后新代号应自动重连并恢复 Authenticated。
+        while client.events().try_recv().is_ok() {}
+        let recover_deadline = StdInstant::now() + Duration::from_secs(2);
+        loop {
+            while client.events().try_recv().is_ok() {}
+            let current = status_rx.borrow_and_update().clone();
+            if current.state == Authenticated && current.connection_gen > overflow_gen {
+                break;
+            }
+            let remaining = recover_deadline.saturating_duration_since(StdInstant::now());
+            if remaining.is_zero() {
+                panic!("背压重连未在超时前恢复，当前状态: {current:?}");
+            }
+            let _ = tokio::time::timeout(remaining, status_rx.changed()).await;
+        }
+        assert!(server.accepts.load(Ordering::SeqCst) >= 2);
+        tokio::time::timeout(Duration::from_secs(1), client.shutdown())
             .await
             .map_err(|_| "shutdown timeout")?;
         Ok(())

@@ -106,3 +106,30 @@ fn corrupt_ciphertext_reports_error_and_recovers_after_clear_and_save(
     assert_eq!(store.load()?, Some("fresh-secret".into()));
     Ok(())
 }
+
+#[test]
+fn secure_zero_slice_clears_every_byte() {
+    let mut buffer = b"SUPER_SECRET_KEY_12345".to_vec();
+    super::dpapi::secure_zero_slice(&mut buffer);
+    assert!(buffer.iter().all(|&byte| byte == 0));
+}
+
+#[cfg(windows)]
+#[test]
+fn dpapi_blob_guard_handles_empty_drop_and_invalid_utf8_secret_clears(
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Dropping an unpopulated guard must be a safe no-op.
+    let empty_plain = super::dpapi::DpapiBlobGuard::new(true);
+    let empty_cipher = super::dpapi::DpapiBlobGuard::new(false);
+    drop(empty_plain);
+    drop(empty_cipher);
+
+    // Non-UTF-8 plaintext encrypted with DPAPI must fail cleanly as CorruptSecret.
+    let directory = TestDirectory::new()?;
+    let store = Ts6ApiKeyStore::in_directory(directory.path());
+    let non_utf8_cipher = protect_bytes(&[0xFF, 0xFE, 0xFD])?;
+    fs::write(store.path(), non_utf8_cipher)?;
+    assert!(matches!(store.load(), Err(SecurityError::CorruptSecret)));
+    assert!(matches!(store.save(""), Err(SecurityError::InvalidSecret)));
+    Ok(())
+}
