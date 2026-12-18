@@ -4,6 +4,9 @@
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
-    "allow-overlay-status"
+    "allow-overlay-status",
+    "allow-get-config",
+    "allow-update-config",
+    "allow-save-voice-overlay-position"
   ]
 }

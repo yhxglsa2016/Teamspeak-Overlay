@@ -1,5 +1,5 @@
 {
   "identifier": "overlay-voice",
   "windows": ["overlay-voice"],
-  "permissions": ["allow-overlay-ready"]
+  "permissions": ["allow-overlay-ready", "allow-save-voice-overlay-position"]
 }

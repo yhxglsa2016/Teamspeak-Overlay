@@ -1,0 +1,108 @@
+export type DataSourceMode = "auto" | "ts6" | "ts3";
+export type PreferredSource = "ts6" | "ts3";
+export type OverlayAlign = "left" | "right";
+
+export const CONFIG_SCHEMA_VERSION = 1;
+
+export const CONFIG_RANGES = {
+  port: { min: 1024, max: 65535 },
+  maxVisibleUsers: { min: 3, max: 20 },
+  bgOpacity: { min: 0, max: 0.9 },
+  scale: { min: 0.75, max: 1.5 },
+  activityFeedDurationSec: { min: 2, max: 10 },
+} as const;
+
+export interface DataSourceConfig {
+  mode: DataSourceMode;
+  defaultPreferred: PreferredSource;
+  ts6Port: number;
+  ts3BridgePort: number;
+}
+
+export interface VoiceOverlayPosition {
+  x: number;
+  y: number;
+  monitorId: string | null;
+}
+
+export interface VoiceOverlayConfig extends VoiceOverlayPosition {
+  visible: boolean;
+  maxVisibleUsers: number;
+  bgOpacity: number;
+  scale: number;
+  accentColor: string;
+  align: OverlayAlign;
+  activityFeedEnabled: boolean;
+  activityFeedDurationSec: number;
+}
+
+export interface LyricsOverlayConfig {
+  enabled: boolean;
+  visible: boolean;
+  x: number;
+  y: number;
+  monitorId: string | null;
+  bgOpacity: number;
+  scale: number;
+  align: OverlayAlign;
+}
+
+export interface SystemConfig {
+  autoStart: boolean;
+  minimizeToTrayOnClose: boolean;
+  hotkeyEnabled: boolean;
+  toggleLockHotkey: string | null;
+}
+
+export interface AppConfig {
+  schemaVersion: typeof CONFIG_SCHEMA_VERSION;
+  dataSource: DataSourceConfig;
+  overlays: {
+    voice: VoiceOverlayConfig;
+    lyrics: LyricsOverlayConfig;
+  };
+  system: SystemConfig;
+}
+
+export function createDefaultConfig(): AppConfig {
+  return {
+    schemaVersion: CONFIG_SCHEMA_VERSION,
+    dataSource: {
+      mode: "auto",
+      defaultPreferred: "ts6",
+      ts6Port: 5899,
+      ts3BridgePort: 23579,
+    },
+    overlays: {
+      voice: {
+        visible: true,
+        x: 24,
+        y: 24,
+        monitorId: null,
+        maxVisibleUsers: 8,
+        bgOpacity: 0.58,
+        scale: 1,
+        accentColor: "#22C55E",
+        align: "left",
+        activityFeedEnabled: true,
+        activityFeedDurationSec: 4,
+      },
+      lyrics: {
+        enabled: false,
+        visible: false,
+        x: 24,
+        y: 320,
+        monitorId: null,
+        bgOpacity: 0.58,
+        scale: 1,
+        align: "left",
+      },
+    },
+    system: {
+      autoStart: false,
+      minimizeToTrayOnClose: true,
+      hotkeyEnabled: false,
+      toggleLockHotkey: null,
+    },
+  };
+}

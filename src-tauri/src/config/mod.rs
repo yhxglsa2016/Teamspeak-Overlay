@@ -1,0 +1,172 @@
+mod model;
+mod persistence;
+
+#[cfg(test)]
+mod tests;
+
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
+};
+
+use serde_json::Value;
+use thiserror::Error;
+
+use model::SCHEMA_VERSION;
+pub use model::{AppConfig, VoiceOverlayPosition};
+use persistence::{backup_corrupt, write_atomic};
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("无法定位 AppData 配置目录")]
+    AppDataUnavailable,
+    #[error("配置使用较新版本，请升级应用后重试")]
+    FutureVersion,
+    #[error("配置结构无效")]
+    InvalidStructure,
+    #[error("配置字段 {0} 超出允许范围或违反约束")]
+    InvalidField(&'static str),
+    #[error("配置存储暂不可用")]
+    StoreUnavailable,
+    #[error("无法编码配置")]
+    Encoding,
+    #[error("{operation}失败")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
+}
+
+pub struct ConfigStore {
+    path: PathBuf,
+    current: Mutex<AppConfig>,
+}
+
+impl ConfigStore {
+    pub fn open_app_data() -> Result<Self, ConfigError> {
+        let app_data = env::var_os("APPDATA")
+            .filter(|value| Path::new(value).is_absolute())
+            .ok_or(ConfigError::AppDataUnavailable)?;
+        Self::open_in(Path::new(&app_data).join("TeamSpeakOverlay"))
+    }
+
+    pub fn open_in(directory: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let directory = directory.as_ref();
+        let path = directory.join("config.json");
+        let config = match fs::read(&path) {
+            Ok(bytes) => match decode(&bytes) {
+                Ok((config, migrated)) => {
+                    if migrated {
+                        write_atomic(&path, &config)?;
+                    }
+                    config
+                }
+                Err(ConfigError::InvalidStructure | ConfigError::InvalidField(_)) => {
+                    backup_corrupt(directory, &bytes)?;
+                    let config = AppConfig::default();
+                    write_atomic(&path, &config)?;
+                    tracing::warn!("配置损坏，已备份并恢复默认值");
+                    config
+                }
+                Err(error) => return Err(error),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(directory).map_err(|source| ConfigError::Io {
+                    operation: "创建配置目录",
+                    source,
+                })?;
+                let config = AppConfig::default();
+                write_atomic(&path, &config)?;
+                config
+            }
+            Err(source) => {
+                return Err(ConfigError::Io {
+                    operation: "读取配置",
+                    source,
+                });
+            }
+        };
+        Ok(Self {
+            path,
+            current: Mutex::new(config),
+        })
+    }
+
+    pub fn get(&self) -> Result<AppConfig, ConfigError> {
+        Ok(self.lock()?.clone())
+    }
+
+    pub fn update(&self, config: AppConfig) -> Result<(), ConfigError> {
+        let mut current = self.lock()?;
+        self.commit(&mut current, config)
+    }
+
+    pub fn save_voice_position(&self, position: VoiceOverlayPosition) -> Result<(), ConfigError> {
+        let mut current = self.lock()?;
+        let mut next = current.clone();
+        next.overlays.voice.x = position.x;
+        next.overlays.voice.y = position.y;
+        next.overlays.voice.monitor_id = position.monitor_id;
+        self.commit(&mut current, next)
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, AppConfig>, ConfigError> {
+        self.current
+            .lock()
+            .map_err(|_| ConfigError::StoreUnavailable)
+    }
+
+    fn commit(&self, current: &mut AppConfig, next: AppConfig) -> Result<(), ConfigError> {
+        next.validate()?;
+        write_atomic(&self.path, &next)?;
+        *current = next;
+        Ok(())
+    }
+}
+
+fn decode(bytes: &[u8]) -> Result<(AppConfig, bool), ConfigError> {
+    let fields: serde_json::Map<String, Value> =
+        serde_json::from_slice(bytes).map_err(|_| ConfigError::InvalidStructure)?;
+    let version = fields.get("schemaVersion").unwrap_or(&Value::Null);
+    let migrated = match version.as_u64() {
+        Some(version) if version == u64::from(SCHEMA_VERSION) => false,
+        Some(0) => true,
+        None if !fields.contains_key("schemaVersion") => true,
+        _ if version
+            .as_f64()
+            .is_some_and(|v| v > f64::from(SCHEMA_VERSION)) =>
+        {
+            return Err(ConfigError::FutureVersion);
+        }
+        _ => return Err(ConfigError::InvalidStructure),
+    };
+    let mut value = Value::Object(fields);
+    let config = if migrated {
+        value["schemaVersion"] = SCHEMA_VERSION.into();
+        let defaults =
+            serde_json::to_value(AppConfig::default()).map_err(|_| ConfigError::Encoding)?;
+        fill_missing(&mut value, defaults);
+        AppConfig::from_wire(value)?
+    } else {
+        AppConfig::require_wire_objects(&value)?;
+        // Validate the original so duplicate fields cannot mask invalid input.
+        serde_json::from_slice(bytes).map_err(|_| ConfigError::InvalidStructure)?
+    };
+    config.validate()?;
+    Ok((config, migrated))
+}
+
+fn fill_missing(value: &mut Value, defaults: Value) {
+    if let (Value::Object(fields), Value::Object(defaults)) = (value, defaults) {
+        for (key, default) in defaults {
+            match fields.get_mut(&key) {
+                Some(value) => fill_missing(value, default),
+                None => {
+                    fields.insert(key, default);
+                }
+            }
+        }
+    }
+}

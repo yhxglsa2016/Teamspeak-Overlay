@@ -354,6 +354,7 @@ export interface ChannelActivityEvent {
 
 ### 4.3 二期「语音机器人歌词悬浮窗」预留规范（v2.0）
 - v1.0 在 `OverlayRegistry` 与 `AppConfig.overlays` 中预留 `lyrics` 节点（位置、显隐、外观等基础结构），但 **v1.0 不创建 `overlay-lyrics` 窗口、不监听任何歌词端口**。
+- `overlays.lyrics` 独立保存 `enabled: false`、`visible: false`、逻辑坐标 `(24, 320)`、`monitorId: null`、`bgOpacity: 0.58`、`scale: 1.0` 与 `align: "left"` 作为默认值。透明度与缩放采用语音窗的同一合法范围。
 - 二期具体接入方式（本地 HTTP / WebSocket / 远程机器人中继）延后至 v2.0 需求评审时再最终锁定，避免过早绑定回环限制。
 
 ---
@@ -410,10 +411,14 @@ export interface ChannelActivityEvent {
 - **配置唯一真相源**：
   - 统一路径：`%APPDATA%\TeamSpeakOverlay\`（Rust 与 TS3 插件解析完全一致）。
   - 主配置文件 `config.json`（含 `schemaVersion`、迁移逻辑与损坏时自动备份并恢复默认配置）为唯一真相源；`ts3_bridge.ini` 为派生文件，插件只读。
+  - `schemaVersion: 1` 的顶层包含 `dataSource`、`overlays` 与 `system`。两端字段定义见 [Rust 配置模型](../src-tauri/src/config/model.rs) 与 [TypeScript 配置类型](../src/types/config.ts)，默认值以 [共同测试夹具](../src/types/config.defaults.test.json) 校验。
+  - 首次启动写入默认值。缺少版本号或版本为 `0` 时补齐缺失字段，校验成功后迁移至 `1`。损坏或结构、字段校验失败时，先将原文件内容备份到同目录的 `config.corrupt.<timestamp>.json` 再恢复默认值，时间戳附进程号和序号以避免覆盖。检测到较新版本时保留原文件，并向配置命令返回升级提示。若读取、备份或恢复失败，配置命令返回对应错误，可在修复后重启应用。
+  - 写入时同步同目录临时文件，Windows 用 `MoveFileExW` 原子替换（`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`）。替换成功后才更新内存配置；失败时保留上次成功保存的配置。
   - **端口修改原子流程与失败恢复**：校验端口合法性且不与 TS6 端口相同 → 尝试绑定新端口（`SO_EXCLUSIVEADDRUSE`）→ 绑定成功后先原子写入 `config.json` 再原子重写 `ts3_bridge.ini`；若 INI 写入失败则回滚 `config.json` 与监听端口并报错；每次启动时主动校验并重新派生 `ts3_bridge.ini` 以自愈历史不一致。
 - **密钥安全与窗口权限**：
   - TS6 `apiKey`（仅 Rust）与 Bridge 共享 `tokenDpapi`（Rust 加密、C++ 插件内存解密）均由 **Windows DPAPI（CurrentUser）** 保护，不进入前端 React 状态、不落明文到 `config.json` 或 `ts3_bridge.ini`、Debug 原始日志同样强制脱敏。
   - Tauri v2 Capabilities 与自定义 Command 均显式按窗口鉴权（校验 `window.label()`）：`overlay-voice` 仅允许只读拉取状态、保存自身拖拽坐标与触发自身锁定；配置修改/配对/托盘控制仅限 `main` 窗口调用。
+  - 配置 IPC 中，`main` 可调用 `get_config` 和 `update_config({ config })` 读取及完整替换配置。两窗口均可调用 `save_voice_overlay_position({ position: { x, y, monitorId } })`，此命令只保存语音窗逻辑坐标与显示器标识。完整配置与位置对象均拒绝未知字段。
 
 > M1-T1 启动骨架仅创建 `main` 与 `overlay-voice`。语音悬浮窗先隐藏创建并默认锁定，前端确认文档透明且已渲染占位内容后调用 `overlay_ready`，由 Rust 无激活显示。`main` 提供最小工程概览并可读取悬浮窗就绪状态。其余模块按里程碑接入。
 
@@ -490,3 +495,4 @@ export interface ChannelActivityEvent {
 | 2026-12-18 | G0 终审修正：更正 §3.3 路径 B 实测事件顺序为 `channels → clientMoved → channelsSubscribed`，明确成员事件早于订阅完成且不可丢弃。 |
 | 2026-12-18 | G0 补采同步：补充 §3.3 `connectStatusChanged` 完整状态枚举（`0/1/2/3/4`）与 `info.clientId` 自身 ID 来源、`connections[].status === 4` 及双服务器并发 `connectionId` 隔离规则。 |
 | 2026-12-18 | §6.1 记录 M1-T1 的初始窗口、透明握手与最小工程概览。 |
+| 2026-12-18 | §4.3 与 §6.1 同步 M1-T2 的歌词预留默认值、配置版本迁移与恢复、Windows 原子写入及配置命令权限。 |

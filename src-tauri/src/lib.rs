@@ -1,6 +1,8 @@
 pub mod logging;
 pub mod platform;
 
+mod commands;
+mod config;
 mod instance;
 mod window_auth;
 
@@ -39,6 +41,11 @@ pub fn run() -> Result<(), StartupError> {
             instance::activate_existing_main(app);
         }))
         .setup(|app| {
+            let config = config::ConfigStore::open_app_data();
+            if let Err(error) = &config {
+                tracing::error!(%error, "配置存储初始化失败");
+            }
+            app.manage(config);
             let window = app
                 .get_webview_window(OVERLAY_VOICE)
                 .ok_or("缺少语音悬浮窗配置")?;
@@ -51,7 +58,13 @@ pub fn run() -> Result<(), StartupError> {
                 window.app_handle().exit(0);
             }
         })
-        .invoke_handler(tauri::generate_handler![overlay_ready, overlay_status])
+        .invoke_handler(tauri::generate_handler![
+            overlay_ready,
+            overlay_status,
+            commands::config::get_config,
+            commands::config::update_config,
+            commands::config::save_voice_overlay_position,
+        ])
         .run(tauri::generate_context!())
         .map_err(StartupError::Runtime)
 }
@@ -89,9 +102,15 @@ mod tests {
             json!([
                 "core:event:allow-listen",
                 "core:event:allow-unlisten",
-                "allow-overlay-status"
+                "allow-overlay-status",
+                "allow-get-config",
+                "allow-update-config",
+                "allow-save-voice-overlay-position"
             ])
         );
-        assert_eq!(voice["permissions"], json!(["allow-overlay-ready"]));
+        assert_eq!(
+            voice["permissions"],
+            json!(["allow-overlay-ready", "allow-save-voice-overlay-position"])
+        );
     }
 }
