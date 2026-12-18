@@ -971,7 +971,9 @@ impl Ts6Session {
                     } else if old_phase == Phase::Ready && new_phase == Phase::Synchronizing {
                         outputs.push(SessionOutput::Reset(self.build_view(now_ms)));
                     }
-                } else if new_phase == Phase::Ready && old_phase != Phase::Ready {
+                } else if new_phase == Phase::Ready
+                    && (old_phase != Phase::Ready || channel_changed)
+                {
                     self.current_connection_id = Some(connection_id);
                     outputs.push(SessionOutput::Reset(self.build_view(now_ms)));
                 }
@@ -1071,46 +1073,81 @@ impl Ts6Session {
     ) -> Vec<SessionOutput> {
         let connection_id = event.connection_id;
         let is_current = self.current_connection_id == Some(connection_id);
-        let Some(connection) = self.connections.get_mut(&connection_id) else {
-            return Vec::new();
-        };
-        if !connection.clients.contains_key(&event.client_id) {
-            return Vec::new();
-        }
-        let self_channel = connection.self_channel_id();
-        let in_current = self_channel.is_some()
-            && connection
-                .clients
-                .get(&event.client_id)
-                .and_then(|client| client.channel_id)
-                == self_channel;
-        let ready = connection.phase == Phase::Ready;
-        let before = if in_current {
-            connection
-                .clients
-                .get(&event.client_id)
-                .map(|client| connection.member_from_client(client))
-        } else {
-            None
-        };
-        if let Some(client) = connection.clients.get_mut(&event.client_id) {
-            client.apply_property_update(&event.properties, now_ms);
-        }
-        let after = if in_current {
-            connection
-                .clients
-                .get(&event.client_id)
-                .map(|client| connection.member_from_client(client))
-        } else {
-            None
-        };
-        if is_current && ready && before != after {
-            if let Some(member) = after {
-                return vec![SessionOutput::MemberUpdated {
-                    member,
-                    reason: REASON_CHANNEL_UPDATE.to_string(),
-                }];
+        let (should_activate_connection, updated_member) = {
+            let Some(connection) = self.connections.get_mut(&connection_id) else {
+                return Vec::new();
+            };
+            if !connection.clients.contains_key(&event.client_id) {
+                return Vec::new();
             }
+            let is_self = connection.self_client_id == Some(event.client_id);
+            let self_channel = connection.self_channel_id();
+            let in_current = self_channel.is_some()
+                && connection
+                    .clients
+                    .get(&event.client_id)
+                    .and_then(|client| client.channel_id)
+                    == self_channel;
+            let ready = connection.phase == Phase::Ready;
+            let before = if in_current {
+                connection
+                    .clients
+                    .get(&event.client_id)
+                    .map(|client| connection.member_from_client(client))
+            } else {
+                None
+            };
+            let (was_hw_disabled, was_talking) = connection
+                .clients
+                .get(&event.client_id)
+                .map(|client| {
+                    (
+                        client.input_hardware_disabled(),
+                        client.talk_status != TalkStatus::Silent,
+                    )
+                })
+                .unwrap_or((false, false));
+            if let Some(client) = connection.clients.get_mut(&event.client_id) {
+                client.apply_property_update(&event.properties, now_ms);
+            }
+            let (now_hw_disabled, now_talking) = connection
+                .clients
+                .get(&event.client_id)
+                .map(|client| {
+                    (
+                        client.input_hardware_disabled(),
+                        client.talk_status != TalkStatus::Silent,
+                    )
+                })
+                .unwrap_or((false, false));
+            let after = if in_current {
+                connection
+                    .clients
+                    .get(&event.client_id)
+                    .map(|client| connection.member_from_client(client))
+            } else {
+                None
+            };
+            let activated = !is_current
+                && ready
+                && is_self
+                && ((was_hw_disabled && !now_hw_disabled) || (!was_talking && now_talking));
+            let member = if is_current && ready && before != after {
+                after
+            } else {
+                None
+            };
+            (activated, member)
+        };
+        if should_activate_connection {
+            self.current_connection_id = Some(connection_id);
+            return vec![SessionOutput::Reset(self.build_view(now_ms))];
+        }
+        if let Some(member) = updated_member {
+            return vec![SessionOutput::MemberUpdated {
+                member,
+                reason: REASON_CHANNEL_UPDATE.to_string(),
+            }];
         }
         Vec::new()
     }
@@ -1122,67 +1159,84 @@ impl Ts6Session {
     ) -> Vec<SessionOutput> {
         let connection_id = event.connection_id;
         let is_current = self.current_connection_id == Some(connection_id);
-        let Some(connection) = self.connections.get_mut(&connection_id) else {
-            return Vec::new();
-        };
-        let Some(self_client_id) = connection.self_client_id else {
-            return Vec::new();
-        };
-        let self_channel = connection.self_channel_id();
-        let in_current = self_channel.is_some()
-            && connection
-                .clients
-                .get(&self_client_id)
-                .and_then(|client| client.channel_id)
-                == self_channel;
-        let ready = connection.phase == Phase::Ready;
-        let before = if in_current {
-            connection
-                .clients
-                .get(&self_client_id)
-                .map(|client| connection.member_from_client(client))
-        } else {
-            None
-        };
-        let Some(client) = connection.clients.get_mut(&self_client_id) else {
-            return Vec::new();
-        };
-        match event.flag {
-            SelfPropertyFlag::FlagTalking => client.set_talking(event.new_value, now_ms),
-            SelfPropertyFlag::InputMuted => client.input_muted = event.new_value,
-            SelfPropertyFlag::OutputMuted => client.output_muted = event.new_value,
-            SelfPropertyFlag::Away => client.away = event.new_value,
-            SelfPropertyFlag::InputDeactivated => {
-                client.input_deactivated = Some(event.new_value);
+        let (should_activate_connection, updated_member) = {
+            let Some(connection) = self.connections.get_mut(&connection_id) else {
+                return Vec::new();
+            };
+            let Some(self_client_id) = connection.self_client_id else {
+                return Vec::new();
+            };
+            let self_channel = connection.self_channel_id();
+            let in_current = self_channel.is_some()
+                && connection
+                    .clients
+                    .get(&self_client_id)
+                    .and_then(|client| client.channel_id)
+                    == self_channel;
+            let ready = connection.phase == Phase::Ready;
+            let before = if in_current {
+                connection
+                    .clients
+                    .get(&self_client_id)
+                    .map(|client| connection.member_from_client(client))
+            } else {
+                None
+            };
+            let Some(client) = connection.clients.get_mut(&self_client_id) else {
+                return Vec::new();
+            };
+            let was_hw_disabled = client.input_hardware_disabled();
+            let was_talking = client.talk_status != TalkStatus::Silent;
+            match event.flag {
+                SelfPropertyFlag::FlagTalking => client.set_talking(event.new_value, now_ms),
+                SelfPropertyFlag::InputMuted => client.input_muted = event.new_value,
+                SelfPropertyFlag::OutputMuted => client.output_muted = event.new_value,
+                SelfPropertyFlag::Away => client.away = event.new_value,
+                SelfPropertyFlag::InputDeactivated => {
+                    client.input_deactivated = Some(event.new_value);
+                }
+                SelfPropertyFlag::InputHardware => {
+                    client.input_hardware = Some(event.new_value);
+                }
+                SelfPropertyFlag::InputHardwareDisabled => {
+                    client.input_hardware = Some(!event.new_value);
+                    client.input_deactivated = Some(false);
+                }
+                SelfPropertyFlag::OutputHardware => {}
+                SelfPropertyFlag::IsRecording => client.is_recording = event.new_value,
+                SelfPropertyFlag::PrioritySpeaker => {
+                    client.priority_speaker = event.new_value;
+                }
             }
-            SelfPropertyFlag::InputHardware => {
-                client.input_hardware = Some(event.new_value);
-            }
-            SelfPropertyFlag::InputHardwareDisabled => {
-                client.input_hardware = Some(!event.new_value);
-                client.input_deactivated = Some(false);
-            }
-            SelfPropertyFlag::OutputHardware => {}
-            SelfPropertyFlag::IsRecording => client.is_recording = event.new_value,
-            SelfPropertyFlag::PrioritySpeaker => {
-                client.priority_speaker = event.new_value;
-            }
+            let now_hw_disabled = client.input_hardware_disabled();
+            let now_talking = client.talk_status != TalkStatus::Silent;
+            let after = if in_current {
+                connection
+                    .clients
+                    .get(&self_client_id)
+                    .map(|client| connection.member_from_client(client))
+            } else {
+                None
+            };
+            let activated = !is_current
+                && ready
+                && ((was_hw_disabled && !now_hw_disabled) || (!was_talking && now_talking));
+            let member = if is_current && ready && before != after {
+                after
+            } else {
+                None
+            };
+            (activated, member)
+        };
+        if should_activate_connection {
+            self.current_connection_id = Some(connection_id);
+            return vec![SessionOutput::Reset(self.build_view(now_ms))];
         }
-        let after = if in_current {
-            connection
-                .clients
-                .get(&self_client_id)
-                .map(|client| connection.member_from_client(client))
-        } else {
-            None
-        };
-        if is_current && ready && before != after {
-            if let Some(member) = after {
-                return vec![SessionOutput::MemberUpdated {
-                    member,
-                    reason: REASON_CHANNEL_UPDATE.to_string(),
-                }];
-            }
+        if let Some(member) = updated_member {
+            return vec![SessionOutput::MemberUpdated {
+                member,
+                reason: REASON_CHANNEL_UPDATE.to_string(),
+            }];
         }
         Vec::new()
     }
@@ -1194,46 +1248,58 @@ impl Ts6Session {
     ) -> Vec<SessionOutput> {
         let connection_id = event.connection_id;
         let is_current = self.current_connection_id == Some(connection_id);
-        let Some(connection) = self.connections.get_mut(&connection_id) else {
-            return Vec::new();
-        };
-        let Some(self_channel) = connection.self_channel_id() else {
-            return Vec::new();
-        };
-        let in_current = connection
-            .clients
-            .get(&event.client_id)
-            .and_then(|client| client.channel_id)
-            == Some(self_channel);
-        if !in_current {
-            return Vec::new();
-        }
-        let ready = connection.phase == Phase::Ready;
-        let before = connection
-            .clients
-            .get(&event.client_id)
-            .map(|client| connection.member_from_client(client));
-        let target = if event.status == 0 {
-            TalkStatus::Silent
-        } else if event.is_whisper {
-            TalkStatus::Whispering
-        } else {
-            TalkStatus::Talking
-        };
-        if let Some(client) = connection.clients.get_mut(&event.client_id) {
-            client.set_talk_status(target, now_ms);
-        }
-        let after = connection
-            .clients
-            .get(&event.client_id)
-            .map(|client| connection.member_from_client(client));
-        if is_current && ready && before != after {
-            if let Some(member) = after {
-                return vec![SessionOutput::MemberUpdated {
-                    member,
-                    reason: REASON_CHANNEL_UPDATE.to_string(),
-                }];
+        let (should_activate_connection, updated_member) = {
+            let Some(connection) = self.connections.get_mut(&connection_id) else {
+                return Vec::new();
+            };
+            let Some(self_channel) = connection.self_channel_id() else {
+                return Vec::new();
+            };
+            let in_current = connection
+                .clients
+                .get(&event.client_id)
+                .and_then(|client| client.channel_id)
+                == Some(self_channel);
+            if !in_current {
+                return Vec::new();
             }
+            let is_self = connection.self_client_id == Some(event.client_id);
+            let ready = connection.phase == Phase::Ready;
+            let before = connection
+                .clients
+                .get(&event.client_id)
+                .map(|client| connection.member_from_client(client));
+            let target = if event.status == 0 {
+                TalkStatus::Silent
+            } else if event.is_whisper {
+                TalkStatus::Whispering
+            } else {
+                TalkStatus::Talking
+            };
+            if let Some(client) = connection.clients.get_mut(&event.client_id) {
+                client.set_talk_status(target, now_ms);
+            }
+            let after = connection
+                .clients
+                .get(&event.client_id)
+                .map(|client| connection.member_from_client(client));
+            let activated = !is_current && ready && is_self && target != TalkStatus::Silent;
+            let member = if is_current && ready && before != after {
+                after
+            } else {
+                None
+            };
+            (activated, member)
+        };
+        if should_activate_connection {
+            self.current_connection_id = Some(connection_id);
+            return vec![SessionOutput::Reset(self.build_view(now_ms))];
+        }
+        if let Some(member) = updated_member {
+            return vec![SessionOutput::MemberUpdated {
+                member,
+                reason: REASON_CHANNEL_UPDATE.to_string(),
+            }];
         }
         Vec::new()
     }

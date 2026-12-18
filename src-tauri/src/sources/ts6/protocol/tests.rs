@@ -2119,7 +2119,167 @@ fn transport_disconnect_resets_without_activities() {
     let current = snapshot(&store);
     assert_eq!(current.sync_state, SyncState::Syncing);
     assert!(current.members.is_empty());
-    assert!(current.connection_id.is_none());
+    assert_eq!(current.connection_id, None);
     assert!(recorded_activities(&recorded).is_empty());
     assert!(session.disconnect(101).is_empty());
+}
+
+#[test]
+fn dual_ready_servers_switch_on_self_channel_move_mic_activation_or_self_talk_only() {
+    let (store, recorded) = new_store();
+    let mut session = Ts6Session::new();
+    let auth_outputs = apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "auth",
+            "status": {"code": 0, "message": "ok"},
+            "payload": {
+                "currentConnectionId": 2,
+                "connections": [
+                    {
+                        "id": 1,
+                        "clientId": 10,
+                        "status": 4,
+                        "properties": {"name": "Server-1"},
+                        "channelInfos": {
+                            "rootChannels": [
+                                {"id": "100", "parentId": "0", "properties": {"name": "S1-RoomA"}},
+                                {"id": "101", "parentId": "0", "properties": {"name": "S1-RoomB"}}
+                            ]
+                        },
+                        "clientInfos": [
+                            {
+                                "id": 10,
+                                "channelId": "100",
+                                "properties": {"nickname": "MeS1", "inputHardware": false, "inputDeactivated": false}
+                            },
+                            {
+                                "id": 11,
+                                "channelId": "100",
+                                "properties": {"nickname": "PeerA", "inputHardware": true, "inputDeactivated": false}
+                            },
+                            {
+                                "id": 12,
+                                "channelId": "101",
+                                "properties": {"nickname": "PeerB", "inputHardware": true, "inputDeactivated": false}
+                            }
+                        ]
+                    },
+                    {
+                        "id": 2,
+                        "clientId": 20,
+                        "status": 4,
+                        "properties": {"name": "Server-2"},
+                        "channelInfos": {
+                            "rootChannels": [
+                                {"id": "200", "parentId": "0", "properties": {"name": "S2-Lobby"}}
+                            ]
+                        },
+                        "clientInfos": [
+                            {
+                                "id": 20,
+                                "channelId": "200",
+                                "properties": {"nickname": "MeS2", "inputHardware": true, "inputDeactivated": false}
+                            },
+                            {
+                                "id": 21,
+                                "channelId": "200",
+                                "properties": {"nickname": "PeerS2", "inputHardware": true, "inputDeactivated": false}
+                            }
+                        ]
+                    }
+                ]
+            }
+        }),
+        10,
+    );
+    assert!(matches!(auth_outputs.as_slice(), [SessionOutput::Reset(_)]));
+    assert_eq!(session.current_connection_id(), Some(2));
+    assert_eq!(snapshot(&store).channel_name.as_deref(), Some("S2-Lobby"));
+
+    // 1. 后台服务器 1 上其他成员发言或移动，绝不抢占当前显示的服务器 2
+    let peer_talk = apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "talkStatusChanged",
+            "payload": {"connectionId": 1, "clientId": 11, "isWhisper": false, "status": 1}
+        }),
+        20,
+    );
+    assert!(peer_talk.is_empty());
+    let peer_move = apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "clientMoved",
+            "payload": {"connectionId": 1, "clientId": 11, "newChannelId": "101", "oldChannelId": "100"}
+        }),
+        21,
+    );
+    assert!(peer_move.is_empty());
+    assert_eq!(session.current_connection_id(), Some(2));
+    assert_eq!(snapshot(&store).channel_name.as_deref(), Some("S2-Lobby"));
+
+    // 2. 自己在服务器 1 切换频道（RoomA -> RoomB），立即切回显示服务器 1 的 RoomB 且不产生虚假动态条
+    let self_move = apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "clientMoved",
+            "payload": {"connectionId": 1, "clientId": 10, "newChannelId": "101", "oldChannelId": "100"}
+        }),
+        30,
+    );
+    assert!(matches!(self_move.as_slice(), [SessionOutput::Reset(_)]));
+    assert_eq!(session.current_connection_id(), Some(1));
+    let s1 = snapshot(&store);
+    assert_eq!(s1.server_name.as_deref(), Some("Server-1"));
+    assert_eq!(s1.channel_name.as_deref(), Some("S1-RoomB"));
+    assert_eq!(member_ids(&s1), vec!["ts6:1:10", "ts6:1:11", "ts6:1:12"]);
+    assert!(recorded_activities(&recorded).is_empty());
+
+    // 3. 在服务器 2 上重新激活麦克风（先置 inputHardware=false 再激活为 true），立即切回服务器 2
+    let _ = apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "clientPropertiesUpdated",
+            "payload": {"connectionId": 2, "clientId": 20, "properties": {"inputHardware": false}}
+        }),
+        40,
+    );
+    assert_eq!(session.current_connection_id(), Some(1));
+    let mic_activate = apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "clientPropertiesUpdated",
+            "payload": {"connectionId": 2, "clientId": 20, "properties": {"inputHardware": true}}
+        }),
+        50,
+    );
+    assert!(matches!(mic_activate.as_slice(), [SessionOutput::Reset(_)]));
+    assert_eq!(session.current_connection_id(), Some(2));
+    assert_eq!(snapshot(&store).server_name.as_deref(), Some("Server-2"));
+
+    // 4. 自己在后台服务器 1 开口发言，立即切回显示服务器 1 且自身亮灯
+    let self_talk = apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "talkStatusChanged",
+            "payload": {"connectionId": 1, "clientId": 10, "isWhisper": false, "status": 1}
+        }),
+        60,
+    );
+    assert!(matches!(self_talk.as_slice(), [SessionOutput::Reset(_)]));
+    assert_eq!(session.current_connection_id(), Some(1));
+    let s1_talking = snapshot(&store);
+    assert_eq!(
+        member_by_id(&s1_talking, "ts6:1:10").talk_status,
+        TalkStatus::Talking
+    );
+    assert!(recorded_activities(&recorded).is_empty());
 }
