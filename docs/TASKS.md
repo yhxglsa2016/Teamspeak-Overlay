@@ -7,8 +7,8 @@
 > **执行总纲**：[AGENTS.md](../AGENTS.md)  
 > **目标平台**：Windows 10 / 11 x64  
 > **执行顺序**：M0 → M1 → M2 → M3 → M4  
-> **任务总数**：28 项 · 已完成 19 项
-> **当前阶段**：**M3（TS3 Native Plugin 与可信 TCP Bridge）**进行中（已完成 `M3-T1`～`M3-T3`，正在推进 `M3-T4`）
+> **任务总数**：28 项 · 已完成 19 项（另有 `M3-T4` 代码与自动化门禁全 PASS，待实机 `T301`）
+> **当前阶段**：**M3（TS3 Native Plugin 与可信 TCP Bridge）**进行中（`M3-T1`～`M3-T3` 已完成，`M3-T4` 代码与自动化门禁已合入 `dev` 待实机；当前暂停等待用户指令）
 
 ---
 
@@ -824,7 +824,7 @@ pnpm exec tauri build --no-bundle
   - 覆盖 `C02` 的 Server 侧行为。
   - 检查 `config.json`、前端状态及全级别日志无密钥。
 
-#### - [ ] M3-T4 TS3 SDK 回调、当前 Handler 与频道快照
+#### - [ ] M3-T4 TS3 SDK 回调、当前 Handler 与频道快照 ⏳ 待实机
 
 - **依赖**：M2-T4。
 - **依据**：PRD §3.4.1～§3.4.2；DEV_STANDARDS §3.3。
@@ -1429,14 +1429,14 @@ flowchart TD
 | 应用主图标原稿 | 已就绪 `assets/icons/raw/app-icon.jpg` |
 | 托盘图标原稿 | 已就绪 `assets/icons/raw/tray-icon.jpg` |
 | 状态图标参考合图 | 已就绪 `assets/icons/raw/status-icons-sheet.jpg` |
-| 当前实施阶段 | **M3（TS3 Native Plugin 与可信 TCP Bridge）**进行中（已完成 M3-T1～M3-T3，正在推进 M3-T4） |
-| 已完成原子任务 | 19 / 28（M0-T1～M0-T3、M1-T1～M1-T9、M2-T1～M2-T4、M3-T1～M3-T3） |
+| 当前实施阶段 | **M3（TS3 Native Plugin 与可信 TCP Bridge）**进行中（`M3-T1`～`M3-T3` 完成，`M3-T4` 代码与自动化门禁已合入 `dev` `⏳ 待实机`） |
+| 已完成原子任务 | 19 / 28（M0-T1～M0-T3、M1-T1～M1-T9、M2-T1～M2-T4、M3-T1～M3-T3；另 `M3-T4` 代码与自动化门禁已合入 `dev`，待实机 `T301` 后勾选） |
 | 已通过阶段门禁 | 3 / 5（G0 PASS、G1 PASS、G2 PASS） |
 | 最终验收用例 | 0 / 19（M1 阶段 `W01～W04`、`C01`、`S01～S03` 与 M2 阶段 `T601～T604`、`A01` 首次实机验收通过，全量 19 项最终回归于 M4 统一勾销） |
-| 下一批可执行任务 | 执行 **M3-T4**（TS3 SDK 回调、当前 Handler 与频道快照），完成后停下汇报并等待后续指令 |
+| 下一批可执行任务 | 待用户指令后启动 **M3-T5**（插件有界队列、状态合并与溢出恢复）→ M3-T6 → M3-T7 → G3 |
 | 当前跨阶段阻塞 | 无 |
 
-**M3-T3 已完成并通过全量门禁合并至 `dev`（`4323e62`，230 项 Rust 单测 + 132 项前端单测），正在推进 M3-T4。**
+**M3-T1～M3-T4 代码与全量自动化门禁均已通过并合入 `dev`（`82f837f`，230 项 Rust 单测 + C++ `ctest` 2/2 + `pack-plugin.ps1` + 132 项前端单测），`M3-T4` 标为 `⏳ 待实机`（`T301` 可随 M3-T7 联调一并实机验收），当前暂停等待后续指令。**
 
 ---
 
@@ -1463,3 +1463,4 @@ flowchart TD
 | 2026-12-18 | v1.15 | M3-T1（跨语言 Bridge v1 NDJSON 协议编解码、64 KiB/512 KiB 限长与分片重组、B01/B02 共享合成夹具）合入 `dev`（`5b1e868`），Rust 198 项单测 + C++ `ctest` + `pack-plugin.ps1` + 前端 132 项单测全 PASS，勾选 M3-T1（17/28，M3 1/7）并启动 M3-T2。 |
 | 2026-12-18 | v1.16 | M3-T2（Rust Bridge Server、`127.0.0.1` + `SO_EXCLUSIVEADDRUSE`、双向 HMAC-SHA256 鉴权、5s/15s 超时、单会话 `busy` 互斥、断序重同步与有界停机）合入 `dev`（`736bd50`），Rust 216 项单测 + 前端 132 项单测全 PASS，勾选 M3-T2（18/28，M3 2/7）并启动 M3-T3。 |
 | 2026-12-18 | v1.17 | M3-T3（256-bit `BridgeSecret` + CurrentUser DPAPI、`ts3_bridge.ini` 原子派生与受限 DACL、启动自愈、`set_ts3_bridge_port` 原子切换与失败回滚）合入 `dev`（`4323e62`），Rust 230 项单测 + 前端 132 项单测全 PASS，勾选 M3-T3（19/28，M3 3/7）并启动 M3-T4。 |
+| 2026-12-18 | v1.18 | M3-T4（TS3 SDK RAII `freeMemory`、18 个回调导出、当前 Handler 跟踪与 `T301` 频道快照、C ABI 异常保护与 SDK 替身测试）合入 `dev`（`82f837f`），C++ `ctest` 2/2 + `pack-plugin.ps1` + Rust 230 项单测 + 前端 132 项单测全 PASS，标记 `M3-T4` `⏳ 待实机` 并暂停等待后续指令。 |
