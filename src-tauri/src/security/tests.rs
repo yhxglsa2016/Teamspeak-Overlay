@@ -107,6 +107,45 @@ fn corrupt_ciphertext_reports_error_and_recovers_after_clear_and_save(
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn bridge_secret_is_256_bit_and_dpapi_base64_round_trips() -> Result<(), Box<dyn std::error::Error>>
+{
+    let first = generate_bridge_secret()?;
+    let second = generate_bridge_secret()?;
+    assert_eq!(first.expose().len(), BRIDGE_SECRET_BYTES);
+    assert_ne!(first.expose(), second.expose(), "随机密钥不得重复");
+    assert_eq!(format!("{first:?}"), "BridgeSecret([REDACTED])");
+
+    let token = protect_bridge_secret(&first)?;
+    assert!(!token.is_empty());
+    assert!(token
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')));
+    let hex: String = first
+        .expose()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert!(!token.contains(&hex));
+
+    let recovered = unprotect_bridge_secret(&token)?;
+    assert_eq!(recovered.expose(), first.expose());
+    assert!(matches!(
+        unprotect_bridge_secret("not-base64!"),
+        Err(SecurityError::UnprotectFailed)
+    ));
+    assert!(matches!(
+        unprotect_bridge_secret("QUJDREVGR0g="),
+        Err(SecurityError::UnprotectFailed)
+    ));
+    let mut tampered = token.clone();
+    tampered.pop();
+    tampered.push(if tampered.ends_with('A') { 'B' } else { 'A' });
+    assert!(unprotect_bridge_secret(&tampered).is_err());
+    Ok(())
+}
+
 #[test]
 fn secure_zero_slice_clears_every_byte() {
     let mut buffer = b"SUPER_SECRET_KEY_12345".to_vec();

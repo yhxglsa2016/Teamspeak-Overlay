@@ -3,4 +3,8 @@ mod dpapi;
 #[cfg(test)]
 mod tests;
 
-pub use dpapi::{protect_bytes, unprotect_bytes, SecurityError, Ts6ApiKeyStore, TS6_API_KEY_FILE};
+pub use dpapi::{
+    generate_bridge_secret, protect_bridge_secret, protect_bytes, unprotect_bridge_secret,
+    unprotect_bytes, BridgeSecret, SecurityError, Ts6ApiKeyStore, BRIDGE_SECRET_BYTES,
+    TS6_API_KEY_FILE,
+};

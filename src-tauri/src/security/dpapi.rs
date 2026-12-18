@@ -5,7 +5,7 @@
 //! frontend payloads.
 
 use std::{
-    env, fs,
+    env, fmt, fs,
     io::{self, Write},
     path::{Path, PathBuf},
     sync::atomic::{compiler_fence, AtomicU64, Ordering},
@@ -14,6 +14,8 @@ use std::{
 use thiserror::Error;
 
 pub const TS6_API_KEY_FILE: &str = "ts6_apikey.dpapi";
+/// Bridge 共享密钥固定为 256-bit（32 字节）。
+pub const BRIDGE_SECRET_BYTES: usize = 32;
 const TEMP_PREFIX: &str = "ts6_apikey.tmp";
 
 static FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -32,6 +34,8 @@ pub enum SecurityError {
     Unsupported,
     #[error("密钥内容无效")]
     InvalidSecret,
+    #[error("生成 Bridge 随机密钥失败")]
+    RandomUnavailable,
     #[error("{operation}失败")]
     Io {
         operation: &'static str,
@@ -221,6 +225,158 @@ pub fn protect_bytes(_plaintext: &[u8]) -> Result<Vec<u8>, SecurityError> {
 #[cfg(not(windows))]
 pub fn unprotect_bytes(_ciphertext: &[u8]) -> Result<Vec<u8>, SecurityError> {
     Err(SecurityError::Unsupported)
+}
+
+const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(bytes: &[u8]) -> String {
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = u32::from(chunk[0]);
+        let second = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let third = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let triple = (first << 16) | (second << 8) | third;
+        encoded.push(BASE64_TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        encoded.push(BASE64_TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            encoded.push(BASE64_TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            encoded.push('=');
+        }
+        if chunk.len() > 2 {
+            encoded.push(BASE64_TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            encoded.push('=');
+        }
+    }
+    encoded
+}
+
+fn base64_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn base64_decode(text: &str) -> Result<Vec<u8>, SecurityError> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return Err(SecurityError::UnprotectFailed);
+    }
+    let mut decoded = Vec::with_capacity(bytes.len() / 4 * 3);
+    let total_chunks = bytes.len() / 4;
+    for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = index + 1 == total_chunks;
+        let padding = match (chunk[2], chunk[3]) {
+            (b'=', b'=') => 2,
+            (_, b'=') => 1,
+            _ => 0,
+        };
+        if padding > 0 && !is_last {
+            return Err(SecurityError::UnprotectFailed);
+        }
+        let active = 4 - padding;
+        let mut values = [0u8; 4];
+        for (slot, byte) in chunk[..active].iter().enumerate() {
+            values[slot] = base64_value(*byte).ok_or(SecurityError::UnprotectFailed)?;
+        }
+        let triple = (u32::from(values[0]) << 18)
+            | (u32::from(values[1]) << 12)
+            | (u32::from(values[2]) << 6)
+            | u32::from(values[3]);
+        decoded.push(((triple >> 16) & 0xff) as u8);
+        if padding < 2 {
+            decoded.push(((triple >> 8) & 0xff) as u8);
+        }
+        if padding < 1 {
+            decoded.push((triple & 0xff) as u8);
+        }
+    }
+    Ok(decoded)
+}
+
+/// RAII guard for the 256-bit Bridge shared secret. The buffer is volatile-zeroed on drop and
+/// never works out its plaintext bytes through `Debug` or `Display`.
+pub struct BridgeSecret {
+    bytes: [u8; BRIDGE_SECRET_BYTES],
+}
+
+impl BridgeSecret {
+    pub fn from_bytes(bytes: [u8; BRIDGE_SECRET_BYTES]) -> Self {
+        Self { bytes }
+    }
+
+    pub fn expose(&self) -> &[u8; BRIDGE_SECRET_BYTES] {
+        &self.bytes
+    }
+}
+
+impl fmt::Debug for BridgeSecret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("BridgeSecret([REDACTED])")
+    }
+}
+
+impl Drop for BridgeSecret {
+    fn drop(&mut self) {
+        secure_zero_slice(&mut self.bytes);
+    }
+}
+
+/// Generate a cryptographically random 256-bit Bridge shared secret via Windows CNG.
+#[cfg(windows)]
+pub fn generate_bridge_secret() -> Result<BridgeSecret, SecurityError> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    };
+
+    let mut bytes = [0u8; BRIDGE_SECRET_BYTES];
+    // SAFETY: `bytes` is a live, writable 32-byte buffer and `BCryptGenRandom` writes exactly
+    // `bytes.len()` bytes into it; nullptr selects the system preferred RNG provider.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        secure_zero_slice(&mut bytes);
+        return Err(SecurityError::RandomUnavailable);
+    }
+    Ok(BridgeSecret { bytes })
+}
+
+#[cfg(not(windows))]
+pub fn generate_bridge_secret() -> Result<BridgeSecret, SecurityError> {
+    Err(SecurityError::Unsupported)
+}
+
+/// Protect the Bridge shared secret with CurrentUser DPAPI and encode the ciphertext as Base64
+/// for the derived `tokenDpapi` field.
+pub fn protect_bridge_secret(secret: &BridgeSecret) -> Result<String, SecurityError> {
+    let ciphertext = protect_bytes(secret.expose())?;
+    Ok(base64_encode(&ciphertext))
+}
+
+/// Decode and decrypt `tokenDpapi`, verifying the recovered plaintext is exactly 32 bytes.
+pub fn unprotect_bridge_secret(token_dpapi: &str) -> Result<BridgeSecret, SecurityError> {
+    let ciphertext = base64_decode(token_dpapi)?;
+    let mut plaintext = unprotect_bytes(&ciphertext)?;
+    if plaintext.len() != BRIDGE_SECRET_BYTES {
+        secure_zero_slice(&mut plaintext);
+        return Err(SecurityError::InvalidSecret);
+    }
+    let mut bytes = [0u8; BRIDGE_SECRET_BYTES];
+    bytes.copy_from_slice(&plaintext);
+    secure_zero_slice(&mut plaintext);
+    Ok(BridgeSecret { bytes })
 }
 
 /// Rust-owned persistent storage for the TS6 Remote Apps `apiKey`.

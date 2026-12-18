@@ -70,11 +70,15 @@ pub(crate) fn shutdown_app(app: &AppHandle) {
     let mock_state = app.try_state::<sources::mock::MockEngine>();
     let timer_state = app.try_state::<Option<ArbiterDeadlineTimer>>();
     let timer = timer_state.as_deref().and_then(Option::as_ref);
-    tauri::async_runtime::block_on(stop_all_background_services(
-        runtime,
-        mock_state.as_deref(),
-        timer,
-    ));
+    let bridge_runtime = app
+        .try_state::<Option<Arc<config::bridge::BridgeRuntime>>>()
+        .and_then(|state| (*state).clone());
+    tauri::async_runtime::block_on(async {
+        stop_all_background_services(runtime, mock_state.as_deref(), timer).await;
+        if let Some(bridge) = bridge_runtime {
+            bridge.shutdown().await;
+        }
+    });
     app.exit(0);
 }
 
@@ -103,8 +107,27 @@ pub fn run() -> Result<(), StartupError> {
                     config::AppConfig::default()
                 }
             };
+            let config_ready = config.is_ok();
             app.manage(config);
             app.manage(commands::config::ConfigSyncCoordinator::new());
+            let bridge_runtime: Option<Arc<config::bridge::BridgeRuntime>> = if config_ready {
+                let async_handle = tauri::async_runtime::handle();
+                let tokio_handle = async_handle.inner().clone();
+                let _entered = tokio_handle.enter();
+                match config::bridge::BridgeRuntime::initialize_app_data(
+                    &initial_config,
+                    |_event| {},
+                ) {
+                    Ok(runtime) => Some(Arc::new(runtime)),
+                    Err(error) => {
+                        tracing::warn!(%error, "TS3 Bridge 初始化失败");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            app.manage(bridge_runtime);
 
             let initial_source_mode: domain::DataSourceMode =
                 initial_config.data_source.mode.into();
@@ -257,6 +280,7 @@ pub fn run() -> Result<(), StartupError> {
             commands::mock::trigger_mock_action,
             commands::mock::stop_mock,
             commands::ts6::repair_ts6_pairing,
+            commands::bridge::set_ts3_bridge_port,
         ])
         .run(tauri::generate_context!())
         .map_err(StartupError::Runtime)
@@ -314,7 +338,8 @@ mod tests {
                 "allow-start-mock-random",
                 "allow-trigger-mock-action",
                 "allow-stop-mock",
-                "allow-repair-ts6-pairing"
+                "allow-repair-ts6-pairing",
+                "allow-set-ts3-bridge-port"
             ])
         );
         assert_eq!(

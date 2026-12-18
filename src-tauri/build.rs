@@ -23,6 +23,7 @@ fn main() -> tauri_build::Result<()> {
             "trigger_mock_action",
             "stop_mock",
             "repair_ts6_pairing",
+            "set_ts3_bridge_port",
         ]),
     ))
 }

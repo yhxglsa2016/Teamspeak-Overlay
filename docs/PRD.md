@@ -294,6 +294,7 @@ export interface ChannelActivityEvent {
     - `config.json` **不包含任何密钥**；TS6 `apiKey` 始终仅由 Rust 后端通过 Windows DPAPI（CurrentUser）加解密管理。
     - Bridge 256-bit 随机共享密钥由 Rust 生成，并以 **Base64 编码的 DPAPI（CurrentUser）密文 `tokenDpapi`** 写入派生文件 `%APPDATA%\TeamSpeakOverlay\ts3_bridge.ini`（仅含 `port` 与 `tokenDpapi`，文件 ACL 限制当前用户访问）。
     - TS3 C++ 插件读取 `ts3_bridge.ini` 后，通过 Windows 原生 `CryptUnprotectData`（`crypt32.lib`）在内存中解密 `tokenDpapi` 并用于 HMAC 计算，**严禁落盘明文**。（说明：CurrentUser DPAPI 用于防静态明文泄露与跨用户读取，不承诺隔离同 Windows 用户下的恶意进程。）
+    - **派生 INI 格式冻结（M3-T3）**：`ts3_bridge.ini` 固定为 UTF-8 无 BOM、CRLF 行尾，首行节名 `[bridge]`，随后仅含 `port=<1024..=65535 十进制>` 与 `tokenDpapi=<标准 Base64（含 padding）的 CurrentUser DPAPI 密文>` 两行，禁止额外字段/注释/BOM；写入采用同目录临时文件写入并 `sync_all()` 后原子替换，并在文件上设置受保护 DACL（仅当前用户 SID、SYSTEM 与 Administrators 可完全访问），TS3 插件只读。每次启动校验格式、端口与密文可解密性：缺失、格式损坏或密文无法解密时重新生成 256-bit 密钥并重写 INI；仅端口漂移时保留原有效密钥并原子同步端口。
   - **线协议握手流程**（超时 5 秒，HMAC 算法固定为 **HMAC-SHA256**，Nonce 为 16 字节小写 hex，证明值为小写 hex；v1.0 仅允许 1 个已认证插件会话，新合法连接替代旧死连接）：
     1. Plugin → Server：`{"v":1,"type":"hello","pluginVersion":"1.0.0","ts3ApiVersion":26,"clientNonce":"<32hex>","tsMs":...}`
     2. Server → Plugin：`{"v":1,"type":"challenge","serverNonce":"<32hex>","serverProof":"<hmac_sha256(token, clientNonce + ':' + serverNonce)>"}`
@@ -449,6 +450,7 @@ export interface ChannelActivityEvent {
   - 写入时同步同目录临时文件，Windows 用 `MoveFileExW` 原子替换（`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`）。替换成功后才更新内存配置；失败时保留上次成功保存的配置。
   - **字段级补丁与竞态防护**：`ConfigStore::apply_patch` 在配置互斥锁内基于最新已提交状态合并 `AppConfigPatch`（仅允许 `dataSource` 的 `mode` / `defaultPreferred` / `ts6Port` / `ts3BridgePort` 与 `overlays.voice` 的 `maxVisibleUsers` / `bgOpacity` / `scale` / `accentColor` / `align` / `activityFeedEnabled` / `activityFeedDurationSec`），校验后原子写盘并返回合并后的最新完整 `AppConfig`。补丁严格拒绝未知字段、越界字段、`locked` 与任何密钥字段；外观/行为补丁不携带 `visible` / `x` / `y` / `monitorId`，因此不会覆盖由拖拽或托盘刚刚落盘的最新位置/显隐状态。设置页对连续滑块输入按 `120ms` 合并补丁并串行提交 `patch_config`，避免高频整份写盘；悬浮窗位置/显隐持久化或配置应用失败时，命令显式向前端返回错误并刷新最新配置，不再静默吞掉写盘错误。
   - **端口修改原子流程与失败恢复**：校验端口合法性且不与 TS6 端口相同 → 尝试绑定新端口（`SO_EXCLUSIVEADDRUSE`）→ 绑定成功后先原子写入 `config.json` 再原子重写 `ts3_bridge.ini`；若 INI 写入失败则回滚 `config.json` 与监听端口并报错；每次启动时主动校验并重新派生 `ts3_bridge.ini` 以自愈历史不一致。
+  - **M3-T3 运行时端口切换实现**：主窗口专用命令 `set_ts3_bridge_port({ port })` 执行上述事务并返回生效端口数值（不返回密钥或 `tokenDpapi`）；每次切换生成新的 256-bit Bridge 共享密钥与 `tokenDpapi`，先绑定新监听再提交主配置与派生 INI，成功后停止旧监听并释放旧端口；主配置或 INI 任一步失败时停止新监听、回滚主配置与派生 INI 并保持原监听与旧密钥有效。应用启动时初始化 Bridge 派生文件与监听，退出时优雅停止监听释放端口。
 - **密钥安全与窗口权限**：
   - TS6 `apiKey`（仅 Rust）与 Bridge 共享 `tokenDpapi`（Rust 加密、C++ 插件内存解密）均由 **Windows DPAPI（CurrentUser）** 保护，不进入前端 React 状态、不落明文到 `config.json` 或 `ts3_bridge.ini`、Debug 原始日志同样强制脱敏。
   - Tauri v2 Capabilities 与自定义 Command 均显式按窗口鉴权（校验 `window.label()`）：`overlay-voice` 仅允许只读拉取状态、保存自身拖拽坐标与触发自身锁定；配置修改/配对/托盘控制仅限 `main` 窗口调用。
@@ -573,3 +575,4 @@ export interface ChannelActivityEvent {
 | 2026-12-18 | 后续演进规划同步：在 §1.3 与 §9 末尾新增 v1.1「多服务器同屏上下展示悬浮窗（TS6 & TS3）」规划，明确上下分组堆叠形态、TS6 多 `connectionId` 与 TS3 多 Handler 并发采集、多源聚合与 Mock 接管边界。 |
 | 2026-12-18 | M3-T1 同步：§3.4.3 冻结 v1 Bridge 线协议——补齐 `auth_err`、`ping`/`pong`、`resync_req` 完整结构，明确 `snapshot`/`snapshot_chunk`/`delta` 数据帧字段顺序、`bridgeSessionId`/`voiceSessionId`/`seq` 职责边界、64 KiB/512 KiB 与分片顺序校验规则，以及 `docs/fixtures/bridge/` 跨语言合成夹具清单。 |
 | 2026-12-18 | M3-T2 同步：§3.4.3 补充 Rust Bridge Server 监听安全、默认/可注入超时、双向鉴权与单会话 busy 互斥、未认证拦截、`seq` 断层与分片异常重同步、旧语音会话隔离、`BridgeEvent` 输出及有界停机释放端口约定。 |
+| 2026-12-18 | M3-T3 同步：§3.4.3 冻结 `ts3_bridge.ini` 派生格式（UTF-8 无 BOM、CRLF、`[bridge]` 节仅含 `port` 与 `tokenDpapi`、受限 DACL）及启动自愈规则；§6.1 补充主窗口命令 `set_ts3_bridge_port` 的原子切换、密钥轮换与失败回滚语义。 |

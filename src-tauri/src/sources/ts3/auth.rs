@@ -360,11 +360,19 @@ mod tests {
             &challenge.server_nonce,
             &challenge.server_proof
         ));
+        let mut tampered_proof = challenge.server_proof.clone();
+        let replacement = if tampered_proof.ends_with('0') {
+            '1'
+        } else {
+            '0'
+        };
+        tampered_proof.pop();
+        tampered_proof.push(replacement);
         assert!(!verify_server_proof(
             &token[..],
             client_nonce,
             &challenge.server_nonce,
-            &format!("{}0", &challenge.server_proof[..63])
+            &tampered_proof
         ));
 
         let wrong_proof = client_proof(&[0x11u8; 32], client_nonce, &challenge.server_nonce);

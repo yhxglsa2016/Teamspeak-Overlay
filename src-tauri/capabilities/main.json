@@ -23,6 +23,7 @@
     "allow-start-mock-random",
     "allow-trigger-mock-action",
     "allow-stop-mock",
-    "allow-repair-ts6-pairing"
+    "allow-repair-ts6-pairing",
+    "allow-set-ts3-bridge-port"
   ]
 }
