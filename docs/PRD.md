@@ -228,6 +228,8 @@ export interface ChannelActivityEvent {
    - 若两端同时 `ready == true`，优先级为：**自己最近 30 秒内实际发言的数据源 > 当前仍然有效的活动数据源（最短保持 10 秒防抖，但可被另一端“自己真实发言”或当前源失效立即打断） > 设置页配置的默认优先源（默认 TS6）**。
 4. 若两端均未就绪：`activeSource = "none"`，向语音悬浮窗发送空快照。
 
+> **内部接入模型（M2-T3）**：`src-tauri/src/sources/status.rs` 统一定义 `SourceSnapshotInput` / `SourceDeltaInput` / `SourceActivityInput`、`SourceStatusUpdate` 与就绪状态聚合辅助函数；`src-tauri/src/sources/arbiter.rs` 提供 `SourceArbiter` 与 `SourceResyncRequest`。快照、增量与进出动态必须携带当前仲裁会话的 `session_id` 与匹配 `source`，来自非活动源或过期源会话的输入一律丢弃且不污染 `VoiceStateStore`。自动仲裁中 `30_000ms` 自身发言窗口含边界（`<= 30_000ms`），`10_000ms` 活动源保持期在边界处解除；就绪源可通过 `report_self_talk` 独立上报自身真实发言（`Talking` / `Whispering`）以立即抢占。切换活动源、会话重置（含应用启动、自己切频道、服务器 Tab 切换、断线重连、客户端断开服务器、Mock 开关）或关闭 Mock 时，仲裁器返回对应真实源的完整快照重同步请求。
+
 ---
 
 ### 3.3 TS6（含 TS5）官方通道适配器规范
@@ -520,3 +522,4 @@ export interface ChannelActivityEvent {
 | 2026-12-18 | G1 实机零跳动升级：§4.2 与 §5.3 将向上展开动态条升级为固定 `76px` 透明槽位（底对齐堆叠、按最大 3 条高度稳定判向、编辑态位于虚线框外且 Win32 命中区同步偏移），增减成员与动态条进出时 HWND 顶部坐标零变化，彻底消除跨进程异步重绘导致的成员列表上下抖动。 |
 | 2026-12-18 | M2-T1 同步：§3.3 补充 TS6 DPAPI 密钥文件路径与原子替换、认证响应 `apiKey` 转发前移除、`Authenticated` 与 `Synchronizing → Ready` 分离、`Repair` 清钥重新配对、异常断连/超时进入 `Rejected`、连接/认证超时默认值及可注入抖动约定。 |
 | 2026-12-18 | M2-T2 同步：§3.3 补充归档脱敏样本 `connections[].status` 被遮蔽时的活跃快照回退容错、未知/遮蔽事件忽略规则，以及多连接并发当前连接跟踪、就绪切换、断线回退与静默重置/仅 Ready 生成进出动态的会话状态机约定。 |
+| 2026-12-18 | §3.2 补充 M2-T3 数据源输入模型（`sources::status`）、`SourceArbiter` 会话隔离与重同步请求、`30_000ms`/`10_000ms` 时间边界及 `report_self_talk` 抢占语义。 |
