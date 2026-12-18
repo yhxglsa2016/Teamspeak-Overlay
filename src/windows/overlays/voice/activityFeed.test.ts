@@ -127,6 +127,50 @@ describe("activityFeed 配置与基础规则", () => {
     expect(fresh.items.map((item) => item.eventId)).toEqual(["e3"]);
   });
 
+  it("关闭期间仍消费当前就绪会话事件，重新启用后绝不重播历史缓存", () => {
+    let state = readyFeed();
+    state = syncActivityFeed(state, snapshot, { enabled: false });
+    expect(state.enabled).toBe(false);
+
+    for (let index = 1; index <= 6; index += 1) {
+      state = applyActivityEvent(state, activity(`e${index}`), {
+        nowMs: 1000 + index * 400,
+        enabled: false,
+      });
+      expect(state.items).toEqual([]);
+    }
+    expect(state.seenEventIds).toEqual(
+      expect.arrayContaining(["e1", "e2", "e3", "e4", "e5", "e6"]),
+    );
+
+    // 非当前会话事件不会被记入当前会话已见集合
+    const stale = applyActivityEvent(
+      state,
+      activity("stale", { sessionId: "999" }),
+      { nowMs: 3000, enabled: false },
+    );
+    expect(stale.seenEventIds).not.toContain("stale");
+
+    state = syncActivityFeed(state, snapshot, { enabled: true });
+    expect(state.enabled).toBe(true);
+    expect(state.items).toEqual([]);
+
+    // voiceSync 缓存中的最近 3 条旧事件 e4..e6 不得在重新启用后重播
+    for (const eventId of ["e4", "e5", "e6"]) {
+      state = applyActivityEvent(state, activity(eventId), {
+        nowMs: 20_000,
+        durationSec: 4,
+      });
+    }
+    expect(state.items).toEqual([]);
+
+    const fresh = applyActivityEvent(state, activity("e7"), {
+      nowMs: 20_500,
+      durationSec: 4,
+    });
+    expect(fresh.items.map((item) => item.eventId)).toEqual(["e7"]);
+  });
+
   it("同步中与失效快照立即清空旧动态条并拒绝入队，不产生虚假进出提示", () => {
     let state = readyFeed();
     state = applyActivityEvent(state, activity("e1"), { nowMs: 1000 });
@@ -248,6 +292,37 @@ describe("resolveActivityFeedDirection 自动上下展开方向", () => {
     expect(
       resolveActivityFeedDirection({ logicalY: 10, requiredHeightPx: 0 }),
     ).toBe("below");
+  });
+
+  it("150% 缩放与真实上下剩余空间共同决定展开方向", () => {
+    // 3 条动态条基础高度 76px，150% 缩放后 114px；阈值 84px 缩放后 126px。
+    expect(
+      resolveActivityFeedDirection({
+        logicalY: 100,
+        availableTopPx: 100,
+        availableBottomPx: 693,
+        requiredHeightPx: 114,
+        topThresholdPx: 126,
+      }),
+    ).toBe("below");
+    expect(
+      resolveActivityFeedDirection({
+        logicalY: 110,
+        availableTopPx: 110,
+        availableBottomPx: 23,
+        requiredHeightPx: 114,
+        topThresholdPx: 126,
+      }),
+    ).toBe("above");
+    expect(
+      resolveActivityFeedDirection({
+        logicalY: 600,
+        availableTopPx: 600,
+        availableBottomPx: 193,
+        requiredHeightPx: 114,
+        topThresholdPx: 126,
+      }),
+    ).toBe("above");
   });
 
   it("上下空间都不足时向剩余空间更大的一侧展开", () => {

@@ -148,6 +148,30 @@ pub fn logical_to_physical(logical: f64, dpi: u32) -> i32 {
     (logical * f64::from(dpi) / f64::from(BASE_DPI)).round() as i32
 }
 
+fn normalized_user_scale(user_scale: f64) -> f64 {
+    if user_scale.is_finite() && user_scale > 0.0 {
+        user_scale
+    } else {
+        1.0
+    }
+}
+
+fn normalized_top_offset(top_offset_logical: f64) -> f64 {
+    if top_offset_logical.is_finite() && top_offset_logical > 0.0 {
+        top_offset_logical
+    } else {
+        0.0
+    }
+}
+
+/// 将动态条基础逻辑高度按用户缩放与 DPI 换算为物理像素临时顶部偏移。
+pub fn top_offset_physical_px(top_offset_logical: f64, user_scale: f64, dpi: u32) -> i32 {
+    logical_to_physical(
+        normalized_top_offset(top_offset_logical) * normalized_user_scale(user_scale),
+        dpi,
+    )
+}
+
 pub fn physical_to_logical(physical: i32, dpi: u32) -> i32 {
     let dpi = normalize_dpi(dpi);
     (f64::from(physical) * f64::from(BASE_DPI) / f64::from(dpi)).round() as i32
@@ -336,6 +360,168 @@ pub fn owner_monitor_for_rect(
         })
         .max_by_key(|(_, area)| *area)
         .map(|(monitor, _)| monitor)
+}
+
+fn try_anchored_placement(
+    monitor: &MonitorInfo,
+    logical_x: i32,
+    logical_y: i32,
+    base_logical: LogicalSize,
+    user_scale: f64,
+    top_offset_logical: f64,
+) -> Option<ResolvedPlacement> {
+    let dpi = monitor.effective_dpi();
+    let (width, height) = physical_size_for(base_logical, user_scale, dpi);
+    if monitor.work_area.width() < width || monitor.work_area.height() < height {
+        return None;
+    }
+    let anchor_x = monitor
+        .work_area
+        .left
+        .saturating_add(logical_to_physical(f64::from(logical_x), dpi));
+    let anchor_y = monitor
+        .work_area
+        .top
+        .saturating_add(logical_to_physical(f64::from(logical_y), dpi));
+    if anchor_x < monitor.work_area.left || anchor_x.saturating_add(width) > monitor.work_area.right
+    {
+        return None;
+    }
+    if anchor_y < monitor.work_area.top || anchor_y > monitor.work_area.bottom {
+        return None;
+    }
+    let offset_px = top_offset_physical_px(top_offset_logical, user_scale, dpi);
+    let max_y = monitor
+        .work_area
+        .bottom
+        .saturating_sub(height)
+        .max(monitor.work_area.top);
+    let y = anchor_y
+        .saturating_sub(offset_px)
+        .clamp(monitor.work_area.top, max_y);
+    Some(ResolvedPlacement {
+        physical_rect: PhysicalRect {
+            x: anchor_x,
+            y,
+            width,
+            height,
+        },
+        monitor_id: Some(monitor.id.clone()),
+        logical_x,
+        logical_y,
+        dpi,
+        work_area_logical_height: monitor.work_area_logical_height(),
+        fell_back_to_primary: false,
+    })
+}
+
+fn primary_safe_anchored_placement(
+    primary: &MonitorInfo,
+    base_logical: LogicalSize,
+    user_scale: f64,
+    top_offset_logical: f64,
+    fell_back_to_primary: bool,
+) -> ResolvedPlacement {
+    let mut placed =
+        primary_safe_placement(primary, base_logical, user_scale, fell_back_to_primary);
+    let offset_px = top_offset_physical_px(top_offset_logical, user_scale, placed.dpi);
+    let max_y = primary
+        .work_area
+        .bottom
+        .saturating_sub(placed.physical_rect.height)
+        .max(primary.work_area.top);
+    placed.physical_rect.y = placed
+        .physical_rect
+        .y
+        .saturating_sub(offset_px)
+        .clamp(primary.work_area.top, max_y);
+    placed
+}
+
+/// 按逻辑锚点坐标与临时顶部偏移解析窗口物理矩形：
+/// 成员锚点仍以 `saved.y` 为准，动态条向上展开时仅将 HWND 物理顶部临时上移，
+/// 并在当前显示器工作区内钳位保护；`logical_x/logical_y` 始终返回锚点逻辑坐标。
+pub fn resolve_anchored_placement(
+    saved: &VoiceOverlayPosition,
+    base_logical: LogicalSize,
+    user_scale: f64,
+    top_offset_logical: f64,
+    monitors: &[MonitorInfo],
+) -> ResolvedPlacement {
+    let offset = normalized_top_offset(top_offset_logical);
+    let Some(primary) = primary_monitor(monitors) else {
+        let (width, height) = physical_size_for(base_logical, user_scale, BASE_DPI);
+        let offset_px = top_offset_physical_px(offset, user_scale, BASE_DPI);
+        return ResolvedPlacement {
+            physical_rect: PhysicalRect {
+                x: SAFE_FALLBACK_LOGICAL_X,
+                y: SAFE_FALLBACK_LOGICAL_Y.saturating_sub(offset_px).max(0),
+                width,
+                height,
+            },
+            monitor_id: None,
+            logical_x: SAFE_FALLBACK_LOGICAL_X,
+            logical_y: SAFE_FALLBACK_LOGICAL_Y,
+            dpi: BASE_DPI,
+            work_area_logical_height: DEFAULT_WORK_AREA_LOGICAL_HEIGHT,
+            fell_back_to_primary: true,
+        };
+    };
+
+    if let Some(target_id) = saved.monitor_id.as_deref() {
+        if let Some(monitor) = monitors.iter().find(|item| item.id == target_id) {
+            if let Some(resolved) =
+                try_anchored_placement(monitor, saved.x, saved.y, base_logical, user_scale, offset)
+            {
+                return resolved;
+            }
+        }
+        return primary_safe_anchored_placement(primary, base_logical, user_scale, offset, true);
+    }
+
+    if let Some(resolved) =
+        try_anchored_placement(primary, saved.x, saved.y, base_logical, user_scale, offset)
+    {
+        return resolved;
+    }
+
+    let primary_dpi = primary.effective_dpi();
+    let candidate_x = primary
+        .work_area
+        .left
+        .saturating_add(logical_to_physical(f64::from(saved.x), primary_dpi));
+    let candidate_y = primary
+        .work_area
+        .top
+        .saturating_add(logical_to_physical(f64::from(saved.y), primary_dpi));
+    for monitor in monitors {
+        if monitor.id == primary.id {
+            continue;
+        }
+        let dpi = monitor.effective_dpi();
+        let (width, _) = physical_size_for(base_logical, user_scale, dpi);
+        if candidate_x < monitor.work_area.left
+            || candidate_x.saturating_add(width) > monitor.work_area.right
+            || candidate_y < monitor.work_area.top
+            || candidate_y > monitor.work_area.bottom
+        {
+            continue;
+        }
+        let logical_x = physical_to_logical(candidate_x - monitor.work_area.left, dpi);
+        let logical_y = physical_to_logical(candidate_y - monitor.work_area.top, dpi);
+        if let Some(resolved) = try_anchored_placement(
+            monitor,
+            logical_x,
+            logical_y,
+            base_logical,
+            user_scale,
+            offset,
+        ) {
+            return resolved;
+        }
+    }
+
+    primary_safe_anchored_placement(primary, base_logical, user_scale, offset, true)
 }
 
 pub fn ensure_rect_within_monitors(

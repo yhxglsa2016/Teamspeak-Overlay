@@ -231,11 +231,7 @@ function compareBySeatPriority(
     case 5:
       return compareBoolDesc(wasVisibleA, wasVisibleB) || compareText(a.id, b.id);
     case 6:
-      return (
-        compareBoolDesc(wasVisibleA, wasVisibleB) ||
-        compareText(a.nickname, b.nickname) ||
-        compareText(a.id, b.id)
-      );
+      return compareText(a.nickname, b.nickname) || compareText(a.id, b.id);
   }
 }
 

@@ -1,19 +1,27 @@
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex,
+};
 
-use crate::config::{AppConfig, VoiceOverlayPosition};
+use serde_json::Value;
+
+use crate::config::{AppConfig, ConfigStore, VoiceOverlayPosition};
 
 use super::{
     apply_lock_transition, apply_visibility_if_changed,
     layout::{
         capture_position, ensure_rect_within_monitors, is_rect_fully_visible, logical_to_physical,
-        physical_size_for, physical_to_logical, recompute_for_dpi_change, resolve_placement,
-        should_overlay_be_visible, LogicalSize, MonitorInfo, MonitorRect, PhysicalRect,
+        physical_size_for, physical_to_logical, recompute_for_dpi_change,
+        resolve_anchored_placement, resolve_placement, should_overlay_be_visible,
+        top_offset_physical_px, LogicalSize, MonitorInfo, MonitorRect, PhysicalRect,
         SAFE_FALLBACK_LOGICAL_X, SAFE_FALLBACK_LOGICAL_Y,
     },
     registry::{OverlayId, OverlayRegistry, OVERLAY_LYRICS},
     LockTransitionOps, ManagerState,
 };
 use crate::window_auth::OVERLAY_VOICE;
+
+static ANCHOR_TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 fn dual_mixed_dpi_monitors() -> Vec<MonitorInfo> {
     vec![
@@ -445,4 +453,133 @@ fn lock_and_visibility_transitions_skip_redundant_native_visibility_calls() {
     assert!(changed_hide);
     assert_eq!(calls, vec![false]);
     assert!(!state.lock().unwrap().actually_visible);
+}
+
+#[test]
+fn dynamic_feed_top_offset_shifts_physical_top_but_keeps_member_anchor_stable() {
+    let monitors = dual_mixed_dpi_monitors();
+    let member_size = LogicalSize {
+        width: 180.0,
+        height: 188.0,
+    };
+    let feed_height_logical = 75.0;
+    let full_size = LogicalSize {
+        width: 180.0,
+        height: 188.0 + feed_height_logical,
+    };
+
+    for (saved_y, user_scale) in [(700, 1.0), (700, 1.5), (820, 1.0)] {
+        let saved = VoiceOverlayPosition {
+            x: 120,
+            y: saved_y,
+            monitor_id: Some(r"\\.\DISPLAY1".into()),
+        };
+        let anchor = resolve_placement(&saved, member_size, user_scale, &monitors);
+        assert_eq!(anchor.logical_y, saved_y);
+        let anchor_top = anchor.physical_rect.y;
+        let offset_px = top_offset_physical_px(feed_height_logical, user_scale, 96);
+
+        let with_feed = resolve_anchored_placement(
+            &saved,
+            full_size,
+            user_scale,
+            feed_height_logical,
+            &monitors,
+        );
+        assert_eq!(with_feed.monitor_id.as_deref(), Some(r"\\.\DISPLAY1"));
+        assert_eq!(with_feed.logical_x, 120);
+        assert_eq!(with_feed.logical_y, saved_y);
+        assert_eq!(with_feed.physical_rect.y, anchor_top - offset_px);
+        // 成员列表屏幕 Y = 实际 HWND 顶部 + 临时物理偏移，与无动态条时完全一致。
+        assert_eq!(with_feed.physical_rect.y + offset_px, anchor_top);
+
+        let restored = resolve_anchored_placement(&saved, member_size, user_scale, 0.0, &monitors);
+        assert_eq!(restored.logical_y, saved_y);
+        assert_eq!(restored.physical_rect.y, anchor_top);
+    }
+}
+
+#[test]
+fn dynamic_feed_top_offset_is_clamped_to_work_area_top() {
+    let monitors = dual_mixed_dpi_monitors();
+    let saved = VoiceOverlayPosition {
+        x: 120,
+        y: 40,
+        monitor_id: Some(r"\\.\DISPLAY1".into()),
+    };
+    let full_size = LogicalSize {
+        width: 180.0,
+        height: 263.0,
+    };
+    let resolved = resolve_anchored_placement(&saved, full_size, 1.0, 75.0, &monitors);
+    assert_eq!(resolved.logical_y, 40);
+    assert_eq!(resolved.physical_rect.y, 0);
+}
+
+#[test]
+fn top_offset_is_runtime_only_and_never_changes_persisted_logical_y(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let sequence = ANCHOR_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let directory = std::env::temp_dir().join(format!(
+        "teamspeak-overlay-anchor-test-{}-{sequence}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir(&directory)?;
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let store = ConfigStore::open_in(&directory)?;
+        let mut config = store.get()?;
+        config.overlays.voice.x = 120;
+        config.overlays.voice.y = 700;
+        config.overlays.voice.monitor_id = Some(r"\\.\DISPLAY1".into());
+        store.update(config)?;
+
+        let monitors = dual_mixed_dpi_monitors();
+        let member_size = LogicalSize {
+            width: 180.0,
+            height: 188.0,
+        };
+        let full_size = LogicalSize {
+            width: 180.0,
+            height: 263.0,
+        };
+        let saved = VoiceOverlayPosition {
+            x: 120,
+            y: 700,
+            monitor_id: Some(r"\\.\DISPLAY1".into()),
+        };
+
+        let mut state = ManagerState::new(store.get()?.overlays.voice);
+        state.base_logical = full_size;
+        state.top_offset_logical = 75.0;
+        let with_feed = resolve_anchored_placement(&saved, full_size, 1.0, 75.0, &monitors);
+        assert!(!state.apply_placement(&with_feed));
+        assert_eq!(state.voice_config.x, 120);
+        assert_eq!(state.voice_config.y, 700);
+        assert_eq!(state.top_offset_logical, 75.0);
+
+        state.base_logical = member_size;
+        state.top_offset_logical = 0.0;
+        let restored = resolve_anchored_placement(&saved, member_size, 1.0, 0.0, &monitors);
+        assert!(!state.apply_placement(&restored));
+        assert_eq!(state.voice_config.x, 120);
+        assert_eq!(state.voice_config.y, 700);
+
+        store.save_voice_position(VoiceOverlayPosition {
+            x: state.voice_config.x,
+            y: state.voice_config.y,
+            monitor_id: state.voice_config.monitor_id.clone(),
+        })?;
+        let raw = std::fs::read(directory.join("config.json"))?;
+        let persisted: Value = serde_json::from_slice(&raw)?;
+        let voice = &persisted["overlays"]["voice"];
+        assert_eq!(voice["x"], 120);
+        assert_eq!(voice["y"], 700);
+        assert!(voice.get("topOffsetLogical").is_none());
+        assert!(voice.get("topOffset").is_none());
+        assert_eq!(store.get()?.overlays.voice.y, 700);
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&directory);
+    result
 }

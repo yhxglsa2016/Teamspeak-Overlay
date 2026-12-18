@@ -378,6 +378,99 @@ describe("voiceOverlayController 动态条与单次到期计时器", () => {
     expect(harness.clock.pendingAt()).toEqual([18_000]);
     harness.controller.dispose();
   });
+
+  it("关闭动态条期间消费事件，20 秒后重新启用不重播 e4..e6 且新事件 e7 正常显示", async () => {
+    const harness = createHarness(makeSnapshot([makeMember("m1")]), {
+      startMs: 1000,
+    });
+    await harness.controller.start();
+    harness.controller.setOverlayState({ activityFeedEnabled: false });
+    expect(harness.latest().activityItems).toEqual([]);
+
+    for (let index = 1; index <= 6; index += 1) {
+      const at = 1000 + index * 400;
+      harness.clock.advanceTo(at);
+      harness.net.emit(
+        voiceEvents.activity,
+        makeActivity(`e${index}`, "1", { nickname: `Member-${index}` }),
+      );
+      expect(harness.latest().activityItems).toEqual([]);
+    }
+
+    harness.clock.advanceTo(21_000);
+    harness.controller.setOverlayState({ activityFeedEnabled: true });
+    expect(harness.latest().activityItems).toEqual([]);
+
+    harness.clock.advanceTo(21_500);
+    harness.net.emit(
+      voiceEvents.activity,
+      makeActivity("e7", "1", { nickname: "Newcomer" }),
+    );
+    expect(harness.latest().activityItems.map((item) => item.eventId)).toEqual([
+      "e7",
+    ]);
+    harness.controller.dispose();
+  });
+
+  it("150% 缩放与真实上下剩余空间准确选择动态条展开方向", async () => {
+    const members = Array.from({ length: 5 }, (_, index) =>
+      makeMember(`m${index + 1}`, { nickname: `User ${index + 1}` }),
+    );
+
+    const nearTop = createHarness(makeSnapshot(members), {
+      startMs: 1000,
+      settings: {
+        logicalY: 100,
+        workAreaLogicalHeight: 1000,
+        scale: 1.5,
+      },
+    });
+    await nearTop.controller.start();
+    for (let index = 1; index <= 3; index += 1) {
+      nearTop.net.emit(
+        voiceEvents.activity,
+        makeActivity(`top-${index}`, "1"),
+      );
+    }
+    expect(nearTop.latest().activityDirection).toBe("below");
+    nearTop.controller.dispose();
+
+    const nearBottom = createHarness(makeSnapshot(members), {
+      startMs: 1000,
+      settings: {
+        logicalY: 110,
+        workAreaLogicalHeight: 340,
+        scale: 1.5,
+      },
+    });
+    await nearBottom.controller.start();
+    for (let index = 1; index <= 3; index += 1) {
+      nearBottom.net.emit(
+        voiceEvents.activity,
+        makeActivity(`bottom-${index}`, "1"),
+      );
+    }
+    expect(nearBottom.latest().activityDirection).toBe("above");
+    nearBottom.controller.dispose();
+
+    const midScreen = createHarness(makeSnapshot(members), {
+      startMs: 1000,
+      settings: {
+        logicalY: 600,
+        workAreaLogicalHeight: 1000,
+        scale: 1.5,
+      },
+    });
+    await midScreen.controller.start();
+    for (let index = 1; index <= 3; index += 1) {
+      midScreen.net.emit(
+        voiceEvents.activity,
+        makeActivity(`mid-${index}`, "1"),
+      );
+    }
+    expect(midScreen.latest().activityDirection).toBe("above");
+    midScreen.controller.dispose();
+  });
 });
 
 describe("voiceOverlayController 隐藏暂停与恢复最新状态", () => {
@@ -768,7 +861,11 @@ describe("voiceOverlayController 端到端剧本回放", () => {
     };
 
     emitJoin(guest, "join-1");
-    expect(harness.latest().slots.map((seat) => seat.member.id)).toEqual(baseSlotIds);
+    // 第 6 级沉默成员严格按 nickname/id 补位：Iris 在昵称序上先于 User m08，替换最低优先级所在行。
+    expect(harness.latest().slots.map((seat) => seat.member.id)).toEqual([
+      ...baseSlotIds.slice(0, 7),
+      "m09",
+    ]);
     expect(harness.latest().hiddenCount).toBe(1);
     expect(harness.latest().activityItems.map((item) => item.nickname)).toEqual(["Iris"]);
 
@@ -788,7 +885,10 @@ describe("voiceOverlayController 端到端剧本回放", () => {
       "leave-1",
       "join-2",
     ]);
-    expect(harness.latest().slots.map((seat) => seat.member.id)).toEqual(baseSlotIds);
+    expect(harness.latest().slots.map((seat) => seat.member.id)).toEqual([
+      ...baseSlotIds.slice(0, 7),
+      "m09",
+    ]);
     expect(harness.latest().hiddenCount).toBe(1);
 
     harness.clock.advance(200);
@@ -807,6 +907,10 @@ describe("voiceOverlayController 端到端剧本回放", () => {
       "join-2",
       "leave-2",
       "join-3",
+    ]);
+    expect(harness.latest().slots.map((seat) => seat.member.id)).toEqual([
+      ...baseSlotIds.slice(0, 7),
+      "m10",
     ]);
     expect(harness.latest().hiddenCount).toBe(1);
 

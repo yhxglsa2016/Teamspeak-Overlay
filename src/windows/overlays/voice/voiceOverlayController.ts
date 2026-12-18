@@ -5,6 +5,7 @@ import type {
   VoiceSnapshot,
 } from "../../../types/voice";
 import {
+  DEFAULT_ACTIVITY_TOP_THRESHOLD_PX,
   applyActivityEvent,
   getNextActivityExpiryAtMs,
   initialActivityFeedState,
@@ -32,12 +33,18 @@ import {
 export const ACTIVITY_ITEM_HEIGHT_PX = 22;
 export const ACTIVITY_ITEM_GAP_PX = 3;
 export const ACTIVITY_FEED_MARGIN_PX = 4;
+export const MEMBER_ROW_HEIGHT_PX = 26;
+export const MEMBER_ROW_GAP_PX = 2;
+export const OVERFLOW_BADGE_HEIGHT_PX = 20;
+export const OVERFLOW_BADGE_GAP_PX = 2;
+export const DEFAULT_WORK_AREA_LOGICAL_HEIGHT = 1040;
 
 export interface VoiceOverlaySettings {
   locked: boolean;
   actuallyVisible: boolean;
   hasValidData: boolean;
   logicalY: number;
+  workAreaLogicalHeight: number;
   maxVisibleUsers: number;
   activityFeedEnabled: boolean;
   activityFeedDurationSec: number;
@@ -52,6 +59,7 @@ export const DEFAULT_VOICE_OVERLAY_SETTINGS: VoiceOverlaySettings = {
   actuallyVisible: true,
   hasValidData: false,
   logicalY: 24,
+  workAreaLogicalHeight: DEFAULT_WORK_AREA_LOGICAL_HEIGHT,
   maxVisibleUsers: 8,
   activityFeedEnabled: true,
   activityFeedDurationSec: 4,
@@ -100,6 +108,7 @@ const SETTINGS_KEYS: readonly (keyof VoiceOverlaySettings)[] = [
   "actuallyVisible",
   "hasValidData",
   "logicalY",
+  "workAreaLogicalHeight",
   "maxVisibleUsers",
   "activityFeedEnabled",
   "activityFeedDurationSec",
@@ -117,13 +126,27 @@ function defaultClearTimeout(handle: TimerHandle): void {
   globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>);
 }
 
-function requiredActivityHeightPx(itemCount: number): number {
+export function requiredActivityHeightPx(itemCount: number): number {
   if (itemCount <= 0) return 0;
   return (
     itemCount * ACTIVITY_ITEM_HEIGHT_PX +
     (itemCount - 1) * ACTIVITY_ITEM_GAP_PX +
     ACTIVITY_FEED_MARGIN_PX
   );
+}
+
+export function requiredMemberHeightPx(
+  slotCount: number,
+  hasOverflow: boolean,
+): number {
+  if (slotCount <= 0) return 0;
+  const rows =
+    slotCount * MEMBER_ROW_HEIGHT_PX + (slotCount - 1) * MEMBER_ROW_GAP_PX;
+  return rows + (hasOverflow ? OVERFLOW_BADGE_HEIGHT_PX + OVERFLOW_BADGE_GAP_PX : 0);
+}
+
+function sanitizeScale(value: number): number {
+  return Number.isFinite(value) && value > 0 ? value : 1;
 }
 
 /**
@@ -332,12 +355,26 @@ export class VoiceOverlayController {
     const feed = this.activityFeed;
     const activityItems = feed.items;
     const nextActivityExpiryAtMs = getNextActivityExpiryAtMs(feed);
+    const scale = sanitizeScale(this.settings.scale);
+    const scaledRequiredHeight =
+      requiredActivityHeightPx(activityItems.length) * scale;
+    const scaledMemberHeight =
+      requiredMemberHeightPx(slots.length, hiddenCount > 0) * scale;
+    const availableTopPx = this.settings.logicalY;
+    const availableBottomPx = Math.max(
+      0,
+      this.settings.workAreaLogicalHeight -
+        (this.settings.logicalY + scaledMemberHeight),
+    );
     const activityDirection: ActivityFeedDirection =
       activityItems.length === 0
         ? "above"
         : resolveActivityFeedDirection({
             logicalY: this.settings.logicalY,
-            requiredHeightPx: requiredActivityHeightPx(activityItems.length),
+            availableTopPx,
+            availableBottomPx,
+            requiredHeightPx: scaledRequiredHeight,
+            topThresholdPx: DEFAULT_ACTIVITY_TOP_THRESHOLD_PX * scale,
           });
 
     const nextTimerAtMs = minNullable(nextRecomputeAtMs, nextActivityExpiryAtMs);

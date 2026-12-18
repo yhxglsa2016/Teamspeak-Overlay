@@ -18,9 +18,10 @@ use crate::{
 
 use self::{
     layout::{
-        ensure_rect_within_monitors, primary_monitor, primary_safe_placement, resolve_placement,
-        should_overlay_be_visible, work_area_logical_height_for, LogicalSize, PhysicalRect,
-        ResolvedPlacement, BASE_DPI, DEFAULT_WORK_AREA_LOGICAL_HEIGHT,
+        ensure_rect_within_monitors, owner_monitor_for_rect, primary_monitor,
+        primary_safe_placement, resolve_anchored_placement, resolve_placement,
+        should_overlay_be_visible, top_offset_physical_px, work_area_logical_height_for,
+        LogicalSize, PhysicalRect, ResolvedPlacement, BASE_DPI, DEFAULT_WORK_AREA_LOGICAL_HEIGHT,
         EDIT_WINDOW_MIN_LOGICAL_WIDTH, SAFE_FALLBACK_LOGICAL_X, SAFE_FALLBACK_LOGICAL_Y,
     },
     registry::{OverlayDescriptor, OverlayRegistry},
@@ -83,6 +84,8 @@ pub(crate) struct ManagerState {
     pub(crate) has_valid_data: bool,
     pub(crate) voice_config: VoiceOverlayConfig,
     pub(crate) base_logical: LogicalSize,
+    /// 动态条向上展开时的临时顶部偏移（仅运行态，不写入 config.json）
+    pub(crate) top_offset_logical: f64,
     pub(crate) work_area_logical_height: i32,
     pub(crate) fell_back_to_primary: bool,
 }
@@ -97,6 +100,7 @@ impl ManagerState {
             has_valid_data: false,
             voice_config: initial_voice,
             base_logical: LogicalSize::default(),
+            top_offset_logical: 0.0,
             work_area_logical_height: DEFAULT_WORK_AREA_LOGICAL_HEIGHT,
             fell_back_to_primary: false,
         }
@@ -315,6 +319,16 @@ impl OverlayManager {
     pub fn set_locked(&self, locked: bool) -> Result<OverlayStateSnapshot, String> {
         let mut ops = NativeLockOps { manager: self };
         let result = apply_lock_transition(&self.state, locked, &mut ops);
+        if result.is_ok() && !locked {
+            let pending_clear = self.lock().ok().and_then(|guard| {
+                (guard.top_offset_logical > 0.0).then_some((guard.base_logical, 0.0))
+            });
+            if let Some((size, offset)) = pending_clear {
+                if let Err(error) = self.apply_protected_size(size, offset) {
+                    tracing::warn!(%error, "解锁编辑态重置动态条临时偏移失败");
+                }
+            }
+        }
         if let Ok(snapshot) = self.snapshot() {
             self.emit_state(&snapshot);
             if result.is_ok() {
@@ -351,7 +365,7 @@ impl OverlayManager {
         &self,
         next_voice: VoiceOverlayConfig,
     ) -> Result<OverlayStateSnapshot, String> {
-        let (should_show, base_logical, scale_changed, position_changed) = {
+        let (should_show, base_logical, scale_changed, position_changed, top_offset) = {
             let mut guard = self.lock()?;
             let scale_changed = (guard.voice_config.scale - next_voice.scale).abs() > f64::EPSILON;
             let position_changed = guard.voice_config.x != next_voice.x
@@ -360,19 +374,43 @@ impl OverlayManager {
             guard.voice_config = next_voice.clone();
             let show =
                 should_overlay_be_visible(next_voice.visible, guard.locked, guard.has_valid_data);
-            (show, guard.base_logical, scale_changed, position_changed)
+            (
+                show,
+                guard.base_logical,
+                scale_changed,
+                position_changed,
+                guard.top_offset_logical,
+            )
         };
 
         if position_changed || scale_changed {
             let monitors = windows::enumerate_monitors();
+            let saved = VoiceOverlayPosition {
+                x: next_voice.x,
+                y: next_voice.y,
+                monitor_id: next_voice.monitor_id.clone(),
+            };
             let resolved = if position_changed {
                 windows::cancel_pending_drag_save();
-                let saved = VoiceOverlayPosition {
-                    x: next_voice.x,
-                    y: next_voice.y,
-                    monitor_id: next_voice.monitor_id.clone(),
-                };
-                resolve_placement(&saved, base_logical, next_voice.scale, &monitors)
+                if top_offset > 0.0 {
+                    resolve_anchored_placement(
+                        &saved,
+                        base_logical,
+                        next_voice.scale,
+                        top_offset,
+                        &monitors,
+                    )
+                } else {
+                    resolve_placement(&saved, base_logical, next_voice.scale, &monitors)
+                }
+            } else if top_offset > 0.0 {
+                resolve_anchored_placement(
+                    &saved,
+                    base_logical,
+                    next_voice.scale,
+                    top_offset,
+                    &monitors,
+                )
             } else {
                 match self.current_physical_rect() {
                     Some(current_rect) => ensure_rect_within_monitors(
@@ -381,14 +419,7 @@ impl OverlayManager {
                         next_voice.scale,
                         &monitors,
                     ),
-                    None => {
-                        let saved = VoiceOverlayPosition {
-                            x: next_voice.x,
-                            y: next_voice.y,
-                            monitor_id: next_voice.monitor_id.clone(),
-                        };
-                        resolve_placement(&saved, base_logical, next_voice.scale, &monitors)
-                    }
+                    None => resolve_placement(&saved, base_logical, next_voice.scale, &monitors),
                 }
             };
             windows::apply_layout_bounds(base_logical, next_voice.scale, resolved.physical_rect)?;
@@ -413,14 +444,18 @@ impl OverlayManager {
     }
 
     pub fn reset_position(&self) -> Result<OverlayStateSnapshot, String> {
-        let (base_logical, scale) = {
+        let (base_logical, scale, top_offset) = {
             let guard = self.lock()?;
-            (guard.base_logical, guard.voice_config.scale)
+            (
+                guard.base_logical,
+                guard.voice_config.scale,
+                guard.top_offset_logical,
+            )
         };
 
         windows::cancel_pending_drag_save();
         let monitors = windows::enumerate_monitors();
-        let resolved = match primary_monitor(&monitors) {
+        let base_resolved = match primary_monitor(&monitors) {
             Some(primary) => primary_safe_placement(primary, base_logical, scale, false),
             None => resolve_placement(
                 &VoiceOverlayPosition {
@@ -432,6 +467,21 @@ impl OverlayManager {
                 scale,
                 &monitors,
             ),
+        };
+        let resolved = if top_offset > 0.0 {
+            resolve_anchored_placement(
+                &VoiceOverlayPosition {
+                    x: base_resolved.logical_x,
+                    y: base_resolved.logical_y,
+                    monitor_id: base_resolved.monitor_id.clone(),
+                },
+                base_logical,
+                scale,
+                top_offset,
+                &monitors,
+            )
+        } else {
+            base_resolved
         };
 
         windows::apply_layout_bounds(base_logical, scale, resolved.physical_rect)?;
@@ -459,15 +509,24 @@ impl OverlayManager {
         Ok(snapshot)
     }
 
-    pub fn set_content_size(&self, logical_width: f64, logical_height: f64) -> Result<(), String> {
+    pub fn set_content_size(
+        &self,
+        logical_width: f64,
+        logical_height: f64,
+        top_offset_logical: Option<f64>,
+    ) -> Result<(), String> {
         if !logical_width.is_finite() || !logical_height.is_finite() {
             return Err("悬浮窗尺寸参数无效".into());
+        }
+        let top_offset = top_offset_logical.unwrap_or(0.0);
+        if !top_offset.is_finite() || top_offset < 0.0 {
+            return Err("悬浮窗顶部偏移参数无效".into());
         }
         let next_size = LogicalSize {
             width: logical_width.clamp(120.0, 600.0),
             height: logical_height.clamp(48.0, 900.0),
         };
-        self.apply_protected_size(next_size)?;
+        self.apply_protected_size(next_size, top_offset.min(900.0))?;
         if let Ok(snapshot) = self.snapshot() {
             self.emit_state(&snapshot);
         }
@@ -523,14 +582,46 @@ impl OverlayManager {
     }
 
     pub fn handle_drag_committed(&self, physical_rect: PhysicalRect) {
-        let (base_logical, scale) = {
+        let (base_logical, scale, top_offset) = {
             let Ok(guard) = self.state.lock() else {
                 return;
             };
-            (guard.base_logical, guard.voice_config.scale)
+            (
+                guard.base_logical,
+                guard.voice_config.scale,
+                guard.top_offset_logical,
+            )
         };
         let monitors = windows::enumerate_monitors();
-        let resolved = ensure_rect_within_monitors(physical_rect, base_logical, scale, &monitors);
+        let anchor_rect = if top_offset > 0.0 {
+            let dpi = owner_monitor_for_rect(physical_rect, &monitors)
+                .map(|monitor| monitor.effective_dpi())
+                .unwrap_or(BASE_DPI);
+            let offset_px = top_offset_physical_px(top_offset, scale, dpi);
+            PhysicalRect {
+                y: physical_rect.y.saturating_add(offset_px),
+                ..physical_rect
+            }
+        } else {
+            physical_rect
+        };
+        let anchor_resolved =
+            ensure_rect_within_monitors(anchor_rect, base_logical, scale, &monitors);
+        let resolved = if top_offset > 0.0 {
+            resolve_anchored_placement(
+                &VoiceOverlayPosition {
+                    x: anchor_resolved.logical_x,
+                    y: anchor_resolved.logical_y,
+                    monitor_id: anchor_resolved.monitor_id.clone(),
+                },
+                base_logical,
+                scale,
+                top_offset,
+                &monitors,
+            )
+        } else {
+            anchor_resolved
+        };
         if resolved.physical_rect != physical_rect {
             if let Err(error) = windows::set_bounds(resolved.physical_rect) {
                 tracing::warn!(%error, "拖拽越界后拉回工作区失败");
@@ -555,11 +646,15 @@ impl OverlayManager {
             return;
         };
 
-        let (base_logical, voice_config) = {
+        let (base_logical, voice_config, top_offset) = {
             let Ok(guard) = self.state.lock() else {
                 return;
             };
-            (guard.base_logical, guard.voice_config.clone())
+            (
+                guard.base_logical,
+                guard.voice_config.clone(),
+                guard.top_offset_logical,
+            )
         };
 
         let saved_monitor_exists = voice_config
@@ -567,12 +662,20 @@ impl OverlayManager {
             .as_deref()
             .is_none_or(|id| monitors.iter().any(|monitor| monitor.id == id));
 
-        let resolved = if !saved_monitor_exists {
-            let saved = VoiceOverlayPosition {
-                x: voice_config.x,
-                y: voice_config.y,
-                monitor_id: voice_config.monitor_id.clone(),
-            };
+        let saved = VoiceOverlayPosition {
+            x: voice_config.x,
+            y: voice_config.y,
+            monitor_id: voice_config.monitor_id.clone(),
+        };
+        let resolved = if top_offset > 0.0 {
+            resolve_anchored_placement(
+                &saved,
+                base_logical,
+                voice_config.scale,
+                top_offset,
+                &monitors,
+            )
+        } else if !saved_monitor_exists {
             resolve_placement(&saved, base_logical, voice_config.scale, &monitors)
         } else {
             ensure_rect_within_monitors(current_rect, base_logical, voice_config.scale, &monitors)
@@ -712,16 +815,25 @@ impl OverlayManager {
         if base_logical.width >= EDIT_WINDOW_MIN_LOGICAL_WIDTH {
             return Ok(());
         }
-        self.apply_protected_size(LogicalSize {
-            width: EDIT_WINDOW_MIN_LOGICAL_WIDTH,
-            height: base_logical.height,
-        })
+        self.apply_protected_size(
+            LogicalSize {
+                width: EDIT_WINDOW_MIN_LOGICAL_WIDTH,
+                height: base_logical.height,
+            },
+            0.0,
+        )
     }
 
-    fn apply_protected_size(&self, next_size: LogicalSize) -> Result<(), String> {
-        let (scale, saved) = {
+    fn apply_protected_size(
+        &self,
+        next_size: LogicalSize,
+        top_offset_logical: f64,
+    ) -> Result<(), String> {
+        let (scale, saved, previous_top_offset) = {
             let mut guard = self.lock()?;
             guard.base_logical = next_size;
+            let previous_top_offset = guard.top_offset_logical;
+            guard.top_offset_logical = top_offset_logical;
             (
                 guard.voice_config.scale,
                 VoiceOverlayPosition {
@@ -729,14 +841,19 @@ impl OverlayManager {
                     y: guard.voice_config.y,
                     monitor_id: guard.voice_config.monitor_id.clone(),
                 },
+                previous_top_offset,
             )
         };
         let monitors = windows::enumerate_monitors();
-        let resolved = match self.current_physical_rect() {
-            Some(current_rect) => {
-                ensure_rect_within_monitors(current_rect, next_size, scale, &monitors)
+        let resolved = if previous_top_offset > 0.0 || top_offset_logical > 0.0 {
+            resolve_anchored_placement(&saved, next_size, scale, top_offset_logical, &monitors)
+        } else {
+            match self.current_physical_rect() {
+                Some(current_rect) => {
+                    ensure_rect_within_monitors(current_rect, next_size, scale, &monitors)
+                }
+                None => resolve_placement(&saved, next_size, scale, &monitors),
             }
-            None => resolve_placement(&saved, next_size, scale, &monitors),
         };
         windows::apply_layout_bounds(next_size, scale, resolved.physical_rect)?;
         let position_adjusted = {

@@ -1,9 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import type { OverlayAlign } from "../../../../types/config";
 import type { ActivityFeedDirection, ActivityFeedItem } from "../activityFeed";
+import {
+  ACTIVITY_EXIT_DURATION_MS,
+  buildActivityFeedRenderItems,
+  computeActivityFeedLeaving,
+  removeActivityFeedLeaving,
+} from "../activityFeedView";
 import { sanitizeDisplayText } from "./textSanitizer";
-
-const ACTIVITY_EXIT_DURATION_MS = 160;
 
 export interface ActivityFeedProps {
   items: readonly ActivityFeedItem[];
@@ -11,6 +15,12 @@ export interface ActivityFeedProps {
   align?: OverlayAlign;
   /** 悬浮窗隐藏时暂停前端动画，避免后台 GPU/CPU 消耗 */
   paused?: boolean;
+  /** 关闭动态条时立即清空退场状态 */
+  enabled?: boolean;
+  /** 会话标识变化时立即清空退场状态，避免旧会话提示残留 */
+  sessionId?: string | null;
+  /** 渲染条目总数（含退场中的条目）变化回调，供上层同步临时锚点偏移 */
+  onRenderedCountChange?: (count: number) => void;
 }
 
 function prefersReducedMotion(): boolean {
@@ -22,52 +32,79 @@ function prefersReducedMotion(): boolean {
 
 /**
  * 进出频道临时动态条（docs/UI_SPEC.md §3.1 / §2.3）。
- * 纯文本渲染昵称，最多由上层控制在 3 条，支持上下展开与左右镜像。
+ * 纯文本渲染昵称，任意时刻最终渲染条目总数严格不超过 3 条，支持上下展开与左右镜像。
  */
 export function ActivityFeed({
   items,
   direction = "above",
   align = "left",
   paused = false,
+  enabled = true,
+  sessionId,
+  onRenderedCountChange,
 }: ActivityFeedProps) {
   const [leavingItems, setLeavingItems] = useState<readonly ActivityFeedItem[]>([]);
+  const leavingItemsRef = useRef<readonly ActivityFeedItem[]>([]);
   const previousItemsRef = useRef<readonly ActivityFeedItem[]>([]);
+  const currentSessionId =
+    sessionId !== undefined ? sessionId : (items[0]?.sessionId ?? null);
+  const previousSessionRef = useRef<string | null>(currentSessionId);
   const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
 
-  useEffect(() => {
-    const previous = previousItemsRef.current;
-    previousItemsRef.current = items;
+  const applyLeavingItems = (next: readonly ActivityFeedItem[]) => {
+    leavingItemsRef.current = next;
+    setLeavingItems(next);
+  };
 
-    if (paused || prefersReducedMotion()) {
-      setLeavingItems([]);
-      return;
-    }
-
-    const currentIds = new Set(items.map((item) => item.eventId));
-    const removed = previous.filter((item) => !currentIds.has(item.eventId));
-    if (removed.length === 0) return;
-
-    setLeavingItems((existing) => {
-      const known = new Set(existing.map((item) => item.eventId));
-      const merged = [...existing, ...removed.filter((item) => !known.has(item.eventId))];
-      return merged;
-    });
-
-    const timer = setTimeout(() => {
-      timersRef.current.delete(timer);
-      setLeavingItems((existing) =>
-        existing.filter((item) => !removed.some((gone) => gone.eventId === item.eventId)),
-      );
-    }, ACTIVITY_EXIT_DURATION_MS);
-    timersRef.current.add(timer);
-  }, [items, paused]);
-
-  useEffect(() => {
-    if (!paused) return;
+  const clearAllTimers = () => {
     for (const timer of timersRef.current) clearTimeout(timer);
     timersRef.current.clear();
-    setLeavingItems([]);
-  }, [paused]);
+  };
+
+  useEffect(() => {
+    const previousItems = previousItemsRef.current;
+    previousItemsRef.current = items;
+    const sessionChanged = previousSessionRef.current !== currentSessionId;
+    previousSessionRef.current = currentSessionId;
+
+    const immediateClear =
+      paused || !enabled || sessionChanged || prefersReducedMotion();
+    if (immediateClear) {
+      clearAllTimers();
+    }
+
+    const result = computeActivityFeedLeaving(
+      previousItems,
+      items,
+      leavingItemsRef.current,
+      {
+        paused,
+        enabled,
+        sessionChanged,
+        reducedMotion: prefersReducedMotion(),
+      },
+    );
+
+    const changed =
+      result.leavingItems.length !== leavingItemsRef.current.length ||
+      result.leavingItems.some(
+        (item, index) => item.eventId !== leavingItemsRef.current[index]?.eventId,
+      );
+    if (changed) {
+      applyLeavingItems(result.leavingItems);
+    }
+
+    if (result.newlyLeaving.length === 0) return;
+    const expiredIds = new Set(result.newlyLeaving.map((item) => item.eventId));
+    const timer = setTimeout(() => {
+      timersRef.current.delete(timer);
+      const next = removeActivityFeedLeaving(leavingItemsRef.current, expiredIds);
+      if (next !== leavingItemsRef.current) {
+        applyLeavingItems(next);
+      }
+    }, ACTIVITY_EXIT_DURATION_MS);
+    timersRef.current.add(timer);
+  }, [items, paused, enabled, currentSessionId]);
 
   useEffect(() => {
     const timers = timersRef.current;
@@ -77,13 +114,20 @@ export function ActivityFeed({
     };
   }, []);
 
-  const leavingIds = new Set(leavingItems.map((item) => item.eventId));
-  const rendered: Array<{ item: ActivityFeedItem; leaving: boolean }> = [
-    ...leavingItems.map((item) => ({ item, leaving: true })),
-    ...items
-      .filter((item) => !leavingIds.has(item.eventId))
-      .map((item) => ({ item, leaving: false })),
-  ];
+  const visibleLeavingItems =
+    paused || !enabled || prefersReducedMotion() ? [] : leavingItems;
+  const rendered = buildActivityFeedRenderItems(items, visibleLeavingItems);
+
+  useEffect(() => {
+    onRenderedCountChange?.(rendered.length);
+  }, [rendered.length, onRenderedCountChange]);
+
+  useEffect(
+    () => () => {
+      onRenderedCountChange?.(0);
+    },
+    [onRenderedCountChange],
+  );
 
   if (rendered.length === 0) return null;
 

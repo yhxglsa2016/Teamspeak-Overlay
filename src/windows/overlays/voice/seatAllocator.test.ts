@@ -626,6 +626,29 @@ describe("时间边界与到期重算", () => {
     expect(slotIds(expired)).toEqual(["self", "v1", "v2"]);
   });
 
+  it("连续状态重算在 15_000ms 到期后由第 6 级按昵称补位并保持其他行位", () => {
+    const maxVisibleUsers = 3;
+    const members = [
+      makeMember("self", { nickname: "Self", isSelf: true }),
+      makeMember("v1", { nickname: "Alpha" }),
+      makeMember("v2", { nickname: "Beta" }),
+      makeMember("x", { nickname: "Zed", lastTalkEndedAtMs: 1000 }),
+    ];
+
+    const active = run(members, maxVisibleUsers, 1000 + 14_999);
+    expect(slotIds(active)).toEqual(["x", "self", "v1"]);
+    expect(active.hiddenCount).toBe(1);
+
+    const expired = run(members, maxVisibleUsers, 1000 + 15_000, active.nextState);
+    expect(slotIds(expired)).toEqual(["v2", "self", "v1"]);
+    expect(slotIds(expired)).not.toContain("x");
+    const map = slotIndexMap(expired);
+    // Beta 直接替换落选的 Zed 所在行，Self 与 Alpha 行位保持不变。
+    expect(map.get("v2")).toBe(0);
+    expect(map.get("self")).toBe(1);
+    expect(map.get("v1")).toBe(2);
+  });
+
   it("nextRecomputeAtMs 精确推进无新事件的时间边界", () => {
     const member = makeMember("m1", {
       lastTalkEndedAtMs: 1000,

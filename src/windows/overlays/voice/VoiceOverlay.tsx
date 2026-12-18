@@ -8,6 +8,7 @@ import {
   type VoiceOverlayRuntimeState,
 } from "../../../types/overlay";
 import { EDIT_PLACEHOLDER_MEMBERS, shouldShowEditPlaceholders } from "./editPlaceholders";
+import type { ActivityFeedDirection } from "./activityFeed";
 import { ActivityFeed } from "./components/ActivityFeed";
 import { OverflowBadge } from "./components/OverflowBadge";
 import { VoiceCapsule } from "./components/VoiceCapsule";
@@ -15,6 +16,7 @@ import { tauriVoiceTransport } from "./voiceTransport";
 import {
   DEFAULT_VOICE_OVERLAY_SETTINGS,
   VoiceOverlayController,
+  requiredActivityHeightPx,
   type VoiceOverlaySettings,
   type VoiceOverlayViewState,
 } from "./voiceOverlayController";
@@ -37,6 +39,7 @@ function settingsFromRuntime(state: VoiceOverlayRuntimeState): VoiceOverlaySetti
     actuallyVisible: state.actuallyVisible,
     hasValidData: state.hasValidData,
     logicalY: state.logicalY,
+    workAreaLogicalHeight: state.workAreaLogicalHeight,
     maxVisibleUsers: state.maxVisibleUsers,
     activityFeedEnabled: state.activityFeedEnabled,
     activityFeedDurationSec: state.activityFeedDurationSec,
@@ -57,8 +60,28 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
   const [viewState, setViewState] = useState<VoiceOverlayViewState | null>(null);
   const controllerRef = useRef<VoiceOverlayController | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
-  const lastSizeRef = useRef<{ width: number; height: number } | null>(null);
+  const lastSizeRef = useRef<{
+    width: number;
+    height: number;
+    topOffsetLogical: number;
+  } | null>(null);
   const sizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const topOffsetRef = useRef(0);
+  const lastActivityDirectionRef = useRef<ActivityFeedDirection>("above");
+  const [feedRenderedCount, setFeedRenderedCount] = useState({
+    above: 0,
+    below: 0,
+  });
+  const handleAboveFeedRendered = useCallback((count: number) => {
+    setFeedRenderedCount((previous) =>
+      previous.above === count ? previous : { ...previous, above: count },
+    );
+  }, []);
+  const handleBelowFeedRendered = useCallback((count: number) => {
+    setFeedRenderedCount((previous) =>
+      previous.below === count ? previous : { ...previous, below: count },
+    );
+  }, []);
 
   useEffect(() => {
     let disposed = false;
@@ -123,6 +146,23 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
   const hiddenTalkingCount = viewState?.hiddenTalkingCount ?? 0;
   const activityItems = viewState?.activityItems ?? [];
   const activityDirection = viewState?.activityDirection ?? "above";
+  const activityFeedEnabled = voiceState?.activityFeedEnabled ?? true;
+  if (activityItems.length > 0) {
+    lastActivityDirectionRef.current = activityDirection;
+  }
+  const feedDirection: ActivityFeedDirection =
+    activityItems.length > 0
+      ? activityDirection
+      : lastActivityDirectionRef.current;
+  const visibleAboveActivityCount =
+    feedDirection === "above"
+      ? Math.max(activityItems.length, feedRenderedCount.above)
+      : 0;
+  const topOffsetLogical =
+    locked && activityFeedEnabled && feedDirection === "above"
+      ? requiredActivityHeightPx(visibleAboveActivityCount)
+      : 0;
+  topOffsetRef.current = topOffsetLogical;
 
   const scheduleContentSizeSync = useCallback(() => {
     if (sizeTimerRef.current) clearTimeout(sizeTimerRef.current);
@@ -133,12 +173,21 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
       const width = Math.ceil(element.offsetWidth);
       const height = Math.ceil(element.offsetHeight);
       if (width <= 0 || height <= 0) return;
+      const topOffsetLogical = topOffsetRef.current;
       const last = lastSizeRef.current;
-      if (last && last.width === width && last.height === height) return;
-      lastSizeRef.current = { width, height };
+      if (
+        last &&
+        last.width === width &&
+        last.height === height &&
+        last.topOffsetLogical === topOffsetLogical
+      ) {
+        return;
+      }
+      lastSizeRef.current = { width, height, topOffsetLogical };
       void invoke("set_voice_overlay_content_size", {
         logicalWidth: width,
         logicalHeight: height,
+        topOffsetLogical,
       }).catch(() => {
         lastSizeRef.current = null;
         console.error("同步语音悬浮窗内容尺寸失败");
@@ -147,7 +196,13 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
   }, []);
 
   useEffect(() => {
-    if (!locked || showMembers || activityItems.length > 0) {
+    if (
+      !locked ||
+      showMembers ||
+      activityItems.length > 0 ||
+      feedRenderedCount.above > 0 ||
+      feedRenderedCount.below > 0
+    ) {
       scheduleContentSizeSync();
     }
   }, [
@@ -157,6 +212,9 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
     showPlaceholders,
     activityItems.length,
     activityDirection,
+    activityFeedEnabled,
+    topOffsetLogical,
+    feedRenderedCount,
     slots.length,
     hiddenCount,
     viewState,
@@ -240,12 +298,15 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
           </header>
         )}
 
-        {locked && activityItems.length > 0 && activityDirection === "above" && (
+        {locked && activityFeedEnabled && feedDirection === "above" && (
           <ActivityFeed
             items={activityItems}
             direction="above"
             align={align}
             paused={paused}
+            enabled={activityFeedEnabled}
+            sessionId={viewState?.sessionId ?? null}
+            onRenderedCountChange={handleAboveFeedRendered}
           />
         )}
 
@@ -296,12 +357,15 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
           />
         )}
 
-        {locked && activityItems.length > 0 && activityDirection === "below" && (
+        {locked && activityFeedEnabled && feedDirection === "below" && (
           <ActivityFeed
             items={activityItems}
             direction="below"
             align={align}
             paused={paused}
+            enabled={activityFeedEnabled}
+            sessionId={viewState?.sessionId ?? null}
+            onRenderedCountChange={handleBelowFeedRendered}
           />
         )}
       </div>

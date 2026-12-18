@@ -193,6 +193,18 @@ export function applyActivityEvent(
   const pruned = pruneActivityFeed(state, options.nowMs);
 
   if (!enabled) {
+    const belongsToReadySession =
+      pruned.syncState === "ready" &&
+      pruned.sessionId !== null &&
+      event.sessionId === pruned.sessionId &&
+      event.source === pruned.source;
+    if (belongsToReadySession && !pruned.seenEventIds.includes(event.eventId)) {
+      // 关闭期间仍需消费当前会话的事件，防止重新启用时重播缓存中的历史动态条。
+      const seenEventIds = [...pruned.seenEventIds, event.eventId].slice(
+        -MAX_SEEN_EVENT_IDS,
+      );
+      return { ...pruned, enabled: false, items: [], seenEventIds };
+    }
     if (pruned.items.length === 0 && pruned.enabled === false) return pruned;
     return { ...pruned, enabled: false, items: [] };
   }
