@@ -74,6 +74,10 @@ add_library(ts_overlay_bridge_core STATIC
     src/sdk/ts3_sdk.cpp
     src/queue/event_queue.cpp
     src/state/plugin_state.cpp
+    src/bridge/bridge_config.cpp
+    src/bridge/bridge_session.cpp
+    src/bridge/tcp_socket.cpp
+    src/worker/bridge_worker.cpp
     src/plugin/plugin_runtime.cpp
 )
 set_target_properties(ts_overlay_bridge_core PROPERTIES
@@ -86,7 +90,8 @@ target_compile_options(ts_overlay_bridge_core PRIVATE /W4 /EHsc /utf-8)
 target_compile_definitions(ts_overlay_bridge_core PRIVATE WIN32_LEAN_AND_MEAN)
 target_include_directories(ts_overlay_bridge_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(ts_overlay_bridge_core SYSTEM PUBLIC "${ts3_sdk_root}/include")
-target_link_libraries(ts_overlay_bridge_core PUBLIC ts_overlay_bridge_protocol)
+target_link_libraries(ts_overlay_bridge_core PUBLIC ts_overlay_bridge_protocol
+                      PRIVATE ws2_32 crypt32 bcrypt)
 
 add_library(ts_overlay_bridge SHARED src/plugin.cpp)
 set_target_properties(ts_overlay_bridge PROPERTIES
@@ -132,6 +137,8 @@ target_compile_options(ts_overlay_bridge_plugin_tests PRIVATE /W4 /EHsc /utf-8)
 target_compile_definitions(ts_overlay_bridge_plugin_tests PRIVATE WIN32_LEAN_AND_MEAN)
 target_link_libraries(ts_overlay_bridge_plugin_tests PRIVATE ts_overlay_bridge_core)
 add_test(NAME ts3_plugin_sdk COMMAND ts_overlay_bridge_plugin_tests)
+set_tests_properties(ts3_plugin_sdk PROPERTIES
+    ENVIRONMENT "APPDATA=${CMAKE_CURRENT_BINARY_DIR}/sdk-test-appdata")
 
 add_executable(ts_overlay_bridge_queue_tests tests/queue_tests.cpp)
 set_target_properties(ts_overlay_bridge_queue_tests PROPERTIES
@@ -144,6 +151,21 @@ target_compile_options(ts_overlay_bridge_queue_tests PRIVATE /W4 /EHsc /utf-8)
 target_link_libraries(ts_overlay_bridge_queue_tests PRIVATE ts_overlay_bridge_core)
 add_test(NAME ts3_plugin_queue COMMAND ts_overlay_bridge_queue_tests)
 set_tests_properties(ts3_plugin_queue PROPERTIES TIMEOUT 15)
+
+add_executable(ts_overlay_bridge_worker_tests tests/worker_tests.cpp)
+set_target_properties(ts_overlay_bridge_worker_tests PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED YES
+    CXX_EXTENSIONS NO
+    MSVC_RUNTIME_LIBRARY MultiThreaded
+)
+target_compile_options(ts_overlay_bridge_worker_tests PRIVATE /W4 /EHsc /utf-8)
+target_compile_definitions(ts_overlay_bridge_worker_tests PRIVATE WIN32_LEAN_AND_MEAN)
+target_link_libraries(ts_overlay_bridge_worker_tests PRIVATE ts_overlay_bridge_core)
+add_dependencies(ts_overlay_bridge_worker_tests ts_overlay_bridge)
+add_test(NAME ts3_plugin_worker
+    COMMAND ts_overlay_bridge_worker_tests "$<TARGET_FILE:ts_overlay_bridge>")
+set_tests_properties(ts3_plugin_worker PROPERTIES TIMEOUT 30)
 
 # The packer inspects the DLL with DUMPBIN from this build's MSVC toolchain.
 get_filename_component(msvc_bin_dir "${CMAKE_LINKER}" DIRECTORY)

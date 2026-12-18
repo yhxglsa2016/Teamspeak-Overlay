@@ -2,6 +2,7 @@
 
 #include "sdk/ts3_sdk.h"
 #include "state/plugin_state.h"
+#include "worker/bridge_worker.h"
 
 namespace ts_overlay::plugin {
 
@@ -27,8 +28,10 @@ public:
     void setEventHandler(state::EventHandler eventHandler);
 
 private:
+    std::mutex lifecycleMutex_;
     sdk::SdkClient sdk_;
     state::PluginState state_;
+    worker::BridgeWorker worker_;
 };
 
 PluginRuntime& globalRuntime();
