@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 
-import { createDefaultConfig, type AppConfig, type VoiceOverlayConfig } from "../../types/config";
+import { createDefaultConfig, type AppConfig, type AppConfigPatch, type VoiceOverlayConfig } from "../../types/config";
 import type { MockRuntimeState } from "../../types/mock";
 import type { VoiceOverlayRuntimeState } from "../../types/overlay";
 import type { SourceStatus, Ts6AuthState } from "../../types/voice";
@@ -368,6 +368,33 @@ test("coalesces continuous slider patches within the debounce window and submits
   ]);
 });
 
+test("hands the unsent settings patch to shutdown while allowing older saves to finish", async () => {
+  const submitted: AppConfigPatch[] = [];
+  const releaseHolder = { release: () => {} };
+  const scheduler = new ConfigPatchScheduler({
+    submit: (patch) => {
+      submitted.push(patch);
+      return new Promise<void>((resolve) => { releaseHolder.release = resolve; });
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  });
+  scheduler.enqueue(createVoicePatch({ scale: 1.1 }));
+  scheduler.flush();
+  await Promise.resolve();
+  scheduler.enqueue(createVoicePatch({ scale: 1.25 }));
+  scheduler.enqueue(createDataSourcePatch({ mode: "ts3" }));
+  expect(scheduler.takePendingForExit()).toEqual({
+    overlays: { voice: { scale: 1.25 } },
+    dataSource: { mode: "ts3" },
+  });
+  scheduler.enqueue(createVoicePatch({ scale: 1.5 }));
+  expect(scheduler.takePendingForExit()).toBeNull();
+  releaseHolder.release();
+  await scheduler.whenIdle();
+  expect(submitted).toEqual([{ overlays: { voice: { scale: 1.1 } } }]);
+});
+
 test("derives status pills for TS6, TS3 and Mock from real source state", () => {
   const disconnected = makeSourceStatus();
   expect(ts6StatusPill(disconnected)).toEqual({ label: "未连接", tone: "off" });
@@ -698,7 +725,6 @@ test("derives navigation badges from shared runtime state", () => {
   expect(badges.connections).toEqual({ label: "未连接", tone: "off" });
   expect(badges.voice).toEqual({ label: "隐藏", tone: "off" });
   expect(badges.extensions).toEqual({ label: "预留", tone: "wait" });
-  expect(badges.system).toEqual({ label: "M4", tone: "wait" });
 
   const mockBadges = deriveNavBadges(
     makeSourceStatus({ activeSource: "mock", mockEnabled: true }),

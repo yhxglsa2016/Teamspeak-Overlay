@@ -106,6 +106,8 @@ pub struct SystemConfig {
     pub hotkey_enabled: bool,
     #[serde(deserialize_with = "Option::deserialize")]
     pub toggle_lock_hotkey: Option<String>,
+    #[serde(default)]
+    pub toggle_visibility_hotkey: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -267,6 +269,7 @@ impl Default for AppConfig {
                 minimize_to_tray_on_close: true,
                 hotkey_enabled: false,
                 toggle_lock_hotkey: None,
+                toggle_visibility_hotkey: None,
             },
         }
     }

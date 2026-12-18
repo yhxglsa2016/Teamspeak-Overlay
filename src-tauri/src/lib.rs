@@ -10,12 +10,14 @@ pub mod voice;
 mod commands;
 mod config;
 mod instance;
+mod system;
 mod window_auth;
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
+use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use thiserror::Error;
@@ -28,7 +30,46 @@ use crate::sources::{
 };
 
 #[derive(Default)]
-struct ShutdownState(AtomicBool);
+struct ShutdownState {
+    started: AtomicBool,
+    pending_config: Mutex<Option<tokio::sync::oneshot::Sender<ExitConfig>>>,
+}
+
+type ExitConfig = Option<config::AppConfigPatch>;
+const PREPARE_EXIT_EVENT: &str = "system://prepare-exit";
+
+impl ShutdownState {
+    fn begin(&self) -> Option<tokio::sync::oneshot::Receiver<ExitConfig>> {
+        if self.started.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let (send, receive) = tokio::sync::oneshot::channel();
+        *self.pending_config.lock().ok()? = Some(send);
+        Some(receive)
+    }
+
+    fn draining_config(&self) -> bool {
+        self.pending_config
+            .lock()
+            .is_ok_and(|sender| sender.is_some())
+    }
+}
+
+fn is_shutting_down(app: &AppHandle) -> bool {
+    app.try_state::<ShutdownState>()
+        .is_some_and(|state| state.started.load(Ordering::Acquire))
+}
+
+fn accept_exit_config(app: &AppHandle, patch: ExitConfig) -> Result<(), String> {
+    app.state::<ShutdownState>()
+        .pending_config
+        .lock()
+        .map_err(|_| "退出配置交接暂不可用".to_owned())?
+        .take()
+        .ok_or_else(|| "当前没有待确认的退出请求".to_owned())?
+        .send(patch)
+        .map_err(|_| "退出配置交接已超时".to_owned())
+}
 
 #[cfg(test)]
 pub(crate) async fn stop_background_services(
@@ -57,29 +98,62 @@ pub(crate) async fn stop_all_background_services(
 }
 
 pub(crate) fn shutdown_app(app: &AppHandle) {
-    if let Some(state) = app.try_state::<ShutdownState>() {
-        if state.0.swap(true, Ordering::AcqRel) {
-            return;
-        }
+    let state = app.state::<ShutdownState>();
+    let Some(pending_config) = state.begin() else {
+        return;
+    };
+    if let Some(system) = app.try_state::<system::SystemIntegration>() {
+        system.shutdown();
     }
-    if let Some(overlay) = app.try_state::<overlay::OverlayManager>() {
-        overlay.flush_pending_drag_save();
+    if let Err(error) = app.emit_to(MAIN, PREPARE_EXIT_EVENT, ()) {
+        tracing::warn!(%error, "无法通知主窗口交接退出配置");
+        let _ = accept_exit_config(app, None);
     }
-    let runtime_state = app.try_state::<Option<Arc<Ts6Runtime>>>();
-    let runtime = runtime_state.as_deref().and_then(Option::as_deref);
-    let mock_state = app.try_state::<sources::mock::MockEngine>();
-    let timer_state = app.try_state::<Option<ArbiterDeadlineTimer>>();
-    let timer = timer_state.as_deref().and_then(Option::as_ref);
-    let bridge_runtime = app
-        .try_state::<Option<Arc<config::bridge::BridgeRuntime>>>()
-        .and_then(|state| (*state).clone());
-    tauri::async_runtime::block_on(async {
-        stop_all_background_services(runtime, mock_state.as_deref(), timer).await;
-        if let Some(bridge) = bridge_runtime {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let patch = match tokio::time::timeout(Duration::from_millis(1200), pending_config).await {
+            Ok(result) => result.ok().flatten(),
+            Err(_) => {
+                let _ = accept_exit_config(&app, None);
+                tracing::warn!("等待主窗口交接退出配置超时");
+                None
+            }
+        };
+        if let Some(bridge) = app
+            .try_state::<Option<Arc<config::bridge::BridgeRuntime>>>()
+            .as_deref()
+            .and_then(Option::as_ref)
+        {
             bridge.shutdown().await;
         }
+        let runtime_state = app.try_state::<Option<Arc<Ts6Runtime>>>();
+        let runtime = runtime_state.as_deref().and_then(Option::as_deref);
+        let mock_state = app.try_state::<sources::mock::MockEngine>();
+        let timer_state = app.try_state::<Option<ArbiterDeadlineTimer>>();
+        let timer = timer_state.as_deref().and_then(Option::as_ref);
+        stop_all_background_services(runtime, mock_state.as_deref(), timer).await;
+
+        let handle = app.clone();
+        if let Err(error) = app.run_on_main_thread(move || {
+            if let Some(overlay) = handle.try_state::<overlay::OverlayManager>() {
+                overlay.flush_pending_drag_save();
+            }
+            if let Some(patch) = patch {
+                if let Err(error) = handle
+                    .state::<Result<config::ConfigStore, config::ConfigError>>()
+                    .as_ref()
+                    .map_err(ToString::to_string)
+                    .and_then(|store| store.apply_patch(patch).map_err(|error| error.to_string()))
+                {
+                    tracing::warn!(%error, "退出前保存设置失败");
+                }
+            }
+            handle.exit(0);
+        }) {
+            tracing::warn!(%error, "调度退出操作失败");
+            app.exit(0);
+        }
     });
-    app.exit(0);
 }
 
 #[derive(Debug, Error)]
@@ -92,6 +166,36 @@ pub enum StartupError {
 
 pub fn run() -> Result<(), StartupError> {
     logging::initialize()?;
+    let invoke: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+        commands::overlay::overlay_ready,
+        commands::overlay::overlay_status,
+        commands::overlay::get_overlay_state,
+        commands::overlay::set_voice_overlay_locked,
+        commands::overlay::lock_voice_overlay,
+        commands::overlay::set_voice_overlay_visible,
+        commands::overlay::reset_voice_overlay_position,
+        commands::overlay::recover_voice_overlay_topmost,
+        commands::overlay::set_voice_overlay_content_size,
+        commands::config::get_config,
+        commands::config::update_config,
+        commands::config::patch_config,
+        commands::config::submit_exit_config,
+        commands::config::save_voice_overlay_position,
+        system::get_system_status,
+        system::set_system_setting,
+        system::set_hotkey_recording,
+        commands::voice::get_voice_snapshot,
+        commands::voice::get_source_status,
+        commands::mock::get_mock_state,
+        commands::mock::start_mock_preset,
+        commands::mock::run_mock_script,
+        commands::mock::start_mock_random,
+        commands::mock::trigger_mock_action,
+        commands::mock::stop_mock,
+        commands::ts6::repair_ts6_pairing,
+        commands::bridge::set_ts3_bridge_port,
+        commands::bridge::open_ts3_plugin_directory,
+    ];
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             instance::activate_existing_main(app);
@@ -270,40 +374,63 @@ pub fn run() -> Result<(), StartupError> {
                 None
             };
             app.manage(bridge_runtime);
+            let main = app.get_webview_window(MAIN).ok_or("缺少主窗口配置")?;
+            app.manage(system::SystemIntegration::start(
+                &main,
+                config_ready.then_some(&initial_config.system),
+            ));
+            let start_in_tray = initial_config.system.auto_start
+                && std::env::args_os()
+                    .skip(1)
+                    .any(|argument| argument == system::LOGIN_ARGUMENT);
+            if !start_in_tray {
+                main.show()?;
+            }
             tracing::info!("应用窗口、多悬浮窗管理器与系统托盘初始化完成");
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == MAIN && matches!(event, WindowEvent::CloseRequested { .. }) {
-                shutdown_app(window.app_handle());
+            if window.label() != MAIN {
+                return;
+            }
+            let app = window.app_handle();
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    system::SystemIntegration::cancel_recording(app);
+                    if !is_shutting_down(app) {
+                        let minimize_to_tray = app
+                            .state::<Result<config::ConfigStore, config::ConfigError>>()
+                            .as_ref()
+                            .ok()
+                            .and_then(|store| store.get().ok())
+                            .is_none_or(|config| config.system.minimize_to_tray_on_close);
+                        tray::on_main_close(
+                            minimize_to_tray,
+                            || window.hide(),
+                            || shutdown_app(app),
+                        );
+                    }
+                }
+                WindowEvent::Focused(false) => system::SystemIntegration::cancel_recording(app),
+                _ => {}
             }
         })
-        .invoke_handler(tauri::generate_handler![
-            commands::overlay::overlay_ready,
-            commands::overlay::overlay_status,
-            commands::overlay::get_overlay_state,
-            commands::overlay::set_voice_overlay_locked,
-            commands::overlay::lock_voice_overlay,
-            commands::overlay::set_voice_overlay_visible,
-            commands::overlay::reset_voice_overlay_position,
-            commands::overlay::recover_voice_overlay_topmost,
-            commands::overlay::set_voice_overlay_content_size,
-            commands::config::get_config,
-            commands::config::update_config,
-            commands::config::patch_config,
-            commands::config::save_voice_overlay_position,
-            commands::voice::get_voice_snapshot,
-            commands::voice::get_source_status,
-            commands::mock::get_mock_state,
-            commands::mock::start_mock_preset,
-            commands::mock::run_mock_script,
-            commands::mock::start_mock_random,
-            commands::mock::trigger_mock_action,
-            commands::mock::stop_mock,
-            commands::ts6::repair_ts6_pairing,
-            commands::bridge::set_ts3_bridge_port,
-            commands::bridge::open_ts3_plugin_directory,
-        ])
+        .invoke_handler(move |request| {
+            let webview = request.message.webview();
+            let app = webview.app_handle();
+            if is_shutting_down(app) {
+                let can_drain = matches!(
+                    request.message.command(),
+                    "patch_config" | "get_config" | "submit_exit_config"
+                ) && app.state::<ShutdownState>().draining_config();
+                if !can_drain {
+                    request.resolver.reject("程序正在退出");
+                    return true;
+                }
+            }
+            invoke(request)
+        })
         .run(tauri::generate_context!())
         .map_err(StartupError::Runtime)
 }
@@ -314,11 +441,30 @@ mod tests {
     use serde_json::{json, Value};
 
     #[test]
+    fn shutdown_cleanup_starts_once_even_if_quit_is_requested_again() {
+        let state = ShutdownState::default();
+        assert!(!state.draining_config());
+        let mut receive = state.begin().unwrap();
+        assert!(state.draining_config());
+        assert!(state.begin().is_none());
+        let sender = state.pending_config.lock().unwrap().take().unwrap();
+        sender
+            .send(Some(config::AppConfigPatch::default()))
+            .unwrap();
+        assert_eq!(
+            receive.try_recv().unwrap(),
+            Some(config::AppConfigPatch::default())
+        );
+        assert!(!state.draining_config());
+    }
+
+    #[test]
     fn startup_config_creates_only_main_and_a_hidden_nonactivating_overlay() {
         let config: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         let windows = config["app"]["windows"].as_array().unwrap();
         assert_eq!(windows.len(), 2);
         assert_eq!(windows[0]["label"], MAIN);
+        assert_eq!(windows[0]["visible"], false);
         let voice = &windows[1];
         assert_eq!(voice["label"], OVERLAY_VOICE);
         for flag in ["visible", "decorations", "shadow", "focus", "focusable"] {
@@ -351,7 +497,11 @@ mod tests {
                 "allow-get-config",
                 "allow-update-config",
                 "allow-patch-config",
+                "allow-submit-exit-config",
                 "allow-save-voice-overlay-position",
+                "allow-get-system-status",
+                "allow-set-system-setting",
+                "allow-set-hotkey-recording",
                 "allow-get-voice-snapshot",
                 "allow-get-source-status",
                 "allow-get-mock-state",

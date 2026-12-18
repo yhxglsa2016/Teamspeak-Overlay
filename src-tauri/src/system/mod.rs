@@ -1,0 +1,339 @@
+mod autostart;
+mod hotkeys;
+mod windows_hotkeys;
+
+use std::sync::{Mutex, MutexGuard};
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+
+use crate::{
+    config::{ConfigError, ConfigStore, SystemConfig},
+    tray,
+    window_auth::{WindowAccessDenied, WindowRole, MAIN},
+};
+
+use autostart::WindowsAutostart;
+use hotkeys::{Action, Bindings, Hotkeys};
+use windows_hotkeys::WindowsHotkeys;
+
+pub(crate) use autostart::LOGIN_ARGUMENT;
+
+type ConfigState = Result<ConfigStore, ConfigError>;
+const RECORDING_EVENT: &str = "system://hotkey-recording";
+const STATUS_EVENT: &str = "system://status";
+
+pub(crate) struct SystemIntegration(Mutex<Runtime>);
+
+struct Runtime {
+    hotkeys: Result<Hotkeys<WindowsHotkeys>, String>,
+    recording: Option<u32>,
+    autostart_error: Option<String>,
+    hotkey_error: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SystemStatus {
+    config: SystemConfig,
+    autostart_error: Option<String>,
+    hotkey_error: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "setting",
+    content = "value",
+    rename_all = "camelCase",
+    deny_unknown_fields
+)]
+pub(crate) enum SystemChange {
+    AutoStart(bool),
+    MinimizeToTrayOnClose(bool),
+    HotkeyEnabled(bool),
+    ToggleLockHotkey(Option<String>),
+    ToggleVisibilityHotkey(Option<String>),
+}
+
+#[derive(Clone, Serialize)]
+struct RecordingEvent {
+    session: u32,
+    shortcut: Option<String>,
+}
+
+fn format_binding(value: Option<String>) -> Result<Option<String>, String> {
+    value
+        .map(|value| value.parse::<hotkeys::Hotkey>().map(|key| key.to_string()))
+        .transpose()
+        .map_err(str::to_owned)
+}
+
+impl SystemIntegration {
+    pub(crate) fn start(window: &WebviewWindow, config: Option<&SystemConfig>) -> Self {
+        let mut runtime = Runtime {
+            hotkeys: WindowsHotkeys::attach(window).map(Hotkeys::new),
+            recording: None,
+            autostart_error: None,
+            hotkey_error: None,
+        };
+        if let Some(config) = config {
+            runtime.autostart_error = autostart::desired(config.auto_start)
+                .and_then(|desired| autostart::apply(&mut WindowsAutostart, desired, || Ok(())))
+                .err();
+            runtime.hotkey_error = Bindings::parse(config)
+                .and_then(|wanted| runtime.apply_hotkeys(wanted, || Ok(()), || Ok(())))
+                .err();
+        }
+        for error in [&runtime.autostart_error, &runtime.hotkey_error]
+            .into_iter()
+            .flatten()
+        {
+            tracing::warn!(%error, "同步系统设置失败");
+        }
+        Self(Mutex::new(runtime))
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Runtime>, String> {
+        self.0.lock().map_err(|_| "系统设置暂不可用".to_owned())
+    }
+
+    pub(crate) fn shutdown(&self) {
+        if let Ok(mut runtime) = self.lock() {
+            runtime.recording = None;
+            if let Ok(hotkeys) = &mut runtime.hotkeys {
+                if let Err(error) = hotkeys.shutdown() {
+                    tracing::warn!(%error, "退出前释放快捷键失败");
+                }
+            }
+        }
+    }
+
+    pub(crate) fn cancel_recording(app: &AppHandle) {
+        if let Some(session) = app
+            .try_state::<Self>()
+            .and_then(|system| system.lock().ok()?.recording.take())
+        {
+            emit_recording(app, session, None);
+        }
+    }
+}
+
+impl Runtime {
+    fn apply_hotkeys(
+        &mut self,
+        wanted: Bindings,
+        save: impl FnOnce() -> Result<(), String>,
+        restore_config: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        match &mut self.hotkeys {
+            Ok(hotkeys) => hotkeys.replace(wanted, save, restore_config),
+            Err(error) if wanted != Bindings::default() => Err(error.clone()),
+            Err(_) => save(),
+        }
+    }
+
+    fn status(&self, config: SystemConfig) -> SystemStatus {
+        SystemStatus {
+            config,
+            autostart_error: self.autostart_error.clone(),
+            hotkey_error: self.hotkey_error.clone(),
+        }
+    }
+
+    fn change(
+        &mut self,
+        store: &ConfigStore,
+        change: SystemChange,
+    ) -> Result<SystemStatus, String> {
+        let mut config = store.get().map_err(|error| error.to_string())?.system;
+        let previous = config.clone();
+        let save = |config: &SystemConfig| {
+            store
+                .save_system(config.clone())
+                .map_err(|error| error.to_string())
+        };
+        let disabling_hotkeys = matches!(change, SystemChange::HotkeyEnabled(false));
+        match change {
+            SystemChange::AutoStart(value) => {
+                config.auto_start = value;
+                autostart::apply(&mut WindowsAutostart, autostart::desired(value)?, || {
+                    save(&config)
+                })?;
+                self.autostart_error = None;
+                return Ok(self.status(config));
+            }
+            SystemChange::MinimizeToTrayOnClose(value) => {
+                config.minimize_to_tray_on_close = value;
+                save(&config)?;
+                return Ok(self.status(config));
+            }
+            SystemChange::HotkeyEnabled(value) => config.hotkey_enabled = value,
+            SystemChange::ToggleLockHotkey(value) => {
+                config.toggle_lock_hotkey = format_binding(value)?;
+            }
+            SystemChange::ToggleVisibilityHotkey(value) => {
+                config.toggle_visibility_hotkey = format_binding(value)?;
+            }
+        }
+        let wanted = if disabling_hotkeys {
+            Bindings::default()
+        } else {
+            Bindings::parse(&config)?
+        };
+        self.apply_hotkeys(wanted, || save(&config), || save(&previous))?;
+        self.hotkey_error = None;
+        Ok(self.status(config))
+    }
+}
+
+fn emit_recording(app: &AppHandle, session: u32, shortcut: Option<String>) {
+    if let Err(error) = app.emit_to(MAIN, RECORDING_EVENT, RecordingEvent { session, shortcut }) {
+        tracing::warn!(%error, "发送快捷键录制状态失败");
+    }
+}
+
+fn handle_hotkey(app: &AppHandle, id: i32) -> bool {
+    let Some(system) = app.try_state::<SystemIntegration>() else {
+        return false;
+    };
+    let Ok(runtime) = system.lock() else {
+        return false;
+    };
+    let Some((action, key)) = runtime
+        .hotkeys
+        .as_ref()
+        .ok()
+        .and_then(|hotkeys| hotkeys.action(id))
+    else {
+        return false;
+    };
+    let recording = runtime.recording;
+    drop(runtime);
+    if let Some(session) = recording {
+        emit_recording(app, session, Some(key.to_string()));
+    } else {
+        let result = match action {
+            Action::ToggleLock => tray::toggle_overlay_lock(app),
+            Action::ToggleVisibility => tray::toggle_overlay_visibility(app),
+        };
+        if let Err(error) = result {
+            tracing::warn!(%error, "快捷键操作语音悬浮窗失败");
+        }
+    }
+    true
+}
+
+fn require_system_access(label: &str) -> Result<(), WindowAccessDenied> {
+    WindowRole::Main.require(label)
+}
+
+async fn on_ui<T: Send + 'static>(
+    app: AppHandle,
+    apply: impl FnOnce(&AppHandle, &mut Runtime) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let result = if crate::is_shutting_down(&handle) {
+            Err("程序正在退出".into())
+        } else {
+            let system = handle.state::<SystemIntegration>();
+            system
+                .lock()
+                .and_then(|mut runtime| apply(&handle, &mut runtime))
+        };
+        let _ = send.send(result);
+    })
+    .map_err(|_| "无法调度系统设置操作")?;
+    receive.await.map_err(|_| "系统设置操作已取消")?
+}
+
+#[tauri::command]
+pub(crate) fn get_system_status(window: WebviewWindow) -> Result<SystemStatus, String> {
+    require_system_access(window.label())?;
+    let store = window.state::<ConfigState>();
+    let config = store
+        .as_ref()
+        .map_err(ToString::to_string)?
+        .get()
+        .map_err(|error| error.to_string())?;
+    let system = window.state::<SystemIntegration>();
+    let status = system.lock()?.status(config.system);
+    Ok(status)
+}
+
+#[tauri::command]
+pub(crate) async fn set_system_setting(
+    window: WebviewWindow,
+    change: SystemChange,
+) -> Result<SystemStatus, String> {
+    require_system_access(window.label())?;
+    on_ui(window.app_handle().clone(), move |app, runtime| {
+        let store = app.state::<ConfigState>();
+        let status = runtime.change(store.as_ref().map_err(ToString::to_string)?, change)?;
+        if let Err(error) = app.emit_to(MAIN, STATUS_EVENT, &status) {
+            tracing::warn!(%error, "推送系统设置状态失败");
+        }
+        Ok(status)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn set_hotkey_recording(
+    window: WebviewWindow,
+    session: u32,
+    active: bool,
+) -> Result<(), String> {
+    require_system_access(window.label())?;
+    on_ui(window.app_handle().clone(), move |app, runtime| {
+        if active {
+            let main = app.get_webview_window(MAIN).ok_or("设置窗口不可用")?;
+            if !main.is_focused().map_err(|_| "无法确认设置窗口焦点")? {
+                return Err("请在设置窗口获得焦点后录制快捷键".into());
+            }
+            runtime.recording = Some(session);
+        } else if runtime.recording == Some(session) {
+            runtime.recording = None;
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn system_commands_reject_overlay_and_unknown_windows() {
+        assert_eq!(require_system_access(MAIN), Ok(()));
+        for label in [
+            crate::window_auth::OVERLAY_VOICE,
+            "overlay-lyrics",
+            "",
+            "Main",
+        ] {
+            assert_eq!(require_system_access(label), Err(WindowAccessDenied));
+        }
+    }
+
+    #[test]
+    fn only_known_system_settings_are_accepted() {
+        assert!(matches!(
+            serde_json::from_value::<SystemChange>(
+                json!({"setting": "toggleVisibilityHotkey", "value": null})
+            )
+            .unwrap(),
+            SystemChange::ToggleVisibilityHotkey(None)
+        ));
+        for change in [
+            json!({"setting": "locked", "value": false}),
+            json!({"setting": "hotkeyEnabled", "value": null}),
+            json!({"setting": "autoStart", "value": true, "apiKey": "forbidden"}),
+        ] {
+            assert!(serde_json::from_value::<SystemChange>(change).is_err());
+        }
+    }
+}

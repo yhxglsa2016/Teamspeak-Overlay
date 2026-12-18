@@ -72,6 +72,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
   const [overlayBusy, setOverlayBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [exiting, setExiting] = useState(false);
 
   function applyConfig(next: AppConfig) {
     if (bridgePortRef.current !== null) {
@@ -157,6 +158,20 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
 
     async function bootstrap() {
       try {
+        const unlistenExit = await windowHandle.listen("system://prepare-exit", () => {
+          if (disposed) return;
+          setExiting(true);
+          const patch = scheduler.takePendingForExit();
+          void scheduler.whenIdle()
+            .then(() => invoke("submit_exit_config", { patch }))
+            .catch(report);
+        });
+        if (disposed) {
+          unlistenExit();
+          return;
+        }
+        unlisteners.push(unlistenExit);
+
         const unlistenOverlay = await windowHandle.listen<OverlayStateSnapshot>(
           OVERLAY_STATE_EVENT,
           ({ payload }) => {
@@ -369,7 +384,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
 
   if (!config) {
     return (
-      <div className="settings-root">
+      <div className="settings-root" inert={exiting}>
         <aside className="settings-sidebar" aria-label="设置导航">
           <div className="settings-brand">
             <span className="settings-brand-mark">
@@ -396,7 +411,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
   const voiceReady = overlay?.voice.ready ?? false;
 
   return (
-    <div className="settings-root">
+    <div className="settings-root" inert={exiting}>
       <aside className="settings-sidebar" aria-label="设置导航">
         <div className="settings-brand">
           <span className="settings-brand-mark">
@@ -416,9 +431,11 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
             >
               <Icon size={16} strokeWidth={2} aria-hidden="true" />
               <span className="settings-nav-label">{label}</span>
-              <span className={`settings-nav-badge settings-nav-badge--${navBadges[id].tone}`}>
-                {navBadges[id].label}
-              </span>
+              {id !== "system" && (
+                <span className={`settings-nav-badge settings-nav-badge--${navBadges[id].tone}`}>
+                  {navBadges[id].label}
+                </span>
+              )}
             </button>
           ))}
         </nav>
@@ -499,7 +516,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
 
         {page === "extensions" && <ExtensionsPage config={config} overlay={overlay} />}
 
-        {page === "system" && <SystemPage config={config} />}
+        <SystemPage windowHandle={windowHandle} active={page === "system"} />
 
         {voiceReady ? null : (
           <p className="settings-row-desc" aria-live="polite">

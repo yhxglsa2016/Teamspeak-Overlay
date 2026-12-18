@@ -290,22 +290,17 @@ impl TrayController {
 }
 
 fn handle_menu_event(app: &AppHandle, id: &str) {
+    if crate::is_shutting_down(app) {
+        return;
+    }
     match id {
         TRAY_MENU_TOGGLE_VISIBLE => {
-            let Some(controller) = app.try_state::<TrayController>() else {
-                return;
-            };
-            let next_visible = !controller.current().user_visible;
-            if let Err(error) = app.state::<OverlayManager>().set_user_visible(next_visible) {
+            if let Err(error) = toggle_overlay_visibility(app) {
                 tracing::warn!(%error, "托盘切换语音悬浮窗显隐失败");
             }
         }
         TRAY_MENU_TOGGLE_LOCK => {
-            let Some(controller) = app.try_state::<TrayController>() else {
-                return;
-            };
-            let next_locked = !controller.current().locked;
-            if let Err(error) = app.state::<OverlayManager>().set_locked(next_locked) {
+            if let Err(error) = toggle_overlay_lock(app) {
                 tracing::warn!(%error, "托盘切换语音悬浮窗锁定状态失败");
             }
         }
@@ -320,9 +315,59 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
     }
 }
 
+pub(crate) fn toggle_overlay_visibility(app: &AppHandle) -> Result<(), String> {
+    let overlay = app.state::<OverlayManager>();
+    overlay.set_user_visible(!overlay.snapshot()?.voice.user_visible)?;
+    Ok(())
+}
+
+pub(crate) fn toggle_overlay_lock(app: &AppHandle) -> Result<(), String> {
+    let overlay = app.state::<OverlayManager>();
+    overlay.set_locked(!overlay.snapshot()?.voice.locked)?;
+    Ok(())
+}
+
+pub(crate) fn on_main_close(
+    minimize_to_tray: bool,
+    hide: impl FnOnce() -> tauri::Result<()>,
+    exit: impl FnOnce(),
+) {
+    if minimize_to_tray {
+        if let Err(error) = hide() {
+            tracing::warn!(%error, "关闭设置窗口时隐藏到托盘失败");
+        }
+    } else {
+        exit();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_to_tray_preserves_the_process_and_disabled_close_runs_shutdown() {
+        let hide_calls = std::cell::Cell::new(0);
+        let shutdown_calls = std::cell::Cell::new(0);
+        on_main_close(
+            true,
+            || {
+                hide_calls.set(hide_calls.get() + 1);
+                Ok(())
+            },
+            || shutdown_calls.set(shutdown_calls.get() + 1),
+        );
+        assert_eq!((hide_calls.get(), shutdown_calls.get()), (1, 0));
+        on_main_close(
+            false,
+            || {
+                hide_calls.set(hide_calls.get() + 1);
+                Ok(())
+            },
+            || shutdown_calls.set(shutdown_calls.get() + 1),
+        );
+        assert_eq!((hide_calls.get(), shutdown_calls.get()), (1, 1));
+    }
 
     #[test]
     fn editing_state_has_highest_priority_over_connected_sources() {

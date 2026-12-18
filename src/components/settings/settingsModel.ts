@@ -381,6 +381,12 @@ export class ConfigPatchScheduler {
     return this.chain;
   }
 
+  takePendingForExit(): AppConfigPatch | null {
+    const pending = this.pending;
+    this.dispose();
+    return pending;
+  }
+
   dispose(): void {
     this.disposed = true;
     if (this.timer !== null) {
@@ -637,7 +643,6 @@ export interface NavBadges {
   connections: StatusPillModel;
   voice: StatusPillModel;
   extensions: StatusPillModel;
-  system: StatusPillModel;
 }
 
 export function deriveNavBadges(
@@ -676,7 +681,6 @@ export function deriveNavBadges(
     connections,
     voice,
     extensions: { label: "预留", tone: "wait" },
-    system: { label: "M4", tone: "wait" },
   };
 }
 

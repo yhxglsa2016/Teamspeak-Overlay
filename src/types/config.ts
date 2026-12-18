@@ -52,6 +52,7 @@ export interface SystemConfig {
   minimizeToTrayOnClose: boolean;
   hotkeyEnabled: boolean;
   toggleLockHotkey: string | null;
+  toggleVisibilityHotkey: string | null;
 }
 
 /** 字段级配置补丁：与 Rust `AppConfigPatch` 严格对应，不包含运行态位置/显隐/锁定与密钥。 */
@@ -127,6 +128,7 @@ export function createDefaultConfig(): AppConfig {
       minimizeToTrayOnClose: true,
       hotkeyEnabled: false,
       toggleLockHotkey: null,
+      toggleVisibilityHotkey: null,
     },
   };
 }

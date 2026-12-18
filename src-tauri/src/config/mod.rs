@@ -16,7 +16,7 @@ use thiserror::Error;
 
 use model::SCHEMA_VERSION;
 pub use model::{
-    AppConfig, AppConfigPatch, OverlayAlign, PreferredSource, VoiceOverlayConfig,
+    AppConfig, AppConfigPatch, OverlayAlign, PreferredSource, SystemConfig, VoiceOverlayConfig,
     VoiceOverlayPosition,
 };
 use persistence::{backup_corrupt, write_atomic};
@@ -37,6 +37,8 @@ pub enum ConfigError {
     Encoding,
     #[error("请通过 TS3 卡片的专用端口设置修改 Bridge 端口")]
     BridgePortRequiresTransaction,
+    #[error("请在通用与系统页面修改系统设置")]
+    SystemSettingsRequireTransaction,
     #[error("{operation}失败")]
     Io {
         operation: &'static str,
@@ -115,8 +117,21 @@ impl ConfigStore {
     /// 完整替换并原子写盘；写盘成功后持锁递增单调版本号并返回 `(AppConfig, revision)`。
     pub fn update(&self, config: AppConfig) -> Result<(AppConfig, u64), ConfigError> {
         let mut current = self.lock()?;
+        if config.system != current.config.system {
+            return Err(ConfigError::SystemSettingsRequireTransaction);
+        }
         let revision = self.commit(&mut current, config.clone())?;
         Ok((config, revision))
+    }
+
+    pub fn save_system(&self, system: SystemConfig) -> Result<(), ConfigError> {
+        let mut current = self.lock()?;
+        if current.config.system != system {
+            let mut next = current.config.clone();
+            next.system = system;
+            self.commit(&mut current, next)?;
+        }
+        Ok(())
     }
 
     /// 在配置互斥锁内基于最新已提交状态合并字段补丁并原子写盘，返回 `(合并后配置, revision)`。

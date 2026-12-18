@@ -55,6 +55,43 @@ fn first_run_persists_defaults_matching_typescript() -> Result<(), Box<dyn std::
 }
 
 #[test]
+fn existing_version_one_config_keeps_saved_system_values_and_defaults_the_new_binding() {
+    let directory = TestDirectory::new().unwrap();
+    let mut legacy = serde_json::to_value(AppConfig::default()).unwrap();
+    let system = legacy["system"].as_object_mut().unwrap();
+    system.remove("toggleVisibilityHotkey");
+    system.insert("autoStart".into(), json!(true));
+    system.insert("toggleLockHotkey".into(), json!("Ctrl+K"));
+    let original = serde_json::to_vec(&legacy).unwrap();
+    fs::write(directory.path(), &original).unwrap();
+
+    let loaded = ConfigStore::open_in(&directory.0).unwrap().get().unwrap();
+    assert_eq!(loaded.schema_version, 1);
+    assert!(loaded.system.auto_start);
+    assert!(loaded.system.minimize_to_tray_on_close);
+    assert!(!loaded.system.hotkey_enabled);
+    assert_eq!(loaded.system.toggle_lock_hotkey.as_deref(), Some("Ctrl+K"));
+    assert_eq!(loaded.system.toggle_visibility_hotkey, None);
+    assert_eq!(fs::read(directory.path()).unwrap(), original);
+}
+
+#[test]
+fn changing_system_settings_requires_the_dedicated_transaction() {
+    let directory = TestDirectory::new().unwrap();
+    let store = ConfigStore::open_in(&directory.0).unwrap();
+    let mut next = store.get().unwrap();
+    next.system.auto_start = true;
+    assert!(matches!(
+        store.update(next.clone()),
+        Err(ConfigError::SystemSettingsRequireTransaction)
+    ));
+    assert!(AppConfigPatch::from_wire(json!({"system": {"autoStart": true}})).is_err());
+    assert!(!store.get().unwrap().system.auto_start);
+    store.save_system(next.system.clone()).unwrap();
+    assert_eq!(store.get().unwrap(), next);
+}
+
+#[test]
 fn full_update_and_position_update_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
     let store = ConfigStore::open_in(&directory.0)?;
@@ -67,8 +104,9 @@ fn full_update_and_position_update_round_trip() -> Result<(), Box<dyn std::error
     config.overlays.voice.activity_feed_duration_sec = 2;
     config.overlays.lyrics.bg_opacity = 0.90;
     config.overlays.lyrics.scale = 0.75;
-    config.system.auto_start = true;
     store.update(config.clone())?;
+    config.system.auto_start = true;
+    store.save_system(config.system.clone())?;
     assert_eq!(ConfigStore::open_in(&directory.0)?.get()?, config);
 
     store.save_voice_position(VoiceOverlayPosition {
@@ -511,7 +549,7 @@ fn failed_atomic_replacement_preserves_disk_and_memory() -> Result<(), Box<dyn s
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .open(directory.path())?;
     let mut next = AppConfig::default();
-    next.system.auto_start = true;
+    next.overlays.voice.visible = false;
     assert!(matches!(
         store.update(next.clone()),
         Err(ConfigError::Io {

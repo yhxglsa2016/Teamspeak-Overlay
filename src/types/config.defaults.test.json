@@ -35,6 +35,7 @@
     "autoStart": false,
     "minimizeToTrayOnClose": true,
     "hotkeyEnabled": false,
-    "toggleLockHotkey": null
+    "toggleLockHotkey": null,
+    "toggleVisibilityHotkey": null
   }
 }

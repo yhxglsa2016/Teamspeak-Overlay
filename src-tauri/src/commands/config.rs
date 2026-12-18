@@ -1,7 +1,7 @@
 use std::{future::Future, sync::Arc};
 
 use serde_json::Value;
-use tauri::{State, WebviewWindow};
+use tauri::{Manager, State, WebviewWindow};
 
 use crate::{
     config::{
@@ -209,6 +209,16 @@ pub async fn patch_config(
     )
     .await?;
     Ok(merged)
+}
+
+#[tauri::command]
+pub fn submit_exit_config(window: WebviewWindow, patch: Option<Value>) -> Result<(), String> {
+    require_full_config_access(window.label())?;
+    let patch = patch
+        .map(AppConfigPatch::from_wire)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    crate::accept_exit_config(window.app_handle(), patch)
 }
 
 #[tauri::command]

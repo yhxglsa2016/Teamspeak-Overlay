@@ -390,7 +390,7 @@ export interface ChannelActivityEvent {
   - 设置页按钮 + 系统托盘菜单均可切换「锁定穿透 / 解锁编辑」。
   - 编辑模式优先保持不抢焦点（`WS_EX_NOACTIVATE`），仅恢复鼠标交互与拖拽条（M0 实机验证拖拽兼容性）；编辑态顶部快捷锁定按钮与前端共享确定性逻辑矩形（相对窗口左上角 `x=140, y=10, w=68, h=20`，编辑态最小逻辑宽 `216px`），Win32 顶层命中区按 `userScale * dpi / 96` 与半开区间 `[left, right) × [top, bottom)` 计算，且仅当按下与松开均在按钮内时触发锁定；拖拽结束通过单次 300ms Win32 防抖计时器触发（触发即销毁，无常驻轮询）按当前显示器工作区保存逻辑坐标与 `monitorId`，后续无位移点击不丢弃待提交坐标，应用退出前冲刷未提交坐标。
   - 锁定状态切换严格遵循原子顺序：先修改并复核 Win32 扩展样式生效，再提交运行态 `locked`；若锁定穿透失败，绝不误报已锁定并立即保护性隐藏窗口，防止透明窗口拦截鼠标。
-  - **可选全局快捷键**：**默认禁用**；开启并录制时若发生系统热键冲突，明确提示错误并保留原有效配置。
+  - **可选全局快捷键**：**默认禁用**。支持切换语音悬浮窗的锁定／编辑与显示／隐藏，两项动作与托盘共用 `OverlayManager` 的运行状态和事件。仅用 Windows `RegisterHotKey` 注册到应用自身的主窗口，屏蔽长按连发。快捷键须含 Ctrl、Alt 或 Shift 的至少一项，加字母、数字、F1–F11／F13–F24 或支持的导航与编辑键。两项动作不能绑定相同组合。录制期间已注册按键由设置页接收，暂停悬浮窗动作。Esc、切换设置页或主窗口失焦可取消录制。系统注册冲突时显示中文错误，保留原注册与配置。
 - **多显示器与混合 DPI 规则**：
   - 合法支持多显示器负坐标（如副屏在主屏左侧/上方）。
   - 保存所属显示器标识（Windows `MONITORINFOEXW.szDevice`）+ 相对工作区的逻辑坐标；窗口尺寸、系统 DPI（100%/125%/150%/200%）与用户缩放比例分别管理。
@@ -457,6 +457,7 @@ export interface ChannelActivityEvent {
   - 统一路径：`%APPDATA%\TeamSpeakOverlay\`（Rust 与 TS3 插件解析完全一致）。
   - 主配置文件 `config.json`（含 `schemaVersion`、迁移逻辑与损坏时自动备份并恢复默认配置）为唯一真相源；`ts3_bridge.ini` 为派生文件，插件只读。
   - `schemaVersion: 1` 的顶层包含 `dataSource`、`overlays` 与 `system`。两端字段定义见 [Rust 配置模型](../src-tauri/src/config/model.rs) 与 [TypeScript 配置类型](../src/types/config.ts)，默认值以 [共同测试夹具](../src/types/config.defaults.test.json) 校验。
+  - `system` 包含 `autoStart`（默认 `false`）、`minimizeToTrayOnClose`（默认 `true`）、`hotkeyEnabled`（默认 `false`）、`toggleLockHotkey` 与 `toggleVisibilityHotkey`（都默认 `null`）。旧版 `schemaVersion: 1` 缺少 `toggleVisibilityHotkey` 时按 `null` 读取，保留已有设置。两个组合以 `Ctrl+Alt+Shift+主键` 顺序保存所选修饰键，可逐项清空。保留绑定时可关闭快捷键总开关，应用会注销快捷键。
   - 首次启动写入默认值。缺少版本号或版本为 `0` 时补齐缺失字段，校验成功后迁移至 `1`。损坏或结构、字段校验失败时，先将原文件内容备份到同目录的 `config.corrupt.<timestamp>.json` 再恢复默认值，时间戳附进程号和序号以避免覆盖。检测到较新版本时保留原文件，并向配置命令返回升级提示。若读取、备份或恢复失败，配置命令返回对应错误，可在修复后重启应用。
   - 写入时同步同目录临时文件，Windows 用 `MoveFileExW` 原子替换（`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`）。替换成功后才更新内存配置；失败时保留上次成功保存的配置。
   - **字段级补丁与竞态防护**：`ConfigStore::apply_patch` 在配置互斥锁内基于最新已提交状态合并 `AppConfigPatch`（仅允许 `dataSource` 的 `mode` / `defaultPreferred` / `ts6Port` 与 `overlays.voice` 的 `maxVisibleUsers` / `bgOpacity` / `scale` / `accentColor` / `align` / `activityFeedEnabled` / `activityFeedDurationSec`），校验后原子写盘并返回合并后的最新完整 `AppConfig`。补丁严格拒绝未知字段、越界字段、`locked` 与任何密钥字段；外观/行为补丁不携带 `visible` / `x` / `y` / `monitorId`，因此不会覆盖由拖拽或托盘刚刚落盘的最新位置/显隐状态。设置页对连续滑块输入按 `120ms` 合并补丁并串行提交 `patch_config`，避免高频整份写盘；悬浮窗位置/显隐持久化或配置应用失败时，命令显式向前端返回错误并刷新最新配置，不再静默吞掉写盘错误。
@@ -466,16 +467,17 @@ export interface ChannelActivityEvent {
   - TS6 `apiKey`（仅 Rust）与 Bridge 共享 `tokenDpapi`（Rust 加密、C++ 插件内存解密）均由 **Windows DPAPI（CurrentUser）** 保护，不进入前端 React 状态、不落明文到 `config.json` 或 `ts3_bridge.ini`、Debug 原始日志同样强制脱敏。
   - Tauri v2 Capabilities 与自定义 Command 均显式按窗口鉴权（校验 `window.label()`）：`overlay-voice` 仅允许只读拉取状态、保存自身拖拽坐标与触发自身锁定；配置修改/配对/托盘控制仅限 `main` 窗口调用。
   - 配置 IPC 中，`main` 可调用 `get_config`、`update_config({ config })` 读取及完整替换配置，或调用 `patch_config({ patch })` 仅提交字段级补丁并获取合并后的最新完整配置（`patch_config` 同样仅限 `main`）。两窗口均可调用 `save_voice_overlay_position({ position: { x, y, monitorId } })`，此命令只保存语音窗逻辑坐标与显示器标识。完整配置、补丁与位置对象均拒绝未知字段，补丁额外拒绝 `locked`、密钥与运行态坐标/显隐字段。
+  - 仅 `main` 可调用 `get_system_status`、`set_system_setting({ change: { setting, value } })` 与 `set_hotkey_recording({ session, active })`。系统设置通过专用命令逐字段提交，提交后通过 `system://status` 定向刷新设置页。通用全量更新须保留当前 `system`，通用补丁拒绝 `system`。开机自启以配置为准，在应用启动时同步当前用户的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `TeamSpeakOverlay` 值。启动项使用双引号包住当前可执行文件绝对路径，附固定的 `--autostart` 参数。自启或快捷键变更在系统操作成功后原子写盘，系统操作失败保留原配置；写盘失败恢复原启动项或快捷键。启动同步失败在设置页显示中文错误。
 
 > M1-T4 起由 `OverlayManager` 与 `OverlayRegistry` 统一管理窗口生命周期：仅创建 `main` 与 `overlay-voice`（`overlay-lyrics` 仅作预留登记，不创建窗口）。语音悬浮窗隐藏创建并默认锁定，前端确认文档透明后调用 `overlay_ready`；锁定且无有效数据时自动隐藏，解锁编辑态显示 4 条静态占位成员并支持无激活拖拽与快捷锁定。其余模块按里程碑接入。
 >
-> M2-T4 起新增异步 `repair_ts6_pairing` 命令并仅限 `main` 窗口调用（在 `capabilities/main.json`、`build.rs`、`lib.rs` 权限测试与命令内 `window_auth` 鉴权保持一致），单飞防重、等待授权期拒绝重复触发并等待真实清钥回执；`ConfigStore` 持锁维护单调递增 `revision: u64`（`update` / `apply_patch` 写盘成功返回 `(AppConfig, revision)`），`ConfigSyncCoordinator` 按 `last_applied_revision` 串行应用并拒绝并发交错的过期旧版本覆盖新运行态；`update_config` / `patch_config` 依次尝试同步悬浮窗、`SourceCoordinator::apply_data_source_config` 与 `Ts6Runtime::set_port`（不因单项失败跳过后续子系统，聚合全部错误返回）；`shutdown_app` 退出前依次停止仲裁到期计时器、TS6 运行时适配器与 Mock 引擎，确保后台异步任务与线程干净退出。
+> M2-T4 起新增异步 `repair_ts6_pairing` 命令并仅限 `main` 窗口调用（在 `capabilities/main.json`、`build.rs`、`lib.rs` 权限测试与命令内 `window_auth` 鉴权保持一致），单飞防重、等待授权期拒绝重复触发并等待真实清钥回执；`ConfigStore` 持锁维护单调递增 `revision: u64`（`update` / `apply_patch` 写盘成功返回 `(AppConfig, revision)`），`ConfigSyncCoordinator` 按 `last_applied_revision` 串行应用并拒绝并发交错的过期旧版本覆盖新运行态；`update_config` / `patch_config` 依次尝试同步悬浮窗、`SourceCoordinator::apply_data_source_config` 与 `Ts6Runtime::set_port`（不因单项失败跳过后续子系统，聚合全部错误返回）。
 
 ### 6.2 设置界面与系统托盘
 - **设置页模块**：连接与数据源（TS6 状态与配对、TS3 状态/端口/插件安装指引、Mock 预览面板）、语音悬浮窗（显隐/锁定/重置位置、最大人数 `N`、动态条设置、外观与对齐）、扩展悬浮窗（v2.0 歌词占位卡片）、通用与系统（开机自启、关闭最小化到托盘、默认禁用的快捷键录制、结构化分级轮转日志与一键打开目录）。
 - **Mock 模拟预览**：通过统一 `VoiceStateStore` 分发快照、增量与动态事件，支持**可重复的固定测试剧本** `s01`（12 人频道快速轮流插话）、`s02`（12 人频道 10 人同时发言与满席优先发言者插话）、`s03`（人数在 `N` 与 `N+1` 之间反复进出，`N` 取当前配置 `overlays.voice.maxVisibleUsers` 并钳位至 `3..=20`，`N = 8` 保持经典行为，同一 `(script, N)` 重复执行完全确定，成员命名池扩至 22 人）与 `showcase`（综合状态演示），支持显式 `seed` 的确定性随机模拟（自动生成种子限制在 JavaScript 安全整数 `1..=9007199254740991` 内，界面展示的种子可原样复现），以及手动快捷控制（加载 5 人/12 人预设、第 11 人插话开关、10 人同时发言含优先发言者、耳语切换、成员进出频道、闭麦、闭耳、硬件禁用、Away、录音、优先发言者开关与重置）。固定 12 人手动动作会校验标准成员 ID 集合（`mock:1:1001`～`mock:1:1012`）是否完整，任一缺失时先原子切回标准 12 人预设再执行，避免半途 `UnknownMember` 与部分状态污染。开启、切换、关闭或重置 Mock 时均先递增单调 `task_generation` 并终止旧模拟任务再触发会话重置，旧任务不得向新会话泄漏增量或动态事件；剧本/随机后台线程自然退出回调前严格校验 `task_generation` 仍匹配当前任务才清除运行中标记并向 `main` 定向推送 `mock://state` 事件刷新 Mock 面板，避免切换预设或退出时的过期回调竞态。Mock 控制命令 `get_mock_state`、`start_mock_preset`、`run_mock_script`（可选 `maxVisibleUsers`，缺省读取后端当前配置 `N`）、`start_mock_random`、`trigger_mock_action`、`stop_mock` 仅允许 `main` 窗口调用。
-- **系统托盘**：左键/双击唤起设置页；右键菜单提供「显示/隐藏 语音悬浮窗」「解锁位置/锁定穿透」「恢复悬浮窗置顶」「打开设置」「退出程序（释放监听与热键、保存配置）」。
-- **当前实现（M1-T9）**：`main` 设置窗口按 UI Spec §4 提供「连接与数据源 / 语音悬浮窗 / 扩展悬浮窗 / 通用与系统」四页与底部快捷控制卡；`src-tauri/src/tray/` 在单实例插件之后创建唯一系统托盘，图标按「编辑态琥珀 > 已连入绿 > 未连接灰」切换，并通过 `OverlayManager` / `VoiceStateStore` 与设置页共享同一运行状态。TS6、TS3 卡片展示真实 `SourceStatus` 与端口配置，系统能力保留禁用设置行与接入位，不伪造连接状态或成功提示；退出托盘菜单先停止 Mock 模拟线程再退出进程。
+- **系统托盘**：左键/双击唤起设置页；右键菜单提供「显示/隐藏 语音悬浮窗」「解锁位置/锁定穿透」「恢复悬浮窗置顶」「打开设置」「退出程序」。`src-tauri/src/tray/` 在单实例插件之后创建唯一系统托盘，图标按「编辑态琥珀 > 已连入绿 > 未连接灰」切换，并通过 `OverlayManager` / `VoiceStateStore` 与设置页共享运行状态。
+- **启动与退出**：Windows 登录自启时在托盘启动，手动启动时打开设置页。默认关闭设置窗口会隐藏该窗口，语音悬浮窗、TS3 Bridge、TS6 与 Mock 继续运行。关闭到托盘设置关闭后，关闭主窗口与托盘「退出程序」走同一退出流程。只执行一次清理，先释放热键，再向 `main` 发送 `system://prepare-exit`，最多等待 1.2 秒接收 `submit_exit_config({ patch })` 交接的未发防抖补丁。主窗口先排空已提交的补丁队列。随后停止 TS3 Bridge 监听、仲裁到期计时器、TS6 与 Mock，冲刷待保存拖拽坐标，将交接的配置补丁原子写盘后退出进程。
 - **M2-T4 设置页接线**：「连接与数据源」页实时展示当前活动数据源、TS6 九态认证徽章、在服/同步就绪状态、脱敏 `lastError`（如有）与逐态中文引导：未连接/连接中提示在 TS6 `Settings → Remote Apps` 启用本地连接；`AwaitingApproval` 提示前往 TS6 客户端弹窗点击允许并禁用「重新配对」按钮（附等待授权确认提示，防止重复弹窗）；`Rejected` 醒目提示授权被拒绝或密钥已撤销且已停止自动重试，提供「重新配对」按钮并附 TS6 端 `Settings → Remote Apps` 撤销旧授权指引；`Incompatible` 展示协议不兼容与脱敏诊断信息；`Ready` 且 `ts6.ready === true` 时结合 `activeSource` 区分文案（`ts6` 提示已实时驱动语音悬浮窗、`mock` 提示已就绪当前由 Mock 模拟预览接管、其余提示后台已就绪当前未作为活动数据源）；重新配对成功提示“已清除本地密钥并重新发起连接，请在 TS6 客户端确认授权”，失败展示后端真实中文错误。
 - **M3-T7 设置页接线**：TS3 状态卡区分监听等待、已连接鉴权中、已认证等待入服、频道同步中、就绪和监听异常，显示当前监听端口、鉴权成功的插件版本及中文提示。TS6 与 TS3 分别保存端口。TS3 保存失败后恢复当前端口，并展示后端中文错误。「打开插件目录」调用仅限 `main` 的 `open_ts3_plugin_directory`，命令仅打开包含安装包的固定资源或开发目录，设置卡提供 `package_inst.exe` 手动安装指引。
 
@@ -594,3 +596,4 @@ export interface ChannelActivityEvent {
 | 2026-12-18 | M3-T7 同步：§3.1～§3.2、§3.4.3～§3.4.4、§6.1～§6.2 记录 TS3 状态与语音接入、双源仲裁、端口事务、设置卡及正式插件资源与打包校验。 |
 | 2026-12-19 | G3 一轮终审同步。§3.2 记录同会话发言恢复与 TS3 换频道、Tab 时的仲裁顺序。§3.4.2～§3.4.3 记录 SDK 自愈、耳语映射、分片独立期限、重复键拒绝、规范 Base64 和密钥及认证证明保护。§6.1 明确端口的专用写入入口。 |
 | 2026-12-19 | G3 二轮复审同步。§3.4.2 补充本人耳语在普通发言回调与同频道重拍中的保留条件。§3.4.3 明确旁路握手隔离、分片重试的独立期限及旧语音会话帧的忽略顺序。 |
+| 2026-12-19 | M4-T1 同步。§4.2、§6.1～§6.2 补充当前用户自启、关闭到托盘、热键录制与失败回滚、兼容配置及有序退出。 |

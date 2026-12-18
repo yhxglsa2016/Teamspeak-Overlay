@@ -18,6 +18,9 @@ fn secondary_launch_actions(main_exists: bool) -> &'static [MainAction] {
 }
 
 pub fn activate_existing_main(app: &AppHandle) {
+    if crate::is_shutting_down(app) {
+        return;
+    }
     let main = app.get_webview_window(MAIN);
     let actions = secondary_launch_actions(main.is_some());
     if let Some(window) = main {
