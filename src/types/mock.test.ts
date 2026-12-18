@@ -1,6 +1,6 @@
 import { expect, expectTypeOf, test } from "vitest";
 
-import { MOCK_PRESETS, MOCK_SCRIPT_IDS } from "./mock";
+import { MOCK_PRESETS, MOCK_SCRIPT_IDS, MOCK_STATE_EVENT } from "./mock";
 import type {
   MockAction,
   MockPreset,
@@ -16,6 +16,7 @@ import type {
 test("mock presets and script ids match the Rust serde wire values", () => {
   expect(MOCK_PRESETS).toEqual(["preset5", "preset12"]);
   expect(MOCK_SCRIPT_IDS).toEqual(["s01", "s02", "s03", "showcase"]);
+  expect(MOCK_STATE_EVENT).toBe("mock://state");
   expectTypeOf<MockPreset>().toEqualTypeOf<"preset5" | "preset12">();
   expectTypeOf<MockScriptId>().toEqualTypeOf<
     "s01" | "s02" | "s03" | "showcase"
@@ -87,7 +88,10 @@ test("mock actions and command arguments follow the tagged camelCase contract", 
     "reset",
   ]);
   expectTypeOf<StartMockPresetArgs>().toEqualTypeOf<{ preset: MockPreset }>();
-  expectTypeOf<RunMockScriptArgs>().toEqualTypeOf<{ script: MockScriptId }>();
+  expectTypeOf<RunMockScriptArgs>().toEqualTypeOf<{
+    script: MockScriptId;
+    maxVisibleUsers?: number | null;
+  }>();
   expectTypeOf<StartMockRandomArgs>().toEqualTypeOf<{
     seed?: number | null;
   }>();

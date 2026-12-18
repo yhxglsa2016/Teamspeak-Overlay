@@ -1,10 +1,13 @@
 import {
   CONFIG_RANGES,
   type AppConfig,
+  type AppConfigPatch,
+  type DataSourceConfigPatch,
   type DataSourceMode,
   type OverlayAlign,
   type PreferredSource,
   type VoiceOverlayConfig,
+  type VoiceOverlayConfigPatch,
 } from "../../types/config";
 import type { MockAction, MockPreset, MockRuntimeState, MockScriptId } from "../../types/mock";
 import type { VoiceOverlayRuntimeState } from "../../types/overlay";
@@ -207,6 +210,187 @@ export function withVoicePatch(
       voice: { ...config.overlays.voice, ...patch },
     },
   };
+}
+
+export const CONFIG_PATCH_DEBOUNCE_MS = 120;
+
+/** 仅保留可经 `patch_config` 提交的白名单字段，绝不携带 visible/x/y/monitorId/locked。 */
+export function pickVoiceOverlayPatch(
+  patch: Partial<VoiceOverlayConfig>,
+): VoiceOverlayConfigPatch {
+  const result: VoiceOverlayConfigPatch = {};
+  if (patch.maxVisibleUsers !== undefined) result.maxVisibleUsers = patch.maxVisibleUsers;
+  if (patch.bgOpacity !== undefined) result.bgOpacity = patch.bgOpacity;
+  if (patch.scale !== undefined) result.scale = patch.scale;
+  if (patch.accentColor !== undefined) result.accentColor = patch.accentColor;
+  if (patch.align !== undefined) result.align = patch.align;
+  if (patch.activityFeedEnabled !== undefined) {
+    result.activityFeedEnabled = patch.activityFeedEnabled;
+  }
+  if (patch.activityFeedDurationSec !== undefined) {
+    result.activityFeedDurationSec = patch.activityFeedDurationSec;
+  }
+  return result;
+}
+
+function pickDataSourcePatch(patch: DataSourceConfigPatch): DataSourceConfigPatch {
+  const result: DataSourceConfigPatch = {};
+  if (patch.mode !== undefined) result.mode = patch.mode;
+  if (patch.defaultPreferred !== undefined) {
+    result.defaultPreferred = patch.defaultPreferred;
+  }
+  if (patch.ts6Port !== undefined) result.ts6Port = patch.ts6Port;
+  if (patch.ts3BridgePort !== undefined) result.ts3BridgePort = patch.ts3BridgePort;
+  return result;
+}
+
+export function createDataSourcePatch(patch: DataSourceConfigPatch): AppConfigPatch {
+  const dataSource = pickDataSourcePatch(patch);
+  return Object.keys(dataSource).length > 0 ? { dataSource } : {};
+}
+
+export function createVoicePatch(patch: Partial<VoiceOverlayConfig>): AppConfigPatch {
+  const voice = pickVoiceOverlayPatch(patch);
+  return Object.keys(voice).length > 0 ? { overlays: { voice } } : {};
+}
+
+function isEmptyConfigPatch(patch: AppConfigPatch | null | undefined): boolean {
+  if (!patch) return true;
+  return (
+    Object.keys(patch.dataSource ?? {}).length === 0 &&
+    Object.keys(patch.overlays?.voice ?? {}).length === 0
+  );
+}
+
+export function mergeConfigPatch(
+  current: AppConfigPatch | null | undefined,
+  next: AppConfigPatch,
+): AppConfigPatch {
+  const dataSource = pickDataSourcePatch({
+    ...(current?.dataSource ?? {}),
+    ...(next.dataSource ?? {}),
+  });
+  const voice = pickVoiceOverlayPatch({
+    ...(current?.overlays?.voice ?? {}),
+    ...(next.overlays?.voice ?? {}),
+  });
+  const merged: AppConfigPatch = {};
+  if (Object.keys(dataSource).length > 0) merged.dataSource = dataSource;
+  if (Object.keys(voice).length > 0) merged.overlays = { voice };
+  return merged;
+}
+
+export function applyConfigPatch(config: AppConfig, patch: AppConfigPatch): AppConfig {
+  if (isEmptyConfigPatch(patch)) return config;
+  const dataSource = pickDataSourcePatch(patch.dataSource ?? {});
+  const voice = pickVoiceOverlayPatch(patch.overlays?.voice ?? {});
+  const hasDataSource = Object.keys(dataSource).length > 0;
+  const hasVoice = Object.keys(voice).length > 0;
+  if (!hasDataSource && !hasVoice) return config;
+  return {
+    ...config,
+    dataSource: hasDataSource
+      ? { ...config.dataSource, ...dataSource }
+      : config.dataSource,
+    overlays: hasVoice
+      ? { ...config.overlays, voice: { ...config.overlays.voice, ...voice } }
+      : config.overlays,
+  };
+}
+
+export interface ConfigPatchSchedulerOptions {
+  delayMs?: number;
+  submit: (patch: AppConfigPatch) => Promise<void> | void;
+  setTimeout?: (callback: () => void, delayMs: number) => unknown;
+  clearTimeout?: (handle: unknown) => void;
+}
+
+function defaultSetTimeout(callback: () => void, delayMs: number): unknown {
+  return globalThis.setTimeout(callback, delayMs);
+}
+
+function defaultClearTimeout(handle: unknown): void {
+  globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>);
+}
+
+/**
+ * 连续字段补丁合并与防抖队列：
+ * - 同一时间窗口内多次输入（如连续拖动滑块）合并为单个最新补丁；
+ * - 通过 Promise 链串行提交，避免前一次写盘尚未返回时覆盖后续输入；
+ * - `peekUnconfirmed()` 暴露尚未全部确认的本地补丁，供响应返回时叠加乐观状态。
+ */
+export class ConfigPatchScheduler {
+  private readonly delayMs: number;
+  private readonly submit: (patch: AppConfigPatch) => Promise<void> | void;
+  private readonly setTimeoutFn: (callback: () => void, delayMs: number) => unknown;
+  private readonly clearTimeoutFn: (handle: unknown) => void;
+  private pending: AppConfigPatch | null = null;
+  private unconfirmed: AppConfigPatch | null = null;
+  private timer: unknown = null;
+  private chain: Promise<void> = Promise.resolve();
+  private outstanding = 0;
+  private disposed = false;
+
+  constructor(options: ConfigPatchSchedulerOptions) {
+    this.delayMs = options.delayMs ?? CONFIG_PATCH_DEBOUNCE_MS;
+    this.submit = options.submit;
+    this.setTimeoutFn = options.setTimeout ?? defaultSetTimeout;
+    this.clearTimeoutFn = options.clearTimeout ?? defaultClearTimeout;
+  }
+
+  enqueue(patch: AppConfigPatch): void {
+    if (this.disposed || isEmptyConfigPatch(patch)) return;
+    const normalized = mergeConfigPatch(null, patch);
+    this.pending = mergeConfigPatch(this.pending, normalized);
+    this.unconfirmed = mergeConfigPatch(this.unconfirmed, normalized);
+    if (this.timer === null) {
+      this.timer = this.setTimeoutFn(() => {
+        this.timer = null;
+        this.flush();
+      }, this.delayMs);
+    }
+  }
+
+  flush(): void {
+    if (this.timer !== null) {
+      this.clearTimeoutFn(this.timer);
+      this.timer = null;
+    }
+    const patch = this.pending;
+    this.pending = null;
+    if (!patch || this.disposed) return;
+    this.outstanding += 1;
+    this.chain = this.chain.then(async () => {
+      try {
+        await this.submit(patch);
+      } catch {
+        // submit 负责错误提示与配置刷新，队列继续处理后续补丁
+      } finally {
+        this.outstanding -= 1;
+        if (this.outstanding === 0 && this.pending === null) {
+          this.unconfirmed = null;
+        }
+      }
+    });
+  }
+
+  peekUnconfirmed(): AppConfigPatch | null {
+    return this.unconfirmed;
+  }
+
+  whenIdle(): Promise<void> {
+    return this.chain;
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.timer !== null) {
+      this.clearTimeoutFn(this.timer);
+      this.timer = null;
+    }
+    this.pending = null;
+    this.unconfirmed = null;
+  }
 }
 
 export function ts6StatusPill(status: SourceStatus): StatusPillModel {

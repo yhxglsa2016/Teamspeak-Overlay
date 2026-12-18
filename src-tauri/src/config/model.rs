@@ -117,6 +117,121 @@ pub struct VoiceOverlayPosition {
     pub monitor_id: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppConfigPatch {
+    #[serde(default)]
+    pub data_source: Option<DataSourcePatch>,
+    #[serde(default)]
+    pub overlays: Option<OverlaysPatch>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DataSourcePatch {
+    #[serde(default)]
+    pub mode: Option<DataSourceMode>,
+    #[serde(default)]
+    pub default_preferred: Option<PreferredSource>,
+    #[serde(default)]
+    pub ts6_port: Option<u16>,
+    #[serde(default)]
+    pub ts3_bridge_port: Option<u16>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OverlaysPatch {
+    #[serde(default)]
+    pub voice: Option<VoiceOverlayPatch>,
+}
+
+/// 仅包含外观与行为字段的语音悬浮窗补丁。
+///
+/// 运行态字段（`visible` / `x` / `y` / `monitorId`）与锁定态由悬浮窗管理器专用命令维护，
+/// 不通过配置补丁提交，避免旧整份配置覆盖最新的拖拽/托盘状态。
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VoiceOverlayPatch {
+    #[serde(default)]
+    pub max_visible_users: Option<u8>,
+    #[serde(default)]
+    pub bg_opacity: Option<f64>,
+    #[serde(default)]
+    pub scale: Option<f64>,
+    #[serde(default)]
+    pub accent_color: Option<String>,
+    #[serde(default)]
+    pub align: Option<OverlayAlign>,
+    #[serde(default)]
+    pub activity_feed_enabled: Option<bool>,
+    #[serde(default)]
+    pub activity_feed_duration_sec: Option<u8>,
+}
+
+impl AppConfigPatch {
+    pub fn from_wire(value: Value) -> Result<Self, ConfigError> {
+        let object = value.as_object().ok_or(ConfigError::InvalidStructure)?;
+        if let Some(source) = object.get("dataSource") {
+            if !source.is_object() {
+                return Err(ConfigError::InvalidStructure);
+            }
+        }
+        if let Some(overlays) = object.get("overlays") {
+            if !overlays.is_object() {
+                return Err(ConfigError::InvalidStructure);
+            }
+            if let Some(voice) = overlays.get("voice") {
+                if !voice.is_object() {
+                    return Err(ConfigError::InvalidStructure);
+                }
+            }
+        }
+        serde_json::from_value(value).map_err(|_| ConfigError::InvalidStructure)
+    }
+
+    pub(super) fn apply_to(&self, config: &mut AppConfig) {
+        if let Some(source) = &self.data_source {
+            if let Some(mode) = source.mode {
+                config.data_source.mode = mode;
+            }
+            if let Some(default_preferred) = source.default_preferred {
+                config.data_source.default_preferred = default_preferred;
+            }
+            if let Some(ts6_port) = source.ts6_port {
+                config.data_source.ts6_port = ts6_port;
+            }
+            if let Some(ts3_bridge_port) = source.ts3_bridge_port {
+                config.data_source.ts3_bridge_port = ts3_bridge_port;
+            }
+        }
+        if let Some(voice) = self.overlays.as_ref().and_then(|item| item.voice.as_ref()) {
+            let target = &mut config.overlays.voice;
+            if let Some(max_visible_users) = voice.max_visible_users {
+                target.max_visible_users = max_visible_users;
+            }
+            if let Some(bg_opacity) = voice.bg_opacity {
+                target.bg_opacity = bg_opacity;
+            }
+            if let Some(scale) = voice.scale {
+                target.scale = scale;
+            }
+            if let Some(accent_color) = &voice.accent_color {
+                target.accent_color = accent_color.clone();
+            }
+            if let Some(align) = voice.align {
+                target.align = align;
+            }
+            if let Some(activity_feed_enabled) = voice.activity_feed_enabled {
+                target.activity_feed_enabled = activity_feed_enabled;
+            }
+            if let Some(activity_feed_duration_sec) = voice.activity_feed_duration_sec {
+                target.activity_feed_duration_sec = activity_feed_duration_sec;
+            }
+        }
+    }
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {

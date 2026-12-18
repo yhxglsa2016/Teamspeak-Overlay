@@ -1,9 +1,12 @@
 use tauri::{State, WebviewWindow};
 
 use crate::{
+    config::{ConfigError, ConfigStore},
     sources::mock::{MockAction, MockEngine, MockPreset, MockRuntimeState, MockScriptId},
     window_auth::{WindowAccessDenied, WindowRole},
 };
+
+type ConfigState = Result<ConfigStore, ConfigError>;
 
 fn require_main_window(label: &str) -> Result<(), WindowAccessDenied> {
     WindowRole::Main.require(label)
@@ -33,11 +36,23 @@ pub fn start_mock_preset(
 #[tauri::command]
 pub fn run_mock_script(
     window: WebviewWindow,
+    store: State<'_, ConfigState>,
     engine: State<'_, MockEngine>,
     script: MockScriptId,
+    max_visible_users: Option<u8>,
 ) -> Result<MockRuntimeState, String> {
     require_main_window(window.label())?;
-    engine.run_script(script).map_err(|error| error.to_string())
+    let max_visible_users = match max_visible_users {
+        Some(value) => value,
+        None => store
+            .as_ref()
+            .ok()
+            .and_then(|store| store.get().ok())
+            .map_or(8, |config| config.overlays.voice.max_visible_users),
+    };
+    engine
+        .run_script_for_max_visible_users(script, max_visible_users)
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]

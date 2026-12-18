@@ -285,6 +285,104 @@ fn s03_crosses_threshold_with_real_join_and_leave_activity_events() {
 }
 
 #[test]
+fn s03_follows_current_max_visible_users_and_stays_deterministic() {
+    for max_visible_users in [3u8, 5, 8, 12, 20] {
+        let first = run_script_deterministically_for(
+            MockScriptId::S03ThresholdCrossing,
+            max_visible_users,
+            50_000,
+        )
+        .unwrap();
+        let second = run_script_deterministically_for(
+            MockScriptId::S03ThresholdCrossing,
+            max_visible_users,
+            50_000,
+        )
+        .unwrap();
+        assert_eq!(first, second, "N={max_visible_users}");
+
+        let expected_count = usize::from(max_visible_users);
+        assert_eq!(first.snapshots[1].members.len(), expected_count);
+        assert!(first.snapshots[1]
+            .members
+            .iter()
+            .all(|member| member.nickname != "Unknown"));
+
+        let guest_one = member_id_at(expected_count);
+        let guest_two = member_id_at(expected_count + 1);
+        assert_eq!(
+            first
+                .activities
+                .iter()
+                .map(|item| item.kind)
+                .collect::<Vec<_>>(),
+            vec![
+                ActivityKind::Join,
+                ActivityKind::Leave,
+                ActivityKind::Join,
+                ActivityKind::Leave,
+                ActivityKind::Join,
+                ActivityKind::Leave,
+            ]
+        );
+        assert_eq!(
+            first
+                .activities
+                .iter()
+                .map(|item| item.member_id.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                guest_one.clone(),
+                guest_one.clone(),
+                guest_one.clone(),
+                guest_one,
+                guest_two.clone(),
+                guest_two,
+            ]
+        );
+        assert!(first
+            .activities
+            .iter()
+            .all(|item| item.nickname != "Unknown"));
+        assert_eq!(
+            first
+                .deltas
+                .iter()
+                .map(|delta| delta.kind)
+                .collect::<Vec<_>>(),
+            vec![
+                VoiceDeltaKind::MemberJoined,
+                VoiceDeltaKind::MemberLeft,
+                VoiceDeltaKind::MemberJoined,
+                VoiceDeltaKind::MemberLeft,
+                VoiceDeltaKind::MemberJoined,
+                VoiceDeltaKind::MemberLeft,
+            ],
+            "N={max_visible_users}"
+        );
+        assert_eq!(first.deltas[0].timestamp_ms, 50_400);
+        assert_eq!(first.deltas[5].timestamp_ms, 52_400);
+        assert_eq!(first.final_snapshot.members.len(), expected_count);
+    }
+}
+
+#[test]
+fn s03_clamps_max_visible_users_and_keeps_classic_n8_definition() {
+    assert_eq!(
+        script_definition_for(MockScriptId::S03ThresholdCrossing, 1).initial_member_count,
+        3
+    );
+    assert_eq!(
+        script_definition_for(MockScriptId::S03ThresholdCrossing, 30).initial_member_count,
+        20
+    );
+    assert_eq!(
+        script_definition_for(MockScriptId::S03ThresholdCrossing, 8),
+        script_definition(MockScriptId::S03ThresholdCrossing)
+    );
+}
+
+#[test]
 fn showcase_covers_talking_whisper_membership_flags_and_priority_speaker() {
     let trace = run_script_deterministically(MockScriptId::Showcase, 40_000).unwrap();
     let final_snapshot = &trace.final_snapshot;
@@ -454,6 +552,103 @@ fn interrupt_and_ten_talking_actions_control_twelve_person_channel() {
     assert!(priority.priority_speaker);
     assert_eq!(priority.talk_status, TalkStatus::Talking);
     assert_eq!(expected_hidden_counts(&snapshot), (4, 2));
+}
+
+#[test]
+fn showcase_then_twelve_person_actions_reset_atomically_without_unknown_member() {
+    let (store, _events) = recorded_store();
+    let engine = MockEngine::new(Arc::clone(&store));
+
+    engine.run_script(MockScriptId::Showcase).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let state = engine.state().unwrap();
+        let snapshot = store.snapshot().unwrap();
+        let finished = !state.script_running
+            && snapshot
+                .members
+                .iter()
+                .any(|member| member.id == "mock:1:2001" && member.nickname == "Mimosa")
+            && snapshot
+                .members
+                .iter()
+                .all(|member| member.id != member_id_at(8));
+        if finished {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Showcase 应在超时前自然结束并替换成员"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let ten_talking = engine
+        .trigger_action(MockAction::TenTalkingWithPriority)
+        .unwrap();
+    assert!(ten_talking.enabled);
+    let interrupted = engine
+        .trigger_action(MockAction::Member11Interrupt)
+        .unwrap();
+    assert!(interrupted.enabled);
+
+    let snapshot = store.snapshot().unwrap();
+    assert_eq!(snapshot.members.len(), 12);
+    for index in 0..12 {
+        let id = member_id_at(index);
+        assert!(
+            snapshot.members.iter().any(|member| member.id == id),
+            "缺少标准成员 {id}"
+        );
+    }
+    assert!(snapshot
+        .members
+        .iter()
+        .all(|member| member.id != "mock:1:2001"));
+}
+
+#[test]
+fn fixed_script_natural_completion_clears_running_state_and_notifies_callback() {
+    let (store, _events) = recorded_store();
+    let (tx, rx) = mpsc::channel();
+    let engine = MockEngine::with_state_callback(Arc::clone(&store), move |state| {
+        let _ = tx.send(state);
+    });
+
+    let started = engine
+        .run_script(MockScriptId::S02FullTalkingPriority)
+        .unwrap();
+    assert!(started.script_running);
+
+    let notified = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("固定剧本自然结束后应推送最新状态");
+    assert!(notified.enabled);
+    assert!(!notified.script_running);
+    assert!(!notified.random_running);
+    assert_eq!(
+        notified.active_script,
+        Some(MockScriptId::S02FullTalkingPriority)
+    );
+    assert_eq!(notified.session_id, started.session_id);
+
+    let current = engine.state().unwrap();
+    assert!(!current.script_running);
+    assert_eq!(current.session_id, started.session_id);
+}
+
+#[test]
+fn auto_random_seed_stays_within_javascript_safe_integer_range() {
+    let (store, _events) = recorded_store();
+    let engine = MockEngine::new(Arc::clone(&store));
+    const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+    for _ in 0..8 {
+        let state = engine.start_random(None).unwrap();
+        let seed = state.random_seed.expect("自动随机种子应写入运行态");
+        assert!(seed >= 1, "seed = {seed}");
+        assert!(seed <= MAX_SAFE_INTEGER, "seed = {seed}");
+    }
+    engine.stop().unwrap();
 }
 
 #[test]

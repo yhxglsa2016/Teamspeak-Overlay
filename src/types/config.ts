@@ -54,6 +54,31 @@ export interface SystemConfig {
   toggleLockHotkey: string | null;
 }
 
+/** 字段级配置补丁：与 Rust `AppConfigPatch` 严格对应，不包含运行态位置/显隐/锁定与密钥。 */
+export interface DataSourceConfigPatch {
+  mode?: DataSourceMode;
+  defaultPreferred?: PreferredSource;
+  ts6Port?: number;
+  ts3BridgePort?: number;
+}
+
+export interface VoiceOverlayConfigPatch {
+  maxVisibleUsers?: number;
+  bgOpacity?: number;
+  scale?: number;
+  accentColor?: string;
+  align?: OverlayAlign;
+  activityFeedEnabled?: boolean;
+  activityFeedDurationSec?: number;
+}
+
+export interface AppConfigPatch {
+  dataSource?: DataSourceConfigPatch;
+  overlays?: {
+    voice?: VoiceOverlayConfigPatch;
+  };
+}
+
 export interface AppConfig {
   schemaVersion: typeof CONFIG_SCHEMA_VERSION;
   dataSource: DataSourceConfig;

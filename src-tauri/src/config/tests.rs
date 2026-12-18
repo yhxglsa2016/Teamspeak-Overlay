@@ -263,6 +263,242 @@ fn rejects_sensitive_keys_and_runtime_lock_state_at_each_level(
     Ok(())
 }
 
+#[test]
+fn apply_patch_preserves_latest_position_and_visibility_and_returns_merged_config(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = TestDirectory::new()?;
+    let store = ConfigStore::open_in(&directory.0)?;
+
+    // 模拟托盘切换显隐与拖拽保存最新坐标。
+    let mut config = store.get()?;
+    config.overlays.voice.visible = false;
+    store.update(config)?;
+    store.save_voice_position(VoiceOverlayPosition {
+        x: -1920,
+        y: -480,
+        monitor_id: Some("secondary".into()),
+    })?;
+
+    let merged = store.apply_patch(AppConfigPatch::from_wire(json!({
+        "overlays": {
+            "voice": {
+                "maxVisibleUsers": 12,
+                "bgOpacity": 0.3,
+                "scale": 1.25,
+                "accentColor": "#a78bfa",
+                "align": "right",
+                "activityFeedEnabled": false,
+                "activityFeedDurationSec": 8
+            }
+        }
+    }))?)?;
+    assert!(!merged.overlays.voice.visible);
+    assert_eq!(merged.overlays.voice.x, -1920);
+    assert_eq!(merged.overlays.voice.y, -480);
+    assert_eq!(
+        merged.overlays.voice.monitor_id.as_deref(),
+        Some("secondary")
+    );
+    assert_eq!(merged.overlays.voice.max_visible_users, 12);
+    assert_eq!(merged.overlays.voice.bg_opacity, 0.3);
+    assert_eq!(merged.overlays.voice.scale, 1.25);
+    assert_eq!(merged.overlays.voice.accent_color, "#a78bfa");
+    assert_eq!(merged.overlays.voice.align, OverlayAlign::Right);
+    assert!(!merged.overlays.voice.activity_feed_enabled);
+    assert_eq!(merged.overlays.voice.activity_feed_duration_sec, 8);
+    assert_eq!(store.get()?, merged);
+    assert_eq!(ConfigStore::open_in(&directory.0)?.get()?, merged);
+
+    let merged = store.apply_patch(AppConfigPatch::from_wire(json!({
+        "dataSource": {
+            "mode": "ts3",
+            "defaultPreferred": "ts3",
+            "ts6Port": 6000,
+            "ts3BridgePort": 24000
+        }
+    }))?)?;
+    assert_eq!(merged.data_source.mode, model::DataSourceMode::Ts3);
+    assert_eq!(
+        merged.data_source.default_preferred,
+        model::PreferredSource::Ts3
+    );
+    assert_eq!(merged.data_source.ts6_port, 6000);
+    assert_eq!(merged.data_source.ts3_bridge_port, 24000);
+    assert!(!merged.overlays.voice.visible);
+    assert_eq!(merged.overlays.voice.x, -1920);
+    assert_eq!(merged.overlays.voice.scale, 1.25);
+    assert_eq!(ConfigStore::open_in(&directory.0)?.get()?, merged);
+    Ok(())
+}
+
+#[test]
+fn concurrent_patches_and_position_saves_never_clobber_each_other(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+    use std::thread;
+
+    let directory = TestDirectory::new()?;
+    let store = Arc::new(ConfigStore::open_in(&directory.0)?);
+    let mut config = store.get()?;
+    config.overlays.voice.visible = false;
+    store.update(config)?;
+
+    let save_store = Arc::clone(&store);
+    let saves = thread::spawn(move || {
+        for step in 1..=50i32 {
+            save_store
+                .save_voice_position(VoiceOverlayPosition {
+                    x: step * 10,
+                    y: step * -5,
+                    monitor_id: Some(format!("monitor-{step}")),
+                })
+                .unwrap();
+        }
+    });
+
+    let scale_store = Arc::clone(&store);
+    let scales = thread::spawn(move || {
+        for step in 0..50u32 {
+            let scale = 0.75 + f64::from(step) * 0.015;
+            scale_store
+                .apply_patch(
+                    AppConfigPatch::from_wire(json!({
+                        "overlays": {"voice": {"scale": scale}}
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+    });
+
+    let opacity_store = Arc::clone(&store);
+    let opacities = thread::spawn(move || {
+        for step in 0..50u32 {
+            let bg_opacity = f64::from(step) * 0.01;
+            opacity_store
+                .apply_patch(
+                    AppConfigPatch::from_wire(json!({
+                        "overlays": {"voice": {"bgOpacity": bg_opacity}}
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+    });
+
+    let count_store = Arc::clone(&store);
+    let counts = thread::spawn(move || {
+        for step in 0..50u32 {
+            let max_visible_users = 3 + (step % 18) as u8;
+            count_store
+                .apply_patch(
+                    AppConfigPatch::from_wire(json!({
+                        "overlays": {"voice": {"maxVisibleUsers": max_visible_users}}
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+    });
+
+    saves.join().unwrap();
+    scales.join().unwrap();
+    opacities.join().unwrap();
+    counts.join().unwrap();
+
+    let merged = store.get()?;
+    assert!(!merged.overlays.voice.visible);
+    assert_eq!(merged.overlays.voice.x, 500);
+    assert_eq!(merged.overlays.voice.y, -250);
+    assert_eq!(
+        merged.overlays.voice.monitor_id.as_deref(),
+        Some("monitor-50")
+    );
+    let expected_scale = 0.75 + 49.0 * 0.015;
+    let expected_opacity = 49.0 * 0.01;
+    assert!((merged.overlays.voice.scale - expected_scale).abs() < 1e-12);
+    assert!((merged.overlays.voice.bg_opacity - expected_opacity).abs() < 1e-12);
+    assert_eq!(merged.overlays.voice.max_visible_users, 3 + 49 % 18);
+
+    let reopened = ConfigStore::open_in(&directory.0)?.get()?;
+    assert!(!reopened.overlays.voice.visible);
+    assert_eq!(reopened.overlays.voice.x, 500);
+    assert_eq!(reopened.overlays.voice.y, -250);
+    assert_eq!(
+        reopened.overlays.voice.monitor_id.as_deref(),
+        Some("monitor-50")
+    );
+    assert!((reopened.overlays.voice.scale - expected_scale).abs() < 1e-9);
+    assert!((reopened.overlays.voice.bg_opacity - expected_opacity).abs() < 1e-9);
+    assert_eq!(reopened.overlays.voice.max_visible_users, 3 + 49 % 18);
+    Ok(())
+}
+
+#[test]
+fn apply_patch_rejects_out_of_range_unknown_locked_and_secret_fields(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = TestDirectory::new()?;
+    let store = ConfigStore::open_in(&directory.0)?;
+    let original = fs::read(directory.path())?;
+
+    for patch in [
+        json!({"dataSource": {"ts6Port": 1023}}),
+        json!({"dataSource": {"ts6Port": 23579}}),
+        json!({"dataSource": {"ts3BridgePort": 1023}}),
+        json!({"overlays": {"voice": {"maxVisibleUsers": 2}}}),
+        json!({"overlays": {"voice": {"maxVisibleUsers": 21}}}),
+        json!({"overlays": {"voice": {"bgOpacity": -0.01}}}),
+        json!({"overlays": {"voice": {"bgOpacity": 0.91}}}),
+        json!({"overlays": {"voice": {"scale": 0.74}}}),
+        json!({"overlays": {"voice": {"scale": 1.51}}}),
+        json!({"overlays": {"voice": {"accentColor": "#ABC"}}}),
+        json!({"overlays": {"voice": {"accentColor": "AA0000"}}}),
+        json!({"overlays": {"voice": {"activityFeedDurationSec": 1}}}),
+        json!({"overlays": {"voice": {"activityFeedDurationSec": 11}}}),
+    ] {
+        let parsed = AppConfigPatch::from_wire(patch.clone())?;
+        assert!(
+            matches!(store.apply_patch(parsed), Err(ConfigError::InvalidField(_))),
+            "{patch}"
+        );
+    }
+
+    for bad in [
+        json!([]),
+        json!({"unknown": 1}),
+        json!({"dataSource": []}),
+        json!({"dataSource": {"apiKey": "secret"}}),
+        json!({"dataSource": {"locked": true}}),
+        json!({"dataSource": {"token": "secret"}}),
+        json!({"overlays": {"locked": true}}),
+        json!({"overlays": {"lyrics": {}}}),
+        json!({"overlays": {"voice": []}}),
+        json!({"overlays": {"voice": {"locked": true}}}),
+        json!({"overlays": {"voice": {"x": 1}}}),
+        json!({"overlays": {"voice": {"y": 1}}}),
+        json!({"overlays": {"voice": {"monitorId": "secondary"}}}),
+        json!({"overlays": {"voice": {"visible": false}}}),
+        json!({"overlays": {"voice": {"tokenDpapi": "secret"}}}),
+        json!({"overlays": {"voice": {"apiKey": "secret"}}}),
+        json!({"overlays": {"voice": {"unknown": 1}}}),
+        json!({"schemaVersion": 1}),
+        json!({"system": {"autoStart": true}}),
+        json!({"token": "secret"}),
+    ] {
+        assert!(
+            matches!(
+                AppConfigPatch::from_wire(bad.clone()),
+                Err(ConfigError::InvalidStructure)
+            ),
+            "{bad}"
+        );
+    }
+
+    assert_eq!(fs::read(directory.path())?, original);
+    assert_eq!(store.get()?, AppConfig::default());
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn failed_atomic_replacement_preserves_disk_and_memory() -> Result<(), Box<dyn std::error::Error>> {

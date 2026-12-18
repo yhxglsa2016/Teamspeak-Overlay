@@ -16,7 +16,7 @@ use std::sync::{
     Arc,
 };
 
-use tauri::{AppHandle, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use thiserror::Error;
 use window_auth::{MAIN, OVERLAY_VOICE};
 
@@ -102,7 +102,17 @@ pub fn run() -> Result<(), StartupError> {
                 tracing::warn!(%error, "初始化数据源模式到语音状态存储失败");
             }
             app.manage(Arc::clone(&voice_store));
-            app.manage(sources::mock::MockEngine::new(voice_store));
+            let mock_event_handle = app.handle().clone();
+            app.manage(sources::mock::MockEngine::with_state_callback(
+                voice_store,
+                move |state| {
+                    if let Err(error) =
+                        mock_event_handle.emit_to(MAIN, sources::mock::MOCK_STATE_EVENT, &state)
+                    {
+                        tracing::warn!(%error, "推送 Mock 状态事件失败");
+                    }
+                },
+            ));
 
             let window = app
                 .get_webview_window(OVERLAY_VOICE)
@@ -142,6 +152,7 @@ pub fn run() -> Result<(), StartupError> {
             commands::overlay::set_voice_overlay_content_size,
             commands::config::get_config,
             commands::config::update_config,
+            commands::config::patch_config,
             commands::config::save_voice_overlay_position,
             commands::voice::get_voice_snapshot,
             commands::voice::get_source_status,
@@ -198,6 +209,7 @@ mod tests {
                 "allow-recover-voice-overlay-topmost",
                 "allow-get-config",
                 "allow-update-config",
+                "allow-patch-config",
                 "allow-save-voice-overlay-position",
                 "allow-get-voice-snapshot",
                 "allow-get-source-status",

@@ -287,11 +287,13 @@ impl OverlayManager {
         };
 
         if position_adjusted || resolved.fell_back_to_primary {
-            self.persist_position(VoiceOverlayPosition {
+            if let Err(error) = self.persist_position(VoiceOverlayPosition {
                 x: resolved.logical_x,
                 y: resolved.logical_y,
                 monitor_id: resolved.monitor_id,
-            });
+            }) {
+                tracing::warn!(%error, "初始化悬浮窗位置后保存失败");
+            }
         }
         Ok(())
     }
@@ -432,7 +434,7 @@ impl OverlayManager {
                     x: resolved.logical_x,
                     y: resolved.logical_y,
                     monitor_id: resolved.monitor_id,
-                });
+                })?;
             }
         }
 
@@ -489,7 +491,7 @@ impl OverlayManager {
             x: resolved.logical_x,
             y: resolved.logical_y,
             monitor_id: resolved.monitor_id.clone(),
-        });
+        })?;
 
         {
             let mut guard = self.lock()?;
@@ -627,11 +629,13 @@ impl OverlayManager {
                 tracing::warn!(%error, "拖拽越界后拉回工作区失败");
             }
         }
-        self.persist_position(VoiceOverlayPosition {
+        if let Err(error) = self.persist_position(VoiceOverlayPosition {
             x: resolved.logical_x,
             y: resolved.logical_y,
             monitor_id: resolved.monitor_id.clone(),
-        });
+        }) {
+            tracing::warn!(%error, "拖拽提交后保存悬浮窗位置失败");
+        }
         if let Ok(mut guard) = self.state.lock() {
             guard.apply_placement(&resolved);
         }
@@ -699,11 +703,13 @@ impl OverlayManager {
         };
 
         if position_adjusted || resolved.fell_back_to_primary {
-            self.persist_position(VoiceOverlayPosition {
+            if let Err(error) = self.persist_position(VoiceOverlayPosition {
                 x: resolved.logical_x,
                 y: resolved.logical_y,
                 monitor_id: resolved.monitor_id,
-            });
+            }) {
+                tracing::warn!(%error, "显示器拓扑变化后保存悬浮窗位置失败");
+            }
         }
         if let Ok(snapshot) = self.snapshot() {
             self.emit_state(&snapshot);
@@ -861,11 +867,13 @@ impl OverlayManager {
             guard.apply_placement(&resolved)
         };
         if position_adjusted || resolved.fell_back_to_primary {
-            self.persist_position(VoiceOverlayPosition {
+            if let Err(error) = self.persist_position(VoiceOverlayPosition {
                 x: resolved.logical_x,
                 y: resolved.logical_y,
                 monitor_id: resolved.monitor_id,
-            });
+            }) {
+                tracing::warn!(%error, "调整悬浮窗尺寸后保存位置失败");
+            }
         }
         Ok(())
     }
@@ -880,11 +888,13 @@ impl OverlayManager {
         })
     }
 
-    fn persist_position(&self, position: VoiceOverlayPosition) {
-        if let Ok(store) = self.app.state::<ConfigState>().as_ref() {
-            if let Err(error) = store.save_voice_position(position) {
-                tracing::warn!(%error, "防抖保存语音悬浮窗位置失败");
-            }
+    fn persist_position(&self, position: VoiceOverlayPosition) -> Result<(), String> {
+        let state = self.app.state::<ConfigState>();
+        match state.as_ref() {
+            Ok(store) => store
+                .save_voice_position(position)
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
         }
     }
 

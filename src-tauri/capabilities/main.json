@@ -13,6 +13,7 @@
     "allow-recover-voice-overlay-topmost",
     "allow-get-config",
     "allow-update-config",
+    "allow-patch-config",
     "allow-save-voice-overlay-position",
     "allow-get-voice-snapshot",
     "allow-get-source-status",

@@ -1,5 +1,7 @@
 export type MockPreset = "preset5" | "preset12";
 
+export const MOCK_STATE_EVENT = "mock://state";
+
 export type MockScriptId = "s01" | "s02" | "s03" | "showcase";
 
 export const MOCK_PRESETS: readonly MockPreset[] = ["preset5", "preset12"];
@@ -51,6 +53,7 @@ export interface StartMockPresetArgs {
 
 export interface RunMockScriptArgs {
   script: MockScriptId;
+  maxVisibleUsers?: number | null;
 }
 
 export interface StartMockRandomArgs {

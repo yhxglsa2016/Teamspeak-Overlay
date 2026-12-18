@@ -423,17 +423,18 @@ export interface ChannelActivityEvent {
   - `schemaVersion: 1` 的顶层包含 `dataSource`、`overlays` 与 `system`。两端字段定义见 [Rust 配置模型](../src-tauri/src/config/model.rs) 与 [TypeScript 配置类型](../src/types/config.ts)，默认值以 [共同测试夹具](../src/types/config.defaults.test.json) 校验。
   - 首次启动写入默认值。缺少版本号或版本为 `0` 时补齐缺失字段，校验成功后迁移至 `1`。损坏或结构、字段校验失败时，先将原文件内容备份到同目录的 `config.corrupt.<timestamp>.json` 再恢复默认值，时间戳附进程号和序号以避免覆盖。检测到较新版本时保留原文件，并向配置命令返回升级提示。若读取、备份或恢复失败，配置命令返回对应错误，可在修复后重启应用。
   - 写入时同步同目录临时文件，Windows 用 `MoveFileExW` 原子替换（`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`）。替换成功后才更新内存配置；失败时保留上次成功保存的配置。
+  - **字段级补丁与竞态防护**：`ConfigStore::apply_patch` 在配置互斥锁内基于最新已提交状态合并 `AppConfigPatch`（仅允许 `dataSource` 的 `mode` / `defaultPreferred` / `ts6Port` / `ts3BridgePort` 与 `overlays.voice` 的 `maxVisibleUsers` / `bgOpacity` / `scale` / `accentColor` / `align` / `activityFeedEnabled` / `activityFeedDurationSec`），校验后原子写盘并返回合并后的最新完整 `AppConfig`。补丁严格拒绝未知字段、越界字段、`locked` 与任何密钥字段；外观/行为补丁不携带 `visible` / `x` / `y` / `monitorId`，因此不会覆盖由拖拽或托盘刚刚落盘的最新媒体/显隐状态。设置页对连续滑块输入按 `120ms` 合并补丁并串行提交 `patch_config`，避免高频整份写盘；悬浮窗位置/显隐持久化或配置应用失败时，命令显式向前端返回错误并刷新最新配置，不再静默吞掉写盘错误。
   - **端口修改原子流程与失败恢复**：校验端口合法性且不与 TS6 端口相同 → 尝试绑定新端口（`SO_EXCLUSIVEADDRUSE`）→ 绑定成功后先原子写入 `config.json` 再原子重写 `ts3_bridge.ini`；若 INI 写入失败则回滚 `config.json` 与监听端口并报错；每次启动时主动校验并重新派生 `ts3_bridge.ini` 以自愈历史不一致。
 - **密钥安全与窗口权限**：
   - TS6 `apiKey`（仅 Rust）与 Bridge 共享 `tokenDpapi`（Rust 加密、C++ 插件内存解密）均由 **Windows DPAPI（CurrentUser）** 保护，不进入前端 React 状态、不落明文到 `config.json` 或 `ts3_bridge.ini`、Debug 原始日志同样强制脱敏。
   - Tauri v2 Capabilities 与自定义 Command 均显式按窗口鉴权（校验 `window.label()`）：`overlay-voice` 仅允许只读拉取状态、保存自身拖拽坐标与触发自身锁定；配置修改/配对/托盘控制仅限 `main` 窗口调用。
-  - 配置 IPC 中，`main` 可调用 `get_config` 和 `update_config({ config })` 读取及完整替换配置。两窗口均可调用 `save_voice_overlay_position({ position: { x, y, monitorId } })`，此命令只保存语音窗逻辑坐标与显示器标识。完整配置与位置对象均拒绝未知字段。
+  - 配置 IPC 中，`main` 可调用 `get_config`、`update_config({ config })` 读取及完整替换配置，或调用 `patch_config({ patch })` 仅提交字段级补丁并获取合并后的最新完整配置（`patch_config` 同样仅限 `main`）。两窗口均可调用 `save_voice_overlay_position({ position: { x, y, monitorId } })`，此命令只保存语音窗逻辑坐标与显示器标识。完整配置、补丁与位置对象均拒绝未知字段，补丁额外拒绝 `locked`、密钥与运行态坐标/显隐字段。
 
 > M1-T4 起由 `OverlayManager` 与 `OverlayRegistry` 统一管理窗口生命周期：仅创建 `main` 与 `overlay-voice`（`overlay-lyrics` 仅作预留登记，不创建窗口）。语音悬浮窗隐藏创建并默认锁定，前端确认文档透明后调用 `overlay_ready`；锁定且无有效数据时自动隐藏，解锁编辑态显示 4 条静态占位成员并支持无激活拖拽与快捷锁定。其余模块按里程碑接入。
 
 ### 6.2 设置界面与系统托盘
 - **设置页模块**：连接与数据源（TS6 状态与配对、TS3 状态/端口/插件安装指引、Mock 预览面板）、语音悬浮窗（显隐/锁定/重置位置、最大人数 `N`、动态条设置、外观与对齐）、扩展悬浮窗（v2.0 歌词占位卡片）、通用与系统（开机自启、关闭最小化到托盘、默认禁用的快捷键录制、结构化分级轮转日志与一键打开目录）。
-- **Mock 模拟预览**：通过统一 `VoiceStateStore` 分发快照、增量与动态事件，支持**可重复的固定测试剧本** `s01`（12 人频道快速轮流插话）、`s02`（12 人频道 10 人同时发言与满席优先发言者插话）、`s03`（人数在 `N` 与 `N+1` 之间反复进出）与 `showcase`（综合状态演示），支持显式 `seed` 的确定性随机模拟，以及手动快捷控制（加载 5 人/12 人预设、第 11 人插话开关、10 人同时发言含优先发言者、耳语切换、成员进出频道、闭麦、闭耳、硬件禁用、Away、录音、优先发言者开关与重置）。开启、切换、关闭或重置 Mock 时均先终止旧模拟任务再触发会话重置，旧任务不得向新会话泄漏增量或动态事件；Mock 控制命令 `get_mock_state`、`start_mock_preset`、`run_mock_script`、`start_mock_random`、`trigger_mock_action`、`stop_mock` 仅允许 `main` 窗口调用。
+- **Mock 模拟预览**：通过统一 `VoiceStateStore` 分发快照、增量与动态事件，支持**可重复的固定测试剧本** `s01`（12 人频道快速轮流插话）、`s02`（12 人频道 10 人同时发言与满席优先发言者插话）、`s03`（人数在 `N` 与 `N+1` 之间反复进出，`N` 取当前配置 `overlays.voice.maxVisibleUsers` 并钳位至 `3..=20`，`N = 8` 保持经典行为，同一 `(script, N)` 重复执行完全确定，成员命名池扩至 22 人）与 `showcase`（综合状态演示），支持显式 `seed` 的确定性随机模拟（自动生成种子限制在 JavaScript 安全整数 `1..=9007199254740991` 内，界面展示的种子可原样复现），以及手动快捷控制（加载 5 人/12 人预设、第 11 人插话开关、10 人同时发言含优先发言者、耳语切换、成员进出频道、闭麦、闭耳、硬件禁用、Away、录音、优先发言者开关与重置）。固定 12 人手动动作会校验标准成员 ID 集合（`mock:1:1001`～`mock:1:1012`）是否完整，任一缺失时先原子切回标准 12 人预设再执行，避免半途 `UnknownMember` 与部分状态污染。开启、切换、关闭或重置 Mock 时均先终止旧模拟任务再触发会话重置，旧任务不得向新会话泄漏增量或动态事件；固定剧本线程自然跑完最后一步后立即清除运行中标记并向 `main` 定向推送 `mock://state` 事件刷新 Mock 面板。Mock 控制命令 `get_mock_state`、`start_mock_preset`、`run_mock_script`（可选 `maxVisibleUsers`，缺省读取后端当前配置 `N`）、`start_mock_random`、`trigger_mock_action`、`stop_mock` 仅允许 `main` 窗口调用。
 - **系统托盘**：左键/双击唤起设置页；右键菜单提供「显示/隐藏 语音悬浮窗」「解锁位置/锁定穿透」「恢复悬浮窗置顶」「打开设置」「退出程序（释放监听与热键、保存配置）」。
 - **当前实现（M1-T9）**：`main` 设置窗口按 UI Spec §4 提供「连接与数据源 / 语音悬浮窗 / 扩展悬浮窗 / 通用与系统」四页与底部快捷控制卡；`src-tauri/src/tray/` 在单实例插件之后创建唯一系统托盘，图标按「编辑态琥珀 > 已连入绿 > 未连接灰」切换，并通过 `OverlayManager` / `VoiceStateStore` 与设置页共享同一运行状态。TS6、TS3 卡片展示真实 `SourceStatus` 与端口配置，系统能力保留禁用设置行与接入位，不伪造连接状态或成功提示；退出托盘菜单先停止 Mock 模拟线程再退出进程。
 
@@ -512,3 +513,4 @@ export interface ChannelActivityEvent {
 | 2026-12-18 | §6.2 补充 M1-T9 的 Fluent Dark 四页设置界面、唯一系统托盘状态同步、托盘退出前清理 Mock 及 TS6/TS3/M4 功能接入位说明。 |
 | 2026-12-18 | G1 批次 2 同步：§4.2 补充 `VoiceOverlayRuntimeState.workAreaLogicalHeight`、编辑态快捷锁定确定性逻辑矩形与半开命中约定、动态尺寸/拖拽优先当前屏钳位保护、串行就绪握手退避重试、锁定失败保护性隐藏及退出冲刷待保存拖拽坐标。 |
 | 2026-12-18 | G1 批次 3 同步：§4.2 补充 `set_voice_overlay_content_size` 可选 `topOffsetLogical` 临时锚点偏移（不持久化）语义；§5.3 补充缩放后上下空间方向判定、动态条严格 `<= 3` 渲染与退场规则及关闭期间消费事件防历史重播；§5.2 第 6 级沉默补位严格按 `nickname asc, id asc` 与连续状态到期重算一致。 |
+| 2026-12-18 | G1 批次 4 同步：§6.1 补充 `AppConfigPatch` / `ConfigStore::apply_patch` / `patch_config` 字段级原子合并、严格字段白名单与显式错误回传；§6.2 补充 `S03` 按当前 `N`（3..=20）动态跨阈值与 22 人命名池、固定 12 人动作校验完整标准成员集并原子复位、53 位安全随机种子、`mock://state` 自然结束通知及设置页补丁防抖合并。 |

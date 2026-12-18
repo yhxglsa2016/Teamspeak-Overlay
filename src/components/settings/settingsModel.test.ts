@@ -1,25 +1,31 @@
 import { expect, test } from "vitest";
 
-import { createDefaultConfig, type AppConfig } from "../../types/config";
+import { createDefaultConfig, type AppConfig, type VoiceOverlayConfig } from "../../types/config";
 import type { MockRuntimeState } from "../../types/mock";
 import type { VoiceOverlayRuntimeState } from "../../types/overlay";
 import type { SourceStatus } from "../../types/voice";
 import {
   ACCENT_PRESETS,
+  CONFIG_PATCH_DEBOUNCE_MS,
+  ConfigPatchScheduler,
   DATA_SOURCE_MODE_OPTIONS,
   MOCK_MANUAL_ACTIONS,
   MOCK_PRESET_BUTTONS,
   MOCK_SCRIPT_BUTTONS,
   PREFERRED_SOURCE_OPTIONS,
   accentCssVariables,
+  applyConfigPatch,
   clampActivityFeedDurationSec,
   clampBgOpacity,
   clampMaxVisibleUsers,
   clampScale,
+  createDataSourcePatch,
+  createVoicePatch,
   deriveNavBadges,
   deriveSharedOverlayStatus,
   describeMockState,
   hexToRgb,
+  mergeConfigPatch,
   mockStatusPill,
   normalizeHexColor,
   parseOptionalSeed,
@@ -217,6 +223,139 @@ test("builds immutable AppConfig patches without dropping unrelated fields", () 
 
   expect(JSON.stringify(base)).toBe(snapshot);
   expect(withVoice.overlays.voice).not.toBe(base.overlays.voice);
+});
+
+test("builds whitelisted field patches without runtime position or visibility fields", () => {
+  const base = createDefaultConfig();
+  const snapshot = JSON.stringify(base);
+
+  const voiceFromPage = createVoicePatch({
+    bgOpacity: 0.42,
+    visible: false,
+    x: 999,
+    y: -200,
+    monitorId: "secondary",
+    locked: true,
+  } as Partial<VoiceOverlayConfig> & { locked?: boolean });
+  expect(voiceFromPage).toEqual({ overlays: { voice: { bgOpacity: 0.42 } } });
+  expect(voiceFromPage.overlays?.voice).not.toHaveProperty("visible");
+  expect(voiceFromPage.overlays?.voice).not.toHaveProperty("x");
+  expect(voiceFromPage.overlays?.voice).not.toHaveProperty("y");
+  expect(voiceFromPage.overlays?.voice).not.toHaveProperty("monitorId");
+  expect(voiceFromPage.overlays?.voice).not.toHaveProperty("locked");
+
+  const dataSourcePatch = createDataSourcePatch({
+    mode: "ts6",
+    ts6Port: 6000,
+    ts3BridgePort: 24000,
+  });
+  expect(dataSourcePatch).toEqual({
+    dataSource: { mode: "ts6", ts6Port: 6000, ts3BridgePort: 24000 },
+  });
+
+  const merged = mergeConfigPatch(voiceFromPage, dataSourcePatch);
+  expect(merged).toEqual({
+    dataSource: { mode: "ts6", ts6Port: 6000, ts3BridgePort: 24000 },
+    overlays: { voice: { bgOpacity: 0.42 } },
+  });
+
+  const applied = applyConfigPatch(base, merged);
+  expect(applied.dataSource.mode).toBe("ts6");
+  expect(applied.dataSource.ts6Port).toBe(6000);
+  expect(applied.overlays.voice.bgOpacity).toBe(0.42);
+  // 未出现在补丁中的运行态字段（含托盘/拖拽最新状态）保持不变。
+  expect(applied.overlays.voice.visible).toBe(base.overlays.voice.visible);
+  expect(applied.overlays.voice.x).toBe(base.overlays.voice.x);
+  expect(applied.overlays.voice.y).toBe(base.overlays.voice.y);
+  expect(applied.overlays.voice.monitorId).toBe(base.overlays.voice.monitorId);
+  expect(applied.overlays.lyrics).toEqual(base.overlays.lyrics);
+  expect(JSON.stringify(base)).toBe(snapshot);
+});
+
+test("coalesces continuous slider patches within the debounce window and submits once", async () => {
+  const scheduled: { id: number; callback: () => void; delayMs: number; cleared: boolean }[] = [];
+  let nextId = 1;
+  const submitted: unknown[] = [];
+  const scheduler = new ConfigPatchScheduler({
+    delayMs: CONFIG_PATCH_DEBOUNCE_MS,
+    submit: (patch) => {
+      submitted.push(patch);
+    },
+    setTimeout: (callback, delayMs) => {
+      const entry = { id: nextId++, callback, delayMs, cleared: false };
+      scheduled.push(entry);
+      return entry.id;
+    },
+    clearTimeout: (handle) => {
+      const entry = scheduled.find((item) => item.id === handle);
+      if (entry) entry.cleared = true;
+    },
+  });
+
+  scheduler.enqueue(createVoicePatch({ bgOpacity: 0.5 }));
+  scheduler.enqueue(createVoicePatch({ bgOpacity: 0.6 }));
+  scheduler.enqueue(createVoicePatch({ scale: 1.1 }));
+  scheduler.enqueue(createVoicePatch({ maxVisibleUsers: 12 }));
+
+  expect(CONFIG_PATCH_DEBOUNCE_MS).toBe(120);
+  expect(submitted).toEqual([]);
+  expect(scheduled).toHaveLength(1);
+  expect(scheduled[0].delayMs).toBe(120);
+
+  scheduled[0].callback();
+  await scheduler.whenIdle();
+
+  expect(submitted).toEqual([
+    {
+      overlays: {
+        voice: { bgOpacity: 0.6, scale: 1.1, maxVisibleUsers: 12 },
+      },
+    },
+  ]);
+  const submittedVoice = (submitted[0] as { overlays: { voice: Record<string, unknown> } })
+    .overlays.voice;
+  expect(submittedVoice).not.toHaveProperty("visible");
+  expect(submittedVoice).not.toHaveProperty("x");
+  expect(submittedVoice).not.toHaveProperty("y");
+  expect(submittedVoice).not.toHaveProperty("monitorId");
+  expect(scheduler.peekUnconfirmed()).toBeNull();
+
+  // 连续两次提交按顺序串行，且等待前一次提交完成后再执行下一次。
+  const order: string[] = [];
+  const orderedTimers: (() => void)[] = [];
+  const releaseHolder: { release: () => void } = { release: () => undefined };
+  const ordered = new ConfigPatchScheduler({
+    delayMs: 10,
+    submit: (patch) => {
+      order.push(JSON.stringify(patch));
+      if (order.length === 1) {
+        return new Promise<void>((resolve) => {
+          releaseHolder.release = resolve;
+        });
+      }
+    },
+    setTimeout: (callback) => {
+      orderedTimers.push(callback);
+      return orderedTimers.length;
+    },
+    clearTimeout: () => undefined,
+  });
+  ordered.enqueue(createDataSourcePatch({ mode: "ts3" }));
+  orderedTimers[0]();
+  await Promise.resolve();
+  expect(order).toEqual([JSON.stringify({ dataSource: { mode: "ts3" } })]);
+
+  ordered.enqueue(createVoicePatch({ align: "right" }));
+  orderedTimers[1]();
+  await Promise.resolve();
+  expect(order).toHaveLength(1);
+
+  releaseHolder.release();
+  await ordered.whenIdle();
+  expect(order).toEqual([
+    JSON.stringify({ dataSource: { mode: "ts3" } }),
+    JSON.stringify({ overlays: { voice: { align: "right" } } }),
+  ]);
 });
 
 test("derives status pills for TS6, TS3 and Mock from real source state", () => {

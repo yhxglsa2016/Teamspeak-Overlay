@@ -6,13 +6,14 @@ import { useEffect, useRef, useState } from "react";
 import { ConnectionsPage } from "../../components/settings/ConnectionsPage";
 import { ExtensionsPage } from "../../components/settings/ExtensionsPage";
 import {
+  ConfigPatchScheduler,
   DEFAULT_ACCENT_COLOR,
   accentCssVariables,
+  applyConfigPatch,
+  createDataSourcePatch,
+  createVoicePatch,
   deriveNavBadges,
   deriveSharedOverlayStatus,
-  withDataSourceMode,
-  withPorts,
-  withPreferredSource,
   withVoicePatch,
 } from "../../components/settings/settingsModel";
 import { SystemPage } from "../../components/settings/SystemPage";
@@ -20,11 +21,18 @@ import { ToggleSwitch } from "../../components/settings/SettingsControls";
 import { VoiceOverlayPage } from "../../components/settings/VoiceOverlayPage";
 import type {
   AppConfig,
+  AppConfigPatch,
   DataSourceMode,
   PreferredSource,
   VoiceOverlayConfig,
 } from "../../types/config";
-import type { MockAction, MockPreset, MockRuntimeState, MockScriptId } from "../../types/mock";
+import {
+  MOCK_STATE_EVENT,
+  type MockAction,
+  type MockPreset,
+  type MockRuntimeState,
+  type MockScriptId,
+} from "../../types/mock";
 import {
   OVERLAY_STATE_EVENT,
   type OverlayStateSnapshot,
@@ -50,7 +58,7 @@ function describeError(cause: unknown): string {
 export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const configRef = useRef<AppConfig | null>(null);
-  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const patchSchedulerRef = useRef<ConfigPatchScheduler | null>(null);
 
   const [overlay, setOverlay] = useState<OverlayStateSnapshot | null>(null);
   const overlayRef = useRef<OverlayStateSnapshot | null>(null);
@@ -90,34 +98,40 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
     );
   }
 
-  function enqueueConfigSave(next: AppConfig) {
-    saveChainRef.current = saveChainRef.current.then(async () => {
-      try {
-        await invoke("update_config", { config: next });
-      } catch (cause) {
-        setError(describeError(cause));
-        try {
-          const fresh = await invoke<AppConfig>("get_config");
-          applyConfig(fresh);
-        } catch (refreshCause) {
-          setError(describeError(refreshCause));
-        }
-      }
-    });
+  function applyMergedConfigResponse(fresh: AppConfig) {
+    const unconfirmed = patchSchedulerRef.current?.peekUnconfirmed() ?? null;
+    applyConfig(unconfirmed ? applyConfigPatch(fresh, unconfirmed) : fresh);
   }
 
-  function updateConfig(producer: (current: AppConfig) => AppConfig) {
+  async function submitConfigPatch(patch: AppConfigPatch) {
+    setError("");
+    try {
+      const fresh = await invoke<AppConfig>("patch_config", { patch });
+      applyMergedConfigResponse(fresh);
+    } catch (cause) {
+      setError(describeError(cause));
+      try {
+        const fresh = await invoke<AppConfig>("get_config");
+        applyConfig(fresh);
+      } catch (refreshCause) {
+        setError(describeError(refreshCause));
+      }
+    }
+  }
+
+  function updateConfigPatch(patch: AppConfigPatch) {
     const current = configRef.current;
     if (!current) return;
-    const next = producer(current);
     setError("");
-    applyConfig(next);
-    enqueueConfigSave(next);
+    applyConfig(applyConfigPatch(current, patch));
+    patchSchedulerRef.current?.enqueue(patch);
   }
 
   useEffect(() => {
     let disposed = false;
     const unlisteners: (() => void)[] = [];
+    const scheduler = new ConfigPatchScheduler({ submit: submitConfigPatch });
+    patchSchedulerRef.current = scheduler;
     const report = (cause: unknown) => {
       if (!disposed) setError(describeError(cause));
     };
@@ -157,6 +171,19 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
           return;
         }
         unlisteners.push(unlistenSource);
+
+        const unlistenMock = await windowHandle.listen<MockRuntimeState>(
+          MOCK_STATE_EVENT,
+          ({ payload }) => {
+            if (disposed) return;
+            setMockState(payload);
+          },
+        );
+        if (disposed) {
+          unlistenMock();
+          return;
+        }
+        unlisteners.push(unlistenMock);
       } catch (cause) {
         report(cause);
         return;
@@ -187,6 +214,10 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
     void bootstrap();
     return () => {
       disposed = true;
+      scheduler.dispose();
+      if (patchSchedulerRef.current === scheduler) {
+        patchSchedulerRef.current = null;
+      }
       for (const unlisten of unlisteners) unlisten();
     };
   }, [windowHandle]);
@@ -277,7 +308,10 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
   }
 
   function handleMockScript(script: MockScriptId) {
-    void runMockCommand("run_mock_script", { script });
+    void runMockCommand("run_mock_script", {
+      script,
+      maxVisibleUsers: configRef.current?.overlays.voice.maxVisibleUsers ?? null,
+    });
   }
 
   function handleMockRandom(seed: number | null) {
@@ -390,13 +424,13 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
             mockState={mockState}
             mockBusy={mockBusy}
             onDataSourceModeChange={(mode: DataSourceMode) =>
-              updateConfig((current) => withDataSourceMode(current, mode))
+              updateConfigPatch(createDataSourcePatch({ mode }))
             }
             onPreferredSourceChange={(preferred: PreferredSource) =>
-              updateConfig((current) => withPreferredSource(current, preferred))
+              updateConfigPatch(createDataSourcePatch({ defaultPreferred: preferred }))
             }
             onSavePorts={(ts6Port, ts3Port) =>
-              updateConfig((current) => withPorts(current, ts6Port, ts3Port))
+              updateConfigPatch(createDataSourcePatch({ ts6Port, ts3BridgePort: ts3Port }))
             }
             onMockPreset={handleMockPreset}
             onMockScript={handleMockScript}
@@ -416,7 +450,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
             onResetPosition={handleResetPosition}
             onRecoverTopmost={handleRecoverTopmost}
             onVoicePatch={(patch: Partial<VoiceOverlayConfig>) =>
-              updateConfig((current) => withVoicePatch(current, patch))
+              updateConfigPatch(createVoicePatch(patch))
             }
           />
         )}

@@ -1,5 +1,5 @@
 use std::{
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard, Weak},
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -16,9 +16,9 @@ use crate::{
 };
 
 use super::scripts::{
-    channel_name_for_count, member_id_at, preset_members, script_channel_name, script_definition,
-    script_infos, script_initial_members, MockPreset, MockScriptId, MockScriptStep, MockStepOp,
-    MOCK_CHANNEL_ID, MOCK_CONNECTION_ID, MOCK_SELF_CLIENT_ID,
+    channel_name_for_count, member_id_at, preset_members, script_channel_name,
+    script_definition_for, script_infos, script_initial_members_for, MockPreset, MockScriptId,
+    MockScriptStep, MockStepOp, MOCK_CHANNEL_ID, MOCK_CONNECTION_ID, MOCK_SELF_CLIENT_ID,
 };
 
 #[derive(Debug, Error)]
@@ -246,6 +246,7 @@ struct Inner {
     random_seed: Option<u64>,
     session_id: Option<DecimalId>,
     guest_counter: u64,
+    next_task_id: u64,
     task: Option<ActiveTask>,
 }
 
@@ -258,6 +259,7 @@ impl Default for Inner {
             random_seed: None,
             session_id: None,
             guest_counter: 1,
+            next_task_id: 1,
             task: None,
         }
     }
@@ -270,6 +272,7 @@ enum TaskKind {
 }
 
 struct ActiveTask {
+    id: u64,
     kind: TaskKind,
     cancel: Arc<(Mutex<bool>, Condvar)>,
     handle: JoinHandle<()>,
@@ -292,10 +295,60 @@ impl ActiveTask {
     }
 }
 
+type MockStateCallback = Arc<dyn Fn(MockRuntimeState) + Send + Sync>;
+
+struct EngineShared {
+    inner: Mutex<Inner>,
+    state_callback: Option<MockStateCallback>,
+}
+
+impl EngineShared {
+    fn build_state(&self, inner: &Inner) -> MockRuntimeState {
+        let active_task = inner
+            .task
+            .as_ref()
+            .filter(|task| !task.handle.is_finished());
+        let script_running = active_task.is_some_and(|task| matches!(task.kind, TaskKind::Script));
+        let random_running = active_task.is_some_and(|task| matches!(task.kind, TaskKind::Random));
+        MockRuntimeState {
+            enabled: inner.enabled,
+            active_preset: inner.active_preset,
+            active_script: inner.active_script,
+            script_running,
+            random_running,
+            random_seed: inner.random_seed,
+            session_id: inner.session_id,
+            scripts: script_infos(),
+        }
+    }
+
+    /// 固定剧本线程自然跑完最后一步后，清理运行中任务并推送最新状态。
+    fn finish_script_task(&self, task_id: u64) {
+        let state = {
+            let mut inner = match self.inner.lock() {
+                Ok(inner) => inner,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let matches_task = inner
+                .task
+                .as_ref()
+                .is_some_and(|task| task.id == task_id && matches!(task.kind, TaskKind::Script));
+            if !matches_task {
+                return;
+            }
+            inner.task = None;
+            self.build_state(&inner)
+        };
+        if let Some(callback) = &self.state_callback {
+            callback(state);
+        }
+    }
+}
+
 pub struct MockEngine {
     store: Arc<VoiceStateStore>,
     op_lock: Mutex<()>,
-    inner: Mutex<Inner>,
+    shared: Arc<EngineShared>,
 }
 
 impl MockEngine {
@@ -303,21 +356,45 @@ impl MockEngine {
         Self {
             store,
             op_lock: Mutex::new(()),
-            inner: Mutex::new(Inner::default()),
+            shared: Arc::new(EngineShared {
+                inner: Mutex::new(Inner::default()),
+                state_callback: None,
+            }),
+        }
+    }
+
+    pub fn with_state_callback<F>(store: Arc<VoiceStateStore>, callback: F) -> Self
+    where
+        F: Fn(MockRuntimeState) + Send + Sync + 'static,
+    {
+        Self {
+            store,
+            op_lock: Mutex::new(()),
+            shared: Arc::new(EngineShared {
+                inner: Mutex::new(Inner::default()),
+                state_callback: Some(Arc::new(callback)),
+            }),
         }
     }
 
     fn lock_inner(&self) -> Result<MutexGuard<'_, Inner>, MockError> {
-        self.inner.lock().map_err(|_| MockError::Unavailable)
+        self.shared.inner.lock().map_err(|_| MockError::Unavailable)
     }
 
     fn lock_op(&self) -> Result<MutexGuard<'_, ()>, MockError> {
         self.op_lock.lock().map_err(|_| MockError::Unavailable)
     }
 
+    fn allocate_task_id(&self) -> Result<u64, MockError> {
+        let mut inner = self.lock_inner()?;
+        let id = inner.next_task_id;
+        inner.next_task_id = inner.next_task_id.wrapping_add(1).max(1);
+        Ok(id)
+    }
+
     pub fn state(&self) -> Result<MockRuntimeState, MockError> {
         let inner = self.lock_inner()?;
-        Ok(self.build_state(&inner))
+        Ok(self.shared.build_state(&inner))
     }
 
     pub fn start_preset(&self, preset: MockPreset) -> Result<MockRuntimeState, MockError> {
@@ -326,8 +403,17 @@ impl MockEngine {
     }
 
     pub fn run_script(&self, script_id: MockScriptId) -> Result<MockRuntimeState, MockError> {
+        self.run_script_for_max_visible_users(script_id, 8)
+    }
+
+    /// 按当前最大显示人数 `N` 启动固定剧本（`S03` 动态跨越 `N ↔ N+1`，其余剧本不受影响）。
+    pub fn run_script_for_max_visible_users(
+        &self,
+        script_id: MockScriptId,
+        max_visible_users: u8,
+    ) -> Result<MockRuntimeState, MockError> {
         let _op = self.lock_op()?;
-        self.run_script_inner(script_id, unix_ms())
+        self.run_script_inner(script_id, max_visible_users, unix_ms())
     }
 
     pub fn start_random(&self, seed: Option<u64>) -> Result<MockRuntimeState, MockError> {
@@ -395,22 +481,7 @@ impl MockEngine {
     }
 
     fn build_state(&self, inner: &Inner) -> MockRuntimeState {
-        let active_task = inner
-            .task
-            .as_ref()
-            .filter(|task| !task.handle.is_finished());
-        let script_running = active_task.is_some_and(|task| matches!(task.kind, TaskKind::Script));
-        let random_running = active_task.is_some_and(|task| matches!(task.kind, TaskKind::Random));
-        MockRuntimeState {
-            enabled: inner.enabled,
-            active_preset: inner.active_preset,
-            active_script: inner.active_script,
-            script_running,
-            random_running,
-            random_seed: inner.random_seed,
-            session_id: inner.session_id,
-            scripts: script_infos(),
-        }
+        self.shared.build_state(inner)
     }
 
     fn stop_active_task(&self) -> Result<(), MockError> {
@@ -447,13 +518,15 @@ impl MockEngine {
     fn run_script_inner(
         &self,
         script_id: MockScriptId,
+        max_visible_users: u8,
         now: u64,
     ) -> Result<MockRuntimeState, MockError> {
         self.stop_active_task()?;
-        let definition = script_definition(script_id);
-        let members = script_initial_members(script_id);
+        let definition = script_definition_for(script_id, max_visible_users);
+        let members = script_initial_members_for(script_id, max_visible_users);
         let channel_name = script_channel_name(script_id, members.len());
         let ready = begin_mock_session(&self.store, members, &channel_name, now)?;
+        let task_id = self.allocate_task_id()?;
         let cancel = Arc::new((Mutex::new(false), Condvar::new()));
         let handle = match spawn_script_thread(
             Arc::clone(&self.store),
@@ -461,6 +534,8 @@ impl MockEngine {
             definition.steps,
             Arc::clone(&cancel),
             script_id,
+            Arc::downgrade(&self.shared),
+            task_id,
         ) {
             Ok(handle) => handle,
             Err(error) => {
@@ -476,6 +551,7 @@ impl MockEngine {
         inner.session_id = Some(ready.session_id);
         inner.guest_counter = 1;
         inner.task = Some(ActiveTask {
+            id: task_id,
             kind: TaskKind::Script,
             cancel,
             handle,
@@ -493,10 +569,13 @@ impl MockEngine {
         let channel_name = channel_name_for_count(members.len());
         let ready = begin_mock_session(&self.store, members, &channel_name, now)?;
         let actual_seed = seed.unwrap_or_else(|| {
-            unix_ms()
+            let raw = unix_ms()
                 .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                .wrapping_add(0xA5A5_5A5A)
+                .wrapping_add(0xA5A5_5A5A);
+            // 限制在 JavaScript 安全整数 53 位范围内，保证界面展示的 seed 可原样复现。
+            (raw & 0x001F_FFFF_FFFF_FFFF).max(1)
         });
+        let task_id = self.allocate_task_id()?;
         let cancel = Arc::new((Mutex::new(false), Condvar::new()));
         let handle = match spawn_random_thread(
             Arc::clone(&self.store),
@@ -518,6 +597,7 @@ impl MockEngine {
         inner.session_id = Some(ready.session_id);
         inner.guest_counter = 1;
         inner.task = Some(ActiveTask {
+            id: task_id,
             kind: TaskKind::Random,
             cancel,
             handle,
@@ -571,7 +651,7 @@ impl MockEngine {
                 .then_some(inner.session_id)
                 .flatten()
                 .and_then(|session_id| ready_snapshot(&self.store, session_id).ok())
-                .filter(|snapshot| snapshot.members.len() == 12)
+                .filter(has_standard_twelve_members)
         };
         if let Some(snapshot) = existing {
             return Ok(snapshot);
@@ -796,9 +876,16 @@ impl MockEngine {
 
 impl Drop for MockEngine {
     fn drop(&mut self) {
-        let task = match self.inner.get_mut() {
-            Ok(inner) => inner.task.take(),
-            Err(poisoned) => poisoned.into_inner().task.take(),
+        let task = if let Some(shared) = Arc::get_mut(&mut self.shared) {
+            match shared.inner.get_mut() {
+                Ok(inner) => inner.task.take(),
+                Err(poisoned) => poisoned.into_inner().task.take(),
+            }
+        } else {
+            match self.shared.inner.lock() {
+                Ok(mut inner) => inner.task.take(),
+                Err(poisoned) => poisoned.into_inner().task.take(),
+            }
         };
         if let Some(task) = task {
             task.cancel_and_join();
@@ -806,8 +893,23 @@ impl Drop for MockEngine {
     }
 }
 
+fn has_standard_twelve_members(snapshot: &VoiceSnapshot) -> bool {
+    (0..12).all(|index| {
+        let id = member_id_at(index);
+        snapshot.members.iter().any(|member| member.id == id)
+    })
+}
+
 pub fn run_script_deterministically(
     script_id: MockScriptId,
+    base_ts_ms: u64,
+) -> Result<MockRunTrace, MockError> {
+    run_script_deterministically_for(script_id, 8, base_ts_ms)
+}
+
+pub fn run_script_deterministically_for(
+    script_id: MockScriptId,
+    max_visible_users: u8,
     base_ts_ms: u64,
 ) -> Result<MockRunTrace, MockError> {
     let events = Arc::new(Mutex::new(Vec::<TraceEvent>::new()));
@@ -824,11 +926,11 @@ pub fn run_script_deterministically(
         }
     });
 
-    let members = script_initial_members(script_id);
+    let members = script_initial_members_for(script_id, max_visible_users);
     let channel_name = script_channel_name(script_id, members.len());
     let ready = begin_mock_session(&store, members, &channel_name, base_ts_ms)?;
     let mut timestamp_ms = base_ts_ms;
-    for step in script_definition(script_id).steps {
+    for step in script_definition_for(script_id, max_visible_users).steps {
         timestamp_ms = timestamp_ms.saturating_add(step.delay_ms);
         apply_op(&store, ready.session_id, &step.op, timestamp_ms)?;
     }
@@ -1118,10 +1220,19 @@ fn spawn_script_thread(
     steps: Vec<MockScriptStep>,
     cancel: Arc<(Mutex<bool>, Condvar)>,
     script_id: MockScriptId,
+    shared: Weak<EngineShared>,
+    task_id: u64,
 ) -> Result<JoinHandle<()>, MockError> {
     thread::Builder::new()
         .name(format!("mock-script-{}", script_id.as_str()))
-        .spawn(move || script_loop(store, session_id, steps, cancel))
+        .spawn(move || {
+            let completed = script_loop(store, session_id, steps, cancel);
+            if completed {
+                if let Some(shared) = shared.upgrade() {
+                    shared.finish_script_task(task_id);
+                }
+            }
+        })
         .map_err(MockError::ThreadSpawn)
 }
 
@@ -1130,20 +1241,21 @@ fn script_loop(
     session_id: DecimalId,
     steps: Vec<MockScriptStep>,
     cancel: Arc<(Mutex<bool>, Condvar)>,
-) {
+) -> bool {
     for step in steps {
         if wait_for_cancel(&cancel, Duration::from_millis(step.delay_ms)) {
-            return;
+            return false;
         }
         let now = unix_ms();
         match apply_op(&store, session_id, &step.op, now) {
             Ok(_) => {}
-            Err(MockError::NotActive) => return,
+            Err(MockError::NotActive) => return false,
             Err(error) => {
                 tracing::warn!(%error, "Mock 剧本步骤执行失败");
             }
         }
     }
+    true
 }
 
 fn spawn_random_thread(

@@ -4,7 +4,7 @@ use serde_json::Value;
 use tauri::{State, WebviewWindow};
 
 use crate::{
-    config::{AppConfig, ConfigError, ConfigStore},
+    config::{AppConfig, AppConfigPatch, ConfigError, ConfigStore},
     domain::DataSourceMode,
     overlay::OverlayManager,
     voice::VoiceStateStore,
@@ -15,6 +15,10 @@ type ConfigState = Result<ConfigStore, ConfigError>;
 
 fn available(store: &ConfigState) -> Result<&ConfigStore, String> {
     store.as_ref().map_err(ToString::to_string)
+}
+
+fn require_full_config_access(label: &str) -> Result<(), WindowAccessDenied> {
+    ConfigAccess::Full.require(label)
 }
 
 #[derive(Clone, Copy)]
@@ -39,8 +43,24 @@ pub fn get_config(
     window: WebviewWindow,
     store: State<'_, ConfigState>,
 ) -> Result<AppConfig, String> {
-    ConfigAccess::Full.require(window.label())?;
+    require_full_config_access(window.label())?;
     available(&store)?.get().map_err(|error| error.to_string())
+}
+
+fn apply_runtime_sync(
+    config: &AppConfig,
+    overlay: &OverlayManager,
+    voice: &Arc<VoiceStateStore>,
+) -> Result<(), String> {
+    let next_voice = config.overlays.voice.clone();
+    let next_source_mode: DataSourceMode = config.data_source.mode.into();
+    overlay
+        .sync_from_config(next_voice)
+        .map_err(|error| format!("配置已保存，但同步悬浮窗状态失败：{error}"))?;
+    voice
+        .set_source_mode(next_source_mode)
+        .map_err(|error| format!("配置已保存，但同步数据源模式失败：{error}"))?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -51,20 +71,29 @@ pub fn update_config(
     voice: State<'_, Arc<VoiceStateStore>>,
     config: Value,
 ) -> Result<(), String> {
-    ConfigAccess::Full.require(window.label())?;
+    require_full_config_access(window.label())?;
     let config = AppConfig::from_wire(config).map_err(|error| error.to_string())?;
-    let next_voice = config.overlays.voice.clone();
-    let next_source_mode: DataSourceMode = config.data_source.mode.into();
     available(&store)?
-        .update(config)
+        .update(config.clone())
         .map_err(|error| error.to_string())?;
-    if let Err(error) = overlay.sync_from_config(next_voice) {
-        tracing::warn!(%error, "配置保存后同步悬浮窗状态失败");
-    }
-    if let Err(error) = voice.set_source_mode(next_source_mode) {
-        tracing::warn!(%error, "配置保存后同步数据源模式失败");
-    }
-    Ok(())
+    apply_runtime_sync(&config, &overlay, &voice)
+}
+
+#[tauri::command]
+pub fn patch_config(
+    window: WebviewWindow,
+    store: State<'_, ConfigState>,
+    overlay: State<'_, OverlayManager>,
+    voice: State<'_, Arc<VoiceStateStore>>,
+    patch: Value,
+) -> Result<AppConfig, String> {
+    require_full_config_access(window.label())?;
+    let patch = AppConfigPatch::from_wire(patch).map_err(|error| error.to_string())?;
+    let merged = available(&store)?
+        .apply_patch(patch)
+        .map_err(|error| error.to_string())?;
+    apply_runtime_sync(&merged, &overlay, &voice)?;
+    Ok(merged)
 }
 
 #[tauri::command]
@@ -102,6 +131,14 @@ mod tests {
             for label in ["overlay-lyrics", "Main", "main-preview", ""] {
                 assert_eq!(access.require(label), Err(WindowAccessDenied));
             }
+        }
+    }
+
+    #[test]
+    fn patch_config_is_main_only_and_rejects_overlay_voice() {
+        assert_eq!(require_full_config_access(MAIN), Ok(()));
+        for label in [OVERLAY_VOICE, "overlay-lyrics", "", "Main", "main-preview"] {
+            assert_eq!(require_full_config_access(label), Err(WindowAccessDenied));
         }
     }
 }

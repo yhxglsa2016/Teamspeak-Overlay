@@ -12,6 +12,7 @@ fn main() -> tauri_build::Result<()> {
             "set_voice_overlay_content_size",
             "get_config",
             "update_config",
+            "patch_config",
             "save_voice_overlay_position",
             "get_voice_snapshot",
             "get_source_status",

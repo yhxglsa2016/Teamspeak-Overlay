@@ -6,10 +6,14 @@ pub const MOCK_SELF_CLIENT_ID: u64 = 1001;
 pub const MOCK_CONNECTION_ID: u64 = 1;
 pub const MOCK_CHANNEL_ID: u64 = 101;
 
-const ROSTER: [&str; 12] = [
+const ROSTER: [&str; 22] = [
     "Astra", "Bolt", "Cinder", "Dusk", "Echo", "Flint", "Gale", "Harbor", "Iris", "Juno", "Kite",
-    "Lumen",
+    "Lumen", "Maple", "Nova", "Onyx", "Prism", "Quartz", "Raven", "Solaris", "Titan", "Umbra",
+    "Vertex",
 ];
+
+pub const MIN_MAX_VISIBLE_USERS: u8 = 3;
+pub const MAX_MAX_VISIBLE_USERS: u8 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MockPreset {
@@ -168,7 +172,15 @@ pub fn script_infos() -> Vec<MockScriptInfo> {
 }
 
 pub fn script_initial_members(script_id: MockScriptId) -> Vec<ChannelMember> {
-    let definition = script_definition(script_id);
+    script_initial_members_for(script_id, 8)
+}
+
+/// 按当前最大显示人数生成固定剧本（仅 `S03` 使用 `max_visible_users`，钳位至 3..=20）。
+pub fn script_initial_members_for(
+    script_id: MockScriptId,
+    max_visible_users: u8,
+) -> Vec<ChannelMember> {
+    let definition = script_definition_for(script_id, max_visible_users);
     build_members(definition.initial_member_count)
 }
 
@@ -185,10 +197,17 @@ fn step(delay_ms: u64, op: MockStepOp) -> MockScriptStep {
 }
 
 pub fn script_definition(script_id: MockScriptId) -> MockScriptDefinition {
+    script_definition_for(script_id, 8)
+}
+
+pub fn script_definition_for(
+    script_id: MockScriptId,
+    max_visible_users: u8,
+) -> MockScriptDefinition {
     match script_id {
         MockScriptId::S01RapidInterrupt => s01_rapid_interrupt(),
         MockScriptId::S02FullTalkingPriority => s02_full_talking_priority(),
-        MockScriptId::S03ThresholdCrossing => s03_threshold_crossing(),
+        MockScriptId::S03ThresholdCrossing => s03_threshold_crossing(max_visible_users),
         MockScriptId::Showcase => showcase(),
     }
 }
@@ -255,15 +274,19 @@ fn s02_full_talking_priority() -> MockScriptDefinition {
     }
 }
 
-fn s03_threshold_crossing() -> MockScriptDefinition {
-    let first_guest_id = member_id_at(8);
-    let second_guest_id = member_id_at(9);
+fn s03_threshold_crossing(max_visible_users: u8) -> MockScriptDefinition {
+    let initial_member_count =
+        usize::from(max_visible_users.clamp(MIN_MAX_VISIBLE_USERS, MAX_MAX_VISIBLE_USERS));
+    let first_guest_index = initial_member_count;
+    let second_guest_index = initial_member_count + 1;
+    let first_guest_id = member_id_at(first_guest_index);
+    let second_guest_id = member_id_at(second_guest_index);
     let steps = vec![
         step(
             400,
             MockStepOp::MemberJoin {
                 member_id: first_guest_id.clone(),
-                nickname: roster_nickname(8).to_string(),
+                nickname: roster_nickname(first_guest_index).to_string(),
             },
         ),
         step(
@@ -277,7 +300,7 @@ fn s03_threshold_crossing() -> MockScriptDefinition {
             400,
             MockStepOp::MemberJoin {
                 member_id: first_guest_id.clone(),
-                nickname: roster_nickname(8).to_string(),
+                nickname: roster_nickname(first_guest_index).to_string(),
             },
         ),
         step(
@@ -291,7 +314,7 @@ fn s03_threshold_crossing() -> MockScriptDefinition {
             400,
             MockStepOp::MemberJoin {
                 member_id: second_guest_id.clone(),
-                nickname: roster_nickname(9).to_string(),
+                nickname: roster_nickname(second_guest_index).to_string(),
             },
         ),
         step(
@@ -305,7 +328,7 @@ fn s03_threshold_crossing() -> MockScriptDefinition {
     MockScriptDefinition {
         id: MockScriptId::S03ThresholdCrossing,
         initial_preset: None,
-        initial_member_count: 8,
+        initial_member_count,
         steps,
     }
 }

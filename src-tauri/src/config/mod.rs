@@ -14,7 +14,9 @@ use serde_json::Value;
 use thiserror::Error;
 
 use model::SCHEMA_VERSION;
-pub use model::{AppConfig, OverlayAlign, VoiceOverlayConfig, VoiceOverlayPosition};
+pub use model::{
+    AppConfig, AppConfigPatch, OverlayAlign, VoiceOverlayConfig, VoiceOverlayPosition,
+};
 use persistence::{backup_corrupt, write_atomic};
 
 #[derive(Debug, Error)]
@@ -101,6 +103,15 @@ impl ConfigStore {
     pub fn update(&self, config: AppConfig) -> Result<(), ConfigError> {
         let mut current = self.lock()?;
         self.commit(&mut current, config)
+    }
+
+    /// 在配置互斥锁内基于最新已提交状态合并字段补丁并原子写盘，返回合并后的完整配置。
+    pub fn apply_patch(&self, patch: AppConfigPatch) -> Result<AppConfig, ConfigError> {
+        let mut current = self.lock()?;
+        let mut next = current.clone();
+        patch.apply_to(&mut next);
+        self.commit(&mut current, next.clone())?;
+        Ok(next)
     }
 
     pub fn save_voice_position(&self, position: VoiceOverlayPosition) -> Result<(), ConfigError> {
