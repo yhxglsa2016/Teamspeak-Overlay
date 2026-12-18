@@ -7,11 +7,7 @@ import {
   type VoiceOverlayRuntimeState,
 } from "../../../types/overlay";
 import { EDIT_PLACEHOLDER_MEMBERS, shouldShowEditPlaceholders } from "./editPlaceholders";
-
-function initialGlyph(nickname: string): string {
-  const first = Array.from(nickname.trim())[0];
-  return first ? first.toUpperCase() : "?";
-}
+import { VoiceCapsule } from "./components/VoiceCapsule";
 
 export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) {
   const [voiceState, setVoiceState] = useState<VoiceOverlayRuntimeState | null>(null);
@@ -100,47 +96,15 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
           className={`flex flex-col gap-[2px] ${alignRight ? "items-end" : "items-start"}`}
           aria-label="编辑态占位成员"
         >
-          {EDIT_PLACEHOLDER_MEMBERS.map((member) => {
-            const talking = member.talkStatus === "talking";
-            const whispering = member.talkStatus === "whispering";
-            const ringColor = whispering ? "#F59E0B" : accent;
-            return (
-              <li
-                key={member.id}
-                className={`flex h-[26px] w-fit min-w-[104px] max-w-[168px] items-center gap-1.5 rounded-full border text-[12px] font-medium ${
-                  alignRight ? "flex-row-reverse pr-[5px] pl-[8px]" : "pr-[8px] pl-[5px]"
-                }`}
-                style={{
-                  backgroundColor:
-                    talking || whispering
-                      ? `rgba(12, 15, 20, ${Math.min(0.92, bgOpacity + 0.16)})`
-                      : `rgba(12, 15, 20, ${bgOpacity * 0.65})`,
-                  borderColor:
-                    talking || whispering ? `${ringColor}59` : "rgba(255, 255, 255, 0.05)",
-                  color: whispering
-                    ? "#FEF3C7"
-                    : talking
-                      ? "#FFFFFF"
-                      : "rgba(255, 255, 255, 0.54)",
-                }}
-              >
-                <span
-                  aria-hidden="true"
-                  className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-white/15 text-[10px] text-white"
-                  style={
-                    talking || whispering
-                      ? {
-                          boxShadow: `0 0 0 1.8px ${ringColor}, 0 0 8px ${ringColor}d9`,
-                        }
-                      : { opacity: 0.62 }
-                  }
-                >
-                  {initialGlyph(member.nickname)}
-                </span>
-                <span className="max-w-[110px] truncate">{member.nickname}</span>
-              </li>
-            );
-          })}
+          {EDIT_PLACEHOLDER_MEMBERS.map((member) => (
+            <VoiceCapsule
+              key={member.id}
+              member={member}
+              align={alignRight ? "right" : "left"}
+              accentColor={accent}
+              bgOpacity={bgOpacity}
+            />
+          ))}
         </ul>
       )}
     </main>

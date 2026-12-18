@@ -1,16 +1,66 @@
 @import "tailwindcss";
+@import "./tokens.css";
 
 :root {
   color-scheme: dark;
-  font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif;
-  color: #f5f5f5;
+  font-family: var(--font-ui);
+  color: var(--win-text-primary);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
 }
 
 html,
 body {
+  margin: 0;
   background-color: transparent;
 }
 
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+}
+
+code,
+kbd,
+pre,
+.font-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
 html[data-window="main"] {
-  background-color: #202020;
+  background-color: var(--win-base);
+}
+
+.voice-overlay-surface {
+  background-color: transparent;
+}
+
+.voice-capsule {
+  font-variant-numeric: tabular-nums;
+  transition:
+    color var(--motion-state-duration) var(--motion-state-ease),
+    background var(--motion-state-duration) var(--motion-state-ease),
+    border-color var(--motion-state-duration) var(--motion-state-ease),
+    box-shadow var(--motion-state-duration) var(--motion-state-ease),
+    opacity var(--motion-state-duration) var(--motion-state-ease),
+    filter var(--motion-state-duration) var(--motion-state-ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
 }
