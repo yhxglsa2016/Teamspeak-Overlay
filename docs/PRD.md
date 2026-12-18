@@ -346,7 +346,7 @@ export interface ChannelActivityEvent {
   Description = TeamSpeak Overlay 语音悬浮窗桥接插件，通过本地可信 TCP 实时同步语音频道与发言状态。
   ```
 - 打包脚本校验 x64 DLL、SDK API 26、所有已实现的 C ABI 导出、清单和 DLL 的作者/版本、简体中文描述、仅允许 `KERNEL32.dll`、`WS2_32.dll`、`CRYPT32.dll`、`bcrypt.dll` 的依赖列表、无动态 CRT，以及 ZIP 仅含清单和指定 DLL。
-- 发布构建先运行 `ts3-plugin/scripts/pack-plugin.ps1`，再合并 `src-tauri/tauri.ts3.conf.json` 资源配置，将安装包放到应用资源的 `ts3-plugin/` 目录。开发态可从工作区 `ts3-plugin/` 打开已打包的文件。
+- `ts3-plugin/scripts/pack-plugin.ps1` 生成并验证独立插件包。Tauri 主配置将经验证的同一份插件包及安装说明打入 `<安装目录>/ts3-plugin/`。设置页「打开插件目录」只打开实际含有 `ts_overlay_bridge.ts3_plugin` 文件的目录，开发态可回退到工作区的 `ts3-plugin/`。
 
 ---
 
@@ -488,7 +488,8 @@ export interface ChannelActivityEvent {
 ## 7. Monorepo 目录结构与固定工具链
 
 - **前端包管理器**：固定 **`pnpm`**（统一 `pnpm-lock.yaml` 与构建脚本）。
-- **安装包格式**：Windows **`NSIS`**（Tauri v2 bundle，检测并在缺失时引导安装 WebView2 Runtime）。
+- **安装包格式**：Tauri v2 生成适用于 Windows 10/11 x64 的简体中文 NSIS 安装程序，默认仅为当前用户安装。安装器检测 WebView2 Runtime，缺失时联网下载微软引导程序并显示安装界面（`downloadBootstrapper`，`silent: false`）。主程序与 NSIS 的安装、卸载图标使用同一个应用 ICO。托盘沿用专用图标及其连接、编辑状态变体。
+- **发布构建**：在根目录运行 `.\scripts\release\build-release.ps1`。脚本依次执行 MSVC x64 Release 编译、CTest、插件打包与校验、NSIS 打包及 SHA-256 比对，并输出安装程序、独立插件包和 `SHA256SUMS.txt`。也可在生成独立插件包后直接运行 `pnpm exec tauri build --bundles nsis`，打包前自动同步插件资源。桌面程序、安装程序与插件的发布版本统一为 `1.0.0`，作者和发布者均为 `yhxglsa2016`。
 - **目录结构**：保持 `src/`（React 19 + TS + Tailwind v4 + Vitest）、`src-tauri/`（Tauri v2 Rust 后端）、`ts3-plugin/`（CMake + C++17 + `scripts/pack-plugin.ps1`）、`docs/PRD.md`。
 
 ---
@@ -600,3 +601,4 @@ export interface ChannelActivityEvent {
 | 2026-12-19 | G3 二轮复审同步。§3.4.2 补充本人耳语在普通发言回调与同频道重拍中的保留条件。§3.4.3 明确旁路握手隔离、分片重试的独立期限及旧语音会话帧的忽略顺序。 |
 | 2026-12-19 | M4-T1 同步。§4.2、§6.1～§6.2 补充当前用户自启、关闭到托盘、热键录制与失败回滚、兼容配置及有序退出。 |
 | 2026-12-19 | M4-T2 同步。§6.1～§6.2 补充结构化分级轮转日志（5 MiB×5）、全级别写入前脱敏、退出冲刷、公共错误中文转换及仅 `main` 可用的 `open_logs_directory` / `get_diagnostics_info` 与设置页诊断卡片。 |
+| 2026-12-19 | M4-T3 同步。§3.4.4 与 §7 明确正式插件的 NSIS 资源位置、简体中文当前用户安装、WebView2 联网引导、版本及自动化发布流程。 |

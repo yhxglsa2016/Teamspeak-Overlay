@@ -1,7 +1,0 @@
-{
-  "bundle": {
-    "resources": {
-      "../ts3-plugin/ts_overlay_bridge.ts3_plugin": "ts3-plugin/ts_overlay_bridge.ts3_plugin"
-    }
-  }
-}

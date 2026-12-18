@@ -1,6 +1,6 @@
 [package]
 name = "teamspeak-overlay"
-version = "0.1.0"
+version = "1.0.0"
 description = "适用于 Windows 的 TeamSpeak 语音状态悬浮窗"
 authors = ["yhxglsa2016"]
 edition = "2021"

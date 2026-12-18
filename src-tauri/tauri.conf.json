@@ -1,12 +1,13 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "TeamSpeak Overlay",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "identifier": "io.github.yhxglsa.teamspeakoverlay",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://127.0.0.1:1420",
     "beforeBuildCommand": "pnpm build",
+    "beforeBundleCommand": "powershell.exe -NoProfile -File scripts/release/build-release.ps1 -StagePlugin",
     "frontendDist": "../dist"
   },
   "app": {
@@ -49,9 +50,26 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
+    "targets": ["nsis"],
     "icon": ["icons/icon.ico"],
     "publisher": "yhxglsa2016",
-    "shortDescription": "适用于 Windows 的 TeamSpeak 语音状态悬浮窗"
+    "shortDescription": "适用于 Windows 的 TeamSpeak 语音状态悬浮窗",
+    "resources": {
+      "resources/ts3-plugin": "ts3-plugin"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": false
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese"],
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "installerHooks": "windows/release-metadata.nsh"
+      }
+    }
   }
 }

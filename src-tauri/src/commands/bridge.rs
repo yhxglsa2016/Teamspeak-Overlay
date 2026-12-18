@@ -96,8 +96,79 @@ pub(crate) fn open_directory(_directory: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
     use super::*;
     use crate::window_auth::{MAIN, OVERLAY_VOICE};
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("系统时钟异常")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "ts-overlay-plugin-resource-{}-{timestamp}",
+                std::process::id()
+            ));
+            fs::create_dir(&path).expect("创建资源测试目录失败");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn plugin_directory_finds_installed_bundle_resource() {
+        let directory = TestDirectory::new();
+        let install = directory.0.join("TeamSpeak Overlay 安装目录");
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../../tauri.conf.json")).expect("解析安装配置失败");
+        let bundled_path = config["bundle"]["resources"]["resources/ts3-plugin"]
+            .as_str()
+            .expect("NSIS 缺少 TS3 插件资源映射");
+        let installed_plugin = install.join(bundled_path);
+        fs::create_dir_all(&installed_plugin).expect("创建安装资源目录失败");
+        fs::write(installed_plugin.join(PLUGIN_PACKAGE), b"plugin").expect("写入插件夹具失败");
+
+        assert_eq!(
+            plugin_directory(Some(&install), None).as_deref(),
+            Some(installed_plugin.as_path())
+        );
+    }
+
+    #[test]
+    fn plugin_directory_requires_a_file_and_prefers_the_bundle() {
+        let directory = TestDirectory::new();
+        let installed = directory.0.join("ts3-plugin");
+        let installed_package = installed.join(PLUGIN_PACKAGE);
+        let development = directory.0.join("checkout");
+        fs::create_dir_all(&installed_package).expect("创建同名目录夹具失败");
+        fs::create_dir(&development).expect("创建开发资源目录失败");
+        fs::write(development.join(PLUGIN_PACKAGE), b"plugin").expect("写入插件夹具失败");
+
+        assert_eq!(plugin_directory(Some(&directory.0), None), None);
+        assert_eq!(
+            plugin_directory(Some(&directory.0), Some(&development)).as_deref(),
+            Some(development.as_path())
+        );
+
+        fs::remove_dir(&installed_package).expect("移除同名目录夹具失败");
+        fs::write(installed_package, b"plugin").expect("写入插件夹具失败");
+        assert_eq!(
+            plugin_directory(Some(&directory.0), Some(&development)).as_deref(),
+            Some(installed.as_path())
+        );
+    }
 
     #[test]
     fn bridge_commands_are_main_window_only() {
