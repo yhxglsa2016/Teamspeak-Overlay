@@ -3,6 +3,7 @@ use tauri::{State, WebviewWindow};
 
 use crate::{
     config::{AppConfig, ConfigError, ConfigStore},
+    overlay::OverlayManager,
     window_auth::{WindowAccessDenied, WindowRole},
 };
 
@@ -42,13 +43,19 @@ pub fn get_config(
 pub fn update_config(
     window: WebviewWindow,
     store: State<'_, ConfigState>,
+    overlay: State<'_, OverlayManager>,
     config: Value,
 ) -> Result<(), String> {
     ConfigAccess::Full.require(window.label())?;
     let config = AppConfig::from_wire(config).map_err(|error| error.to_string())?;
+    let next_voice = config.overlays.voice.clone();
     available(&store)?
         .update(config)
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    if let Err(error) = overlay.sync_from_config(next_voice) {
+        tracing::warn!(%error, "配置保存后同步悬浮窗状态失败");
+    }
+    Ok(())
 }
 
 #[tauri::command]

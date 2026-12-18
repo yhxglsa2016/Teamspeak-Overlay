@@ -352,12 +352,13 @@ export interface ChannelActivityEvent {
   - 用户通过托盘隐藏悬浮窗时保留最新数据状态但停止前端渲染动画。
 - **编辑模式切换**：
   - 设置页按钮 + 系统托盘菜单均可切换「锁定穿透 / 解锁编辑」。
-  - 编辑模式优先保持不抢焦点（`WS_EX_NOACTIVATE`），仅恢复鼠标交互与拖拽条（M0 实机验证拖拽兼容性）；拖拽结束防抖 300ms 保存坐标。
+  - 编辑模式优先保持不抢焦点（`WS_EX_NOACTIVATE`），仅恢复鼠标交互与拖拽条（M0 实机验证拖拽兼容性）；拖拽结束通过单次 300ms Win32 防抖计时器触发（触发即销毁，无常驻轮询）按当前显示器工作区保存逻辑坐标与 `monitorId`。
   - **可选全局快捷键**：**默认禁用**；开启并录制时若发生系统热键冲突，明确提示错误并保留原有效配置。
 - **多显示器与混合 DPI 规则**：
   - 合法支持多显示器负坐标（如副屏在主屏左侧/上方）。
-  - 保存所属显示器标识 + 相对工作区的逻辑坐标；窗口尺寸、系统 DPI（100%/125%/150%/200%）与用户缩放比例分别管理。
-  - 启动或显示器拓扑变更时**校验完整窗口矩形**是否可见（非仅检查左上角），拔出副屏越界时自动回退至主屏安全位置 `(24, 24)`；跨不同 DPI 显示器拖动时重新计算物理尺寸。
+  - 保存所属显示器标识（Windows `MONITORINFOEXW.szDevice`）+ 相对工作区的逻辑坐标；窗口尺寸、系统 DPI（100%/125%/150%/200%）与用户缩放比例分别管理。
+  - 启动或显示器拓扑变更时**校验完整窗口矩形**是否可见（非仅检查左上角），拔出副屏越界时自动回退至主屏安全位置 `(24, 24)` 并持久化；跨不同 DPI 显示器拖动时依据 `(baseLogicalSize, userScale, newDpi)` 重新计算物理尺寸，消除累乘漂移。
+  - 运行态事件 `overlay://state` 定向推送至 `main` 与 `overlay-voice`；悬浮窗控制命令中 `set_voice_overlay_locked`、`set_voice_overlay_visible`、`reset_voice_overlay_position`、`recover_voice_overlay_topmost` 仅限 `main` 调用，`overlay_ready` 与 `set_voice_overlay_content_size` 仅限 `overlay-voice` 调用，`get_overlay_state` 与只允许锁定的 `lock_voice_overlay` 允许两窗口调用。
 
 ### 4.3 二期「语音机器人歌词悬浮窗」预留规范（v2.0）
 - v1.0 在 `OverlayRegistry` 与 `AppConfig.overlays` 中预留 `lyrics` 节点（位置、显隐、外观等基础结构），但 **v1.0 不创建 `overlay-lyrics` 窗口、不监听任何歌词端口**。
@@ -427,7 +428,7 @@ export interface ChannelActivityEvent {
   - Tauri v2 Capabilities 与自定义 Command 均显式按窗口鉴权（校验 `window.label()`）：`overlay-voice` 仅允许只读拉取状态、保存自身拖拽坐标与触发自身锁定；配置修改/配对/托盘控制仅限 `main` 窗口调用。
   - 配置 IPC 中，`main` 可调用 `get_config` 和 `update_config({ config })` 读取及完整替换配置。两窗口均可调用 `save_voice_overlay_position({ position: { x, y, monitorId } })`，此命令只保存语音窗逻辑坐标与显示器标识。完整配置与位置对象均拒绝未知字段。
 
-> M1-T1 启动骨架仅创建 `main` 与 `overlay-voice`。语音悬浮窗先隐藏创建并默认锁定，前端确认文档透明且已渲染占位内容后调用 `overlay_ready`，由 Rust 无激活显示。`main` 提供最小工程概览并可读取悬浮窗就绪状态。其余模块按里程碑接入。
+> M1-T4 起由 `OverlayManager` 与 `OverlayRegistry` 统一管理窗口生命周期：仅创建 `main` 与 `overlay-voice`（`overlay-lyrics` 仅作预留登记，不创建窗口）。语音悬浮窗隐藏创建并默认锁定，前端确认文档透明后调用 `overlay_ready`；锁定且无有效数据时自动隐藏，解锁编辑态显示 4 条静态占位成员并支持无激活拖拽与快捷锁定。其余模块按里程碑接入。
 
 ### 6.2 设置界面与系统托盘
 - **设置页模块**：连接与数据源（TS6 状态与配对、TS3 状态/端口/插件安装指引、Mock 预览面板）、语音悬浮窗（显隐/锁定/重置位置、最大人数 `N`、动态条设置、外观与对齐）、扩展悬浮窗（v2.0 歌词占位卡片）、通用与系统（开机自启、关闭最小化到托盘、默认禁用的快捷键录制、结构化分级轮转日志与一键打开目录）。
@@ -504,3 +505,4 @@ export interface ChannelActivityEvent {
 | 2026-12-18 | §6.1 记录 M1-T1 的初始窗口、透明握手与最小工程概览。 |
 | 2026-12-18 | §4.3 与 §6.1 同步 M1-T2 的歌词预留默认值、配置版本迁移与恢复、Windows 原子写入及配置命令权限。 |
 | 2026-12-18 | §3.1、§3.2 记录 M1-T3 的增量三态、定向事件、只读查询及断序恢复。 |
+| 2026-12-18 | §4.2、§6.1 同步 M1-T4 的 `OverlayManager`/`OverlayRegistry`、`overlay://state` 事件、多屏混合 DPI 逻辑坐标规则与窗口命令权限边界。 |

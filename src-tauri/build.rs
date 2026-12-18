@@ -3,6 +3,13 @@ fn main() -> tauri_build::Result<()> {
         tauri_build::AppManifest::new().commands(&[
             "overlay_ready",
             "overlay_status",
+            "get_overlay_state",
+            "set_voice_overlay_locked",
+            "lock_voice_overlay",
+            "set_voice_overlay_visible",
+            "reset_voice_overlay_position",
+            "recover_voice_overlay_topmost",
+            "set_voice_overlay_content_size",
             "get_config",
             "update_config",
             "save_voice_overlay_position",

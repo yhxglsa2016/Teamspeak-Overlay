@@ -14,7 +14,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use model::SCHEMA_VERSION;
-pub use model::{AppConfig, VoiceOverlayPosition};
+pub use model::{AppConfig, OverlayAlign, VoiceOverlayConfig, VoiceOverlayPosition};
 use persistence::{backup_corrupt, write_atomic};
 
 #[derive(Debug, Error)]

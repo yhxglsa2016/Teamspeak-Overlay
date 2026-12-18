@@ -1,5 +1,6 @@
 pub mod domain;
 pub mod logging;
+pub mod overlay;
 pub mod platform;
 pub mod voice;
 
@@ -8,10 +9,9 @@ mod config;
 mod instance;
 mod window_auth;
 
-use platform::windows as overlay;
-use tauri::{Emitter, Manager, WebviewWindow, WindowEvent};
+use tauri::{Manager, WindowEvent};
 use thiserror::Error;
-use window_auth::{WindowRole, MAIN, OVERLAY_VOICE};
+use window_auth::{MAIN, OVERLAY_VOICE};
 
 #[derive(Debug, Error)]
 pub enum StartupError {
@@ -19,21 +19,6 @@ pub enum StartupError {
     Logging,
     #[error("TeamSpeak Overlay 启动失败")]
     Runtime(#[source] tauri::Error),
-}
-
-#[tauri::command]
-fn overlay_ready(window: WebviewWindow) -> Result<(), String> {
-    WindowRole::OverlayVoice.require(window.label())?;
-    overlay::ready()?;
-    window
-        .emit_to(MAIN, "overlay-ready", ())
-        .map_err(|_| "发送悬浮窗就绪通知失败".into())
-}
-
-#[tauri::command]
-fn overlay_status(window: WebviewWindow) -> Result<bool, String> {
-    WindowRole::Main.require(window.label())?;
-    Ok(overlay::is_ready())
 }
 
 pub fn run() -> Result<(), StartupError> {
@@ -44,19 +29,61 @@ pub fn run() -> Result<(), StartupError> {
         }))
         .setup(|app| {
             let config = config::ConfigStore::open_app_data();
-            if let Err(error) = &config {
-                tracing::error!(%error, "配置存储初始化失败");
-            }
+            let initial_voice = match &config {
+                Ok(store) => store
+                    .get()
+                    .map(|cfg| cfg.overlays.voice)
+                    .unwrap_or_else(|_| config::AppConfig::default().overlays.voice),
+                Err(error) => {
+                    tracing::error!(%error, "配置存储初始化失败");
+                    config::AppConfig::default().overlays.voice
+                }
+            };
             app.manage(config);
+
+            let overlay_manager = overlay::OverlayManager::new(app.handle().clone(), initial_voice);
+            app.manage(overlay_manager);
+
             let handle = app.handle().clone();
             app.manage(voice::VoiceStateStore::new(move |event| {
                 voice::events::emit(&handle, event);
+                match event {
+                    voice::VoiceEvent::Snapshot(snapshot) => {
+                        let valid = snapshot.sync_state == domain::SyncState::Ready
+                            && !snapshot.members.is_empty();
+                        handle
+                            .state::<overlay::OverlayManager>()
+                            .set_has_valid_data(valid);
+                    }
+                    voice::VoiceEvent::Delta(delta) => {
+                        if matches!(
+                            delta.kind,
+                            domain::VoiceDeltaKind::MemberJoined
+                                | domain::VoiceDeltaKind::MemberLeft
+                        ) {
+                            let app = handle.clone();
+                            let _ = handle.run_on_main_thread(move || {
+                                if let Ok(snapshot) =
+                                    app.state::<voice::VoiceStateStore>().snapshot()
+                                {
+                                    let valid = snapshot.sync_state == domain::SyncState::Ready
+                                        && !snapshot.members.is_empty();
+                                    app.state::<overlay::OverlayManager>()
+                                        .set_has_valid_data(valid);
+                                }
+                            });
+                        }
+                    }
+                    voice::VoiceEvent::Activity(_) | voice::VoiceEvent::SourceStatus(_) => {}
+                }
             }));
+
             let window = app
                 .get_webview_window(OVERLAY_VOICE)
                 .ok_or("缺少语音悬浮窗配置")?;
-            overlay::initialize(window.hwnd()?.0)?;
-            tracing::info!("应用窗口初始化完成");
+            app.state::<overlay::OverlayManager>()
+                .initialize_voice_window(window.hwnd()?.0)?;
+            tracing::info!("应用窗口与多悬浮窗管理器初始化完成");
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -65,8 +92,15 @@ pub fn run() -> Result<(), StartupError> {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            overlay_ready,
-            overlay_status,
+            commands::overlay::overlay_ready,
+            commands::overlay::overlay_status,
+            commands::overlay::get_overlay_state,
+            commands::overlay::set_voice_overlay_locked,
+            commands::overlay::lock_voice_overlay,
+            commands::overlay::set_voice_overlay_visible,
+            commands::overlay::reset_voice_overlay_position,
+            commands::overlay::recover_voice_overlay_topmost,
+            commands::overlay::set_voice_overlay_content_size,
             commands::config::get_config,
             commands::config::update_config,
             commands::config::save_voice_overlay_position,
@@ -111,6 +145,12 @@ mod tests {
                 "core:event:allow-listen",
                 "core:event:allow-unlisten",
                 "allow-overlay-status",
+                "allow-get-overlay-state",
+                "allow-set-voice-overlay-locked",
+                "allow-lock-voice-overlay",
+                "allow-set-voice-overlay-visible",
+                "allow-reset-voice-overlay-position",
+                "allow-recover-voice-overlay-topmost",
                 "allow-get-config",
                 "allow-update-config",
                 "allow-save-voice-overlay-position",
@@ -124,6 +164,9 @@ mod tests {
                 "core:event:allow-listen",
                 "core:event:allow-unlisten",
                 "allow-overlay-ready",
+                "allow-get-overlay-state",
+                "allow-lock-voice-overlay",
+                "allow-set-voice-overlay-content-size",
                 "allow-save-voice-overlay-position",
                 "allow-get-voice-snapshot"
             ])

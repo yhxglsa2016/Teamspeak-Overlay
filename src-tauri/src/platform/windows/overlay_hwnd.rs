@@ -1,4 +1,7 @@
-use std::{cell::Cell, io, ptr};
+use std::{
+    cell::{Cell, RefCell},
+    io, ptr,
+};
 
 use serde::Serialize;
 use windows_sys::Win32::{
@@ -15,25 +18,30 @@ use windows_sys::Win32::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             FindWindowExW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-            GetWindowThreadProcessId, IsWindowVisible, LoadCursorW, PostMessageW, SetCursor,
-            SetWindowLongPtrW, SetWindowPos, DEVICE_NOTIFY_WINDOW_HANDLE, EVENT_SYSTEM_FOREGROUND,
-            GWL_EXSTYLE, HTBORDER, HTCAPTION, HWND_TOPMOST, IDC_SIZEALL, MA_NOACTIVATE,
-            OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, SPI_SETWORKAREA, SWP_FRAMECHANGED,
-            SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-            WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
-            WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-            WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-            WM_NCMOUSEMOVE, WM_POWERBROADCAST, WM_SETCURSOR, WM_SETTINGCHANGE, WS_EX_APPWINDOW,
+            GetWindowThreadProcessId, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW,
+            SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, DEVICE_NOTIFY_WINDOW_HANDLE,
+            EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, HTBORDER, HTCAPTION, HTCLIENT, HWND_TOPMOST,
+            IDC_HAND, IDC_SIZEALL, MA_NOACTIVATE, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC,
+            SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP,
+            WM_CANCELMODE, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN,
+            WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST,
+            WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEMOVE,
+            WM_POWERBROADCAST, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WS_EX_APPWINDOW,
             WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
         },
     },
 };
+
+use crate::overlay::layout::{recompute_for_dpi_change, LogicalSize, PhysicalRect, BASE_DPI};
 
 const PASS_THROUGH: u32 = WS_EX_LAYERED | WS_EX_TRANSPARENT;
 const PINNED_STYLE: u32 = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
 const STATIONARY: u32 = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
 const RESTORE_MESSAGE: u32 = WM_APP + 1;
 const SUBCLASS_ID: usize = 1;
+const DRAG_SAVE_TIMER_ID: usize = 101;
+const DRAG_SAVE_DEBOUNCE_MS: u32 = 300;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -47,14 +55,15 @@ enum Recovery {
     Manual,
 }
 
-#[derive(Clone, Copy, Default, Serialize)]
-struct Recoveries {
-    show: u32,
-    foreground: u32,
-    display: u32,
-    dpi: u32,
-    resume: u32,
-    manual: u32,
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Recoveries {
+    pub show: u32,
+    pub foreground: u32,
+    pub display: u32,
+    pub dpi: u32,
+    pub resume: u32,
+    pub manual: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -69,37 +78,52 @@ struct OverlayState {
     recoveries: Recoveries,
     last_recovery_error: Option<u32>,
     drag_offset: Option<POINT>,
+    drag_moved: bool,
     drag_moves: u32,
+    quick_lock_pressed: bool,
+    base_logical: LogicalSize,
+    user_scale: f64,
 }
 
-// Setup, synchronous Tauri commands and Win32 callbacks all run on the window's UI thread.
+pub struct WindowCallbacks {
+    pub on_position_committed: Box<dyn Fn(PhysicalRect)>,
+    pub on_quick_lock: Box<dyn Fn()>,
+    pub on_display_change: Box<dyn Fn()>,
+}
+
+// Setup, synchronous UI-thread calls and Win32 callbacks all run on the overlay window's UI thread.
 thread_local! {
     static OVERLAY_STATE: Cell<Option<OverlayState>> = const { Cell::new(None) };
+    static CALLBACKS: RefCell<Option<WindowCallbacks>> = const { RefCell::new(None) };
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Snapshot {
-    ready: bool,
-    locked: bool,
-    visible: bool,
-    previous_foreground_preserved: Option<bool>,
-    activations: u32,
-    recoveries: Recoveries,
-    last_recovery_error: Option<u32>,
-    drag_moves: u32,
-    ex_style: String,
-    transparent: bool,
-    layered: bool,
-    tool_window: bool,
-    app_window: bool,
-    no_activate: bool,
-    topmost: bool,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    dpi: u32,
+pub struct NativeSnapshot {
+    pub ready: bool,
+    pub locked: bool,
+    pub visible: bool,
+    pub previous_foreground_preserved: Option<bool>,
+    pub activations: u32,
+    pub recoveries: Recoveries,
+    pub last_recovery_error: Option<u32>,
+    pub drag_moves: u32,
+    pub ex_style: String,
+    pub transparent: bool,
+    pub layered: bool,
+    pub tool_window: bool,
+    pub app_window: bool,
+    pub no_activate: bool,
+    pub topmost: bool,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub dpi: u32,
+}
+
+pub fn is_overlay_thread() -> bool {
+    OVERLAY_STATE.get().is_some()
 }
 
 fn probe() -> Result<OverlayState> {
@@ -126,7 +150,12 @@ fn context(operation: &str, error: io::Error) -> String {
     format!("{operation}失败：{error}")
 }
 
-pub(crate) fn initialize(hwnd: HWND) -> Result<()> {
+pub(crate) fn initialize(
+    hwnd: HWND,
+    base_logical: LogicalSize,
+    user_scale: f64,
+    callbacks: WindowCallbacks,
+) -> Result<()> {
     // Only the app's own top-level HWND is subclassed or modified.
     if visible(hwnd) {
         return Err("悬浮窗须以隐藏状态创建".into());
@@ -175,8 +204,13 @@ pub(crate) fn initialize(hwnd: HWND) -> Result<()> {
             recoveries: Recoveries::default(),
             last_recovery_error: None,
             drag_offset: None,
+            drag_moved: false,
             drag_moves: 0,
+            quick_lock_pressed: false,
+            base_logical,
+            user_scale,
         }));
+        CALLBACKS.with(|slot| *slot.borrow_mut() = Some(callbacks));
     }
     Ok(())
 }
@@ -207,29 +241,50 @@ pub fn is_ready() -> bool {
     OVERLAY_STATE.get().is_some_and(|state| state.ready)
 }
 
-pub fn ready() -> Result<()> {
+pub fn mark_ready(show_now: bool) -> Result<()> {
     let state = probe()?;
-    if state.ready {
-        return Ok(());
+    if !state.ready {
+        update(|s| s.ready = true);
     }
-    let previous = foreground();
-    recover(state, Recovery::Show).map_err(|error| context("首次显示悬浮窗", error))?;
-    let preserved = foreground() == previous;
-    update(|state| {
-        state.previous_foreground_preserved = Some(preserved);
-        state.ready = true;
-    });
-    Ok(())
+    set_visible(show_now)
 }
 
-pub fn snapshot() -> Result<Snapshot> {
+pub fn set_layout_metrics(base_logical: LogicalSize, user_scale: f64) -> Result<()> {
+    let state = probe()?;
+    update(|s| {
+        s.base_logical = base_logical;
+        s.user_scale = user_scale;
+    });
+    let current = rect(state.hwnd).map_err(|error| context("读取窗口位置", error))?;
+    let dpi = window_dpi(state.hwnd);
+    let next = recompute_for_dpi_change(current.left, current.top, base_logical, user_scale, dpi);
+    set_bounds(next)
+}
+
+pub fn set_bounds(bounds: PhysicalRect) -> Result<()> {
+    let state = probe()?;
+    // SAFETY: Move and resize only the app's own overlay HWND without activation.
+    check(unsafe {
+        SetWindowPos(
+            state.hwnd,
+            ptr::null_mut(),
+            bounds.x,
+            bounds.y,
+            bounds.width.max(1),
+            bounds.height.max(1),
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        )
+    })
+    .map_err(|error| context("更新悬浮窗位置与尺寸", error))
+}
+
+pub fn snapshot() -> Result<NativeSnapshot> {
     let state = probe()?;
     let hwnd = state.hwnd;
     let style = ex_style(hwnd).map_err(|error| context("读取扩展样式", error))?;
     let rect = rect(hwnd).map_err(|error| context("读取窗口位置", error))?;
-    // SAFETY: The live HWND belongs to the GUI thread.
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
-    Ok(Snapshot {
+    let dpi = window_dpi(hwnd);
+    Ok(NativeSnapshot {
         ready: state.ready,
         locked: state.locked,
         visible: visible(hwnd),
@@ -254,20 +309,30 @@ pub fn snapshot() -> Result<Snapshot> {
 }
 
 pub fn set_locked(locked: bool) -> Result<()> {
-    let state = ready_probe()?;
+    let state = probe()?;
     if let Err(error) = apply_style(state.hwnd, locked) {
         let _ = apply_style(state.hwnd, state.locked);
         return Err(context("切换锁定样式", error));
     }
-    end_drag(state.hwnd);
-    update(|state| state.locked = locked);
+    end_drag(state.hwnd, false);
+    update(|state| {
+        state.locked = locked;
+        state.quick_lock_pressed = false;
+    });
     Ok(())
 }
 
 pub fn set_visible(show: bool) -> Result<()> {
     let state = ready_probe()?;
     if show {
-        recover(state, Recovery::Show).map_err(|error| context("重新显示悬浮窗", error))
+        let previous = foreground();
+        let was_first_show = state.previous_foreground_preserved.is_none();
+        recover(state, Recovery::Show).map_err(|error| context("显示悬浮窗", error))?;
+        if was_first_show {
+            let preserved = foreground() == previous;
+            update(|s| s.previous_foreground_preserved = Some(preserved));
+        }
+        Ok(())
     } else {
         position(
             state.hwnd,
@@ -277,7 +342,7 @@ pub fn set_visible(show: bool) -> Result<()> {
             STATIONARY | SWP_NOZORDER | SWP_HIDEWINDOW,
         )
         .map_err(|error| context("隐藏悬浮窗", error))?;
-        end_drag(state.hwnd);
+        end_drag(state.hwnd, false);
         Ok(())
     }
 }
@@ -287,6 +352,16 @@ pub fn recover_manually() -> Result<()> {
     recover(state, Recovery::Manual).map_err(|error| context("恢复置顶", error))
 }
 
+fn window_dpi(hwnd: HWND) -> u32 {
+    // SAFETY: The live HWND belongs to this GUI thread.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 {
+        BASE_DPI
+    } else {
+        dpi
+    }
+}
+
 fn screen_point(lparam: LPARAM) -> POINT {
     POINT {
         x: lparam as i16 as i32,
@@ -294,28 +369,48 @@ fn screen_point(lparam: LPARAM) -> POINT {
     }
 }
 
-fn drag_hit(hwnd: HWND, point: POINT) -> io::Result<u32> {
-    let rect = rect(hwnd)?;
-    // SAFETY: The live HWND belongs to this GUI thread.
-    let dpi = unsafe { GetDpiForWindow(hwnd) } as i32;
-    let px = |dip| (dip * dpi + 48) / 96;
-    // Match the fixed CSS drag strip: 8 DIP inset on each side, 21 DIP tall.
-    let horizontal = (rect.left + px(8))..(rect.right - px(8));
-    let vertical = (rect.top + px(8))..(rect.top + px(29));
-    if horizontal.contains(&point.x) && vertical.contains(&point.y) {
-        Ok(HTCAPTION)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditHitZone {
+    QuickLockButton,
+    DragArea,
+    Border,
+}
+
+fn classify_edit_hit(rect: RECT, point: POINT, dpi: u32, user_scale: f64) -> EditHitZone {
+    if point.x < rect.left || point.x >= rect.right || point.y < rect.top || point.y >= rect.bottom
+    {
+        return EditHitZone::Border;
+    }
+    let scale = if user_scale.is_finite() && user_scale > 0.0 {
+        user_scale
     } else {
-        Ok(HTBORDER)
+        1.0
+    };
+    let px = |dip: f64| ((dip * scale) * f64::from(dpi) / f64::from(BASE_DPI)).round() as i32;
+    // Matches the top edit bar's right-aligned "锁定穿透" quick button:
+    // 8 DIP top/right inset, 24 DIP button height, 68 DIP button width.
+    let btn_right = rect.right - px(8.0);
+    let btn_left = (btn_right - px(68.0)).max(rect.left + px(8.0));
+    let btn_top = rect.top + px(8.0);
+    let btn_bottom = rect.top + px(34.0);
+    if point.x >= btn_left && point.x <= btn_right && point.y >= btn_top && point.y <= btn_bottom {
+        EditHitZone::QuickLockButton
+    } else {
+        EditHitZone::DragArea
     }
 }
 
 fn begin_drag(hwnd: HWND, point: POINT) -> io::Result<()> {
     let rect = rect(hwnd)?;
+    // Cancel any pending debounced save while a new drag starts.
+    // SAFETY: KillTimer on our own HWND is safe even if timer is inactive.
+    unsafe { KillTimer(hwnd, DRAG_SAVE_TIMER_ID) };
     update(|state| {
         state.drag_offset = Some(POINT {
             x: point.x - rect.left,
             y: point.y - rect.top,
         });
+        state.drag_moved = false;
     });
     // SAFETY: Capture is requested on the GUI thread for the app's own drag gesture.
     unsafe { SetCapture(hwnd) };
@@ -331,17 +426,30 @@ fn move_drag(hwnd: HWND, offset: POINT) -> io::Result<()> {
         cursor.y - offset.y,
         SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
     )?;
-    update(|state| state.drag_moves = state.drag_moves.saturating_add(1));
+    update(|state| {
+        state.drag_moved = true;
+        state.drag_moves = state.drag_moves.saturating_add(1);
+    });
     Ok(())
 }
 
-fn end_drag(hwnd: HWND) {
-    update(|state| state.drag_offset = None);
+fn end_drag(hwnd: HWND, commit_if_moved: bool) {
+    let should_schedule = OVERLAY_STATE
+        .get()
+        .is_some_and(|state| commit_if_moved && state.drag_moved);
+    update(|state| {
+        state.drag_offset = None;
+        state.drag_moved = false;
+    });
     // SAFETY: Release capture only if this thread's own overlay still holds it.
     unsafe {
         if GetCapture() == hwnd {
             ReleaseCapture();
         }
+    }
+    if should_schedule {
+        // SAFETY: One-shot 300ms debounce timer on our own HWND; killed immediately on fire.
+        unsafe { SetTimer(hwnd, DRAG_SAVE_TIMER_ID, DRAG_SAVE_DEBOUNCE_MS, None) };
     }
 }
 
@@ -409,14 +517,36 @@ unsafe extern "system" fn overlay_proc(
         match message {
             // Non-client hit targets bypass WebView2's click-to-focus path.
             WM_NCHITTEST => {
-                if let Ok(hit) = drag_hit(hwnd, screen_point(lparam)) {
+                if let Ok(bounds) = rect(hwnd) {
+                    let hit = match classify_edit_hit(
+                        bounds,
+                        screen_point(lparam),
+                        window_dpi(hwnd),
+                        state.user_scale,
+                    ) {
+                        EditHitZone::QuickLockButton => HTCLIENT,
+                        EditHitZone::DragArea => HTCAPTION,
+                        EditHitZone::Border => HTBORDER,
+                    };
                     return hit as LRESULT;
                 }
             }
-            WM_SETCURSOR if lparam as u16 as u32 == HTCAPTION => {
-                // SAFETY: IDC_SIZEALL identifies a shared system cursor.
-                unsafe { SetCursor(LoadCursorW(ptr::null_mut(), IDC_SIZEALL)) };
-                return 1;
+            WM_SETCURSOR => {
+                let hit = lparam as u16 as u32;
+                if hit == HTCAPTION {
+                    // SAFETY: IDC_SIZEALL identifies a shared system cursor.
+                    unsafe { SetCursor(LoadCursorW(ptr::null_mut(), IDC_SIZEALL)) };
+                    return 1;
+                }
+                if hit == HTCLIENT {
+                    // SAFETY: IDC_HAND identifies a shared system cursor.
+                    unsafe { SetCursor(LoadCursorW(ptr::null_mut(), IDC_HAND)) };
+                    return 1;
+                }
+            }
+            WM_LBUTTONDOWN => {
+                update(|s| s.quick_lock_pressed = true);
+                return 0;
             }
             WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
                 if wparam == HTCAPTION as usize {
@@ -430,17 +560,87 @@ unsafe extern "system" fn overlay_proc(
                     return 0;
                 }
             }
-            WM_LBUTTONUP | WM_NCLBUTTONUP | WM_CANCELMODE => end_drag(hwnd),
-            WM_CAPTURECHANGED => update(|state| state.drag_offset = None),
+            WM_LBUTTONUP => {
+                if state.drag_offset.is_some() {
+                    end_drag(hwnd, true);
+                    return 0;
+                }
+                if state.quick_lock_pressed {
+                    update(|s| s.quick_lock_pressed = false);
+                    CALLBACKS.with(|slot| {
+                        if let Some(callbacks) = slot.borrow().as_ref() {
+                            (callbacks.on_quick_lock)();
+                        }
+                    });
+                    return 0;
+                }
+            }
+            WM_NCLBUTTONUP => end_drag(hwnd, true),
+            WM_CANCELMODE => {
+                update(|s| s.quick_lock_pressed = false);
+                end_drag(hwnd, false);
+            }
+            WM_CAPTURECHANGED => {
+                let should_commit = state.drag_moved;
+                end_drag(hwnd, should_commit);
+            }
             _ => (),
         }
     }
+
     match message {
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
         WM_ACTIVATE if (wparam & 0xffff) != 0 => {
             update(|state| state.activations = state.activations.saturating_add(1));
         }
+        WM_TIMER if wparam == DRAG_SAVE_TIMER_ID => {
+            // SAFETY: Kill one-shot timer on fire; never leave periodic timers running.
+            unsafe { KillTimer(hwnd, DRAG_SAVE_TIMER_ID) };
+            if let Ok(bounds) = rect(hwnd) {
+                let physical = PhysicalRect {
+                    x: bounds.left,
+                    y: bounds.top,
+                    width: (bounds.right - bounds.left).max(1),
+                    height: (bounds.bottom - bounds.top).max(1),
+                };
+                CALLBACKS.with(|slot| {
+                    if let Some(callbacks) = slot.borrow().as_ref() {
+                        (callbacks.on_position_committed)(physical);
+                    }
+                });
+            }
+            return 0;
+        }
+        WM_DPICHANGED => {
+            if let Some(state) = OVERLAY_STATE.get() {
+                let new_dpi = (wparam & 0xffff) as u32;
+                if new_dpi > 0 {
+                    let (target_x, target_y) = if lparam != 0 {
+                        // SAFETY: Win32 passes a valid suggested RECT pointer in lparam for WM_DPICHANGED.
+                        let suggested = unsafe { *(lparam as *const RECT) };
+                        (suggested.left, suggested.top)
+                    } else if let Ok(current) = rect(hwnd) {
+                        (current.left, current.top)
+                    } else {
+                        (0, 0)
+                    };
+                    let resized = recompute_for_dpi_change(
+                        target_x,
+                        target_y,
+                        state.base_logical,
+                        state.user_scale,
+                        new_dpi,
+                    );
+                    let _ = set_bounds(resized);
+                    let _ = recover(state, Recovery::Dpi);
+                    return 0;
+                }
+            }
+        }
         WM_NCDESTROY => {
+            // SAFETY: Clean up any pending debounce timer on window teardown.
+            unsafe { KillTimer(hwnd, DRAG_SAVE_TIMER_ID) };
+            CALLBACKS.with(|slot| *slot.borrow_mut() = None);
             if let Some(state) = OVERLAY_STATE.take() {
                 // SAFETY: Subscriptions were installed on this thread for this HWND.
                 unsafe {
@@ -460,12 +660,18 @@ unsafe extern "system" fn overlay_proc(
         RESTORE_MESSAGE => Some(Recovery::Foreground),
         WM_DISPLAYCHANGE => Some(Recovery::Display),
         WM_SETTINGCHANGE if wparam == SPI_SETWORKAREA as usize => Some(Recovery::Display),
-        WM_DPICHANGED => Some(Recovery::Dpi),
         WM_POWERBROADCAST if wparam == PBT_APMRESUMEAUTOMATIC as usize => Some(Recovery::Resume),
         _ => None,
     };
     if let (Some(reason), Some(state)) = (reason, OVERLAY_STATE.get()) {
         if state.ready && state.hwnd == hwnd {
+            if matches!(reason, Recovery::Display) {
+                CALLBACKS.with(|slot| {
+                    if let Some(callbacks) = slot.borrow().as_ref() {
+                        (callbacks.on_display_change)();
+                    }
+                });
+            }
             let _ = recover(state, reason);
         }
     }
@@ -586,5 +792,27 @@ mod tests {
         let packed = ((-300i16 as u16 as u32) << 16) | (-180i16 as u16 as u32);
         let point = screen_point(packed as LPARAM);
         assert_eq!((point.x, point.y), (-180, -300));
+    }
+
+    #[test]
+    fn edit_hit_distinguishes_quick_lock_button_and_drag_body_on_negative_monitor() {
+        let rect = RECT {
+            left: -500,
+            top: -200,
+            right: -300,
+            bottom: -20,
+        };
+        assert_eq!(
+            classify_edit_hit(rect, POINT { x: -330, y: -180 }, 96, 1.0),
+            EditHitZone::QuickLockButton
+        );
+        assert_eq!(
+            classify_edit_hit(rect, POINT { x: -450, y: -180 }, 96, 1.0),
+            EditHitZone::DragArea
+        );
+        assert_eq!(
+            classify_edit_hit(rect, POINT { x: -400, y: -100 }, 96, 1.0),
+            EditHitZone::DragArea
+        );
     }
 }

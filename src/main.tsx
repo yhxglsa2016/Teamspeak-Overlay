@@ -14,6 +14,10 @@ if (!root) throw new Error("缺少页面根节点");
 if (windowLabel) {
   document.documentElement.dataset.window = windowLabel;
   createRoot(root).render(
-    windowLabel === "main" ? <MainWindow windowHandle={windowHandle} /> : <VoiceOverlay />,
+    windowLabel === "main" ? (
+      <MainWindow windowHandle={windowHandle} />
+    ) : (
+      <VoiceOverlay windowHandle={windowHandle} />
+    ),
   );
 }
