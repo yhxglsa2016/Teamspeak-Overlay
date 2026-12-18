@@ -563,6 +563,23 @@ describe("时间边界与到期重算", () => {
     expect(visualStatusOf(r2, "m1")).toBe("silent");
   });
 
+  it("既有状态中成员发生短于一帧的突发发言时同样保留 250ms 视觉缓冲", () => {
+    const initial = [makeMember("m1"), makeMember("m2")];
+    const r0 = run(initial, 3, 1000);
+    expect(visualStatusOf(r0, "m2")).toBe("silent");
+
+    const afterBurst = replaceMember(initial, "m2", {
+      talkStatus: "silent",
+      lastTalkEndedAtMs: 1090,
+    });
+    const r1 = run(afterBurst, 3, 1100, r0.nextState);
+    expect(visualStatusOf(r1, "m2")).toBe("talking");
+    expect(r1.nextRecomputeAtMs).toBe(1340);
+
+    const r2 = run(afterBurst, 3, 1340, r1.nextState);
+    expect(visualStatusOf(r2, "m2")).toBe("silent");
+  });
+
   it("1500ms 短期保护在 1499ms 有效、可被新发言者抢占、1500ms 失效", () => {
     const maxVisibleUsers = 3;
     const baseMembers = [

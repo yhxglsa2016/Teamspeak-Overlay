@@ -132,10 +132,7 @@ function resolveVisualTalkStatus(
     return "silent";
   }
 
-  if (!previousVisual) return "talking";
-  const previous = previousVisual[member.id];
-  if (previous === "talking" || previous === "whispering") return previous;
-  return "silent";
+  return previousVisual?.[member.id] === "whispering" ? "whispering" : "talking";
 }
 
 function assignStableSlots(
@@ -166,7 +163,7 @@ function assignStableSlots(
     placedIds.add(member.id);
   }
 
-  return slots.map((member) => member as ChannelMember);
+  return slots.filter((member): member is ChannelMember => member !== null);
 }
 
 type SeatPriorityLevel = 1 | 2 | 3 | 4 | 5 | 6;
