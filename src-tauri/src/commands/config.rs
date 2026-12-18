@@ -1,9 +1,13 @@
+use std::sync::Arc;
+
 use serde_json::Value;
 use tauri::{State, WebviewWindow};
 
 use crate::{
     config::{AppConfig, ConfigError, ConfigStore},
+    domain::DataSourceMode,
     overlay::OverlayManager,
+    voice::VoiceStateStore,
     window_auth::{WindowAccessDenied, WindowRole},
 };
 
@@ -44,16 +48,21 @@ pub fn update_config(
     window: WebviewWindow,
     store: State<'_, ConfigState>,
     overlay: State<'_, OverlayManager>,
+    voice: State<'_, Arc<VoiceStateStore>>,
     config: Value,
 ) -> Result<(), String> {
     ConfigAccess::Full.require(window.label())?;
     let config = AppConfig::from_wire(config).map_err(|error| error.to_string())?;
     let next_voice = config.overlays.voice.clone();
+    let next_source_mode: DataSourceMode = config.data_source.mode.into();
     available(&store)?
         .update(config)
         .map_err(|error| error.to_string())?;
     if let Err(error) = overlay.sync_from_config(next_voice) {
         tracing::warn!(%error, "配置保存后同步悬浮窗状态失败");
+    }
+    if let Err(error) = voice.set_source_mode(next_source_mode) {
+        tracing::warn!(%error, "配置保存后同步数据源模式失败");
     }
     Ok(())
 }

@@ -11,11 +11,31 @@ mod config;
 mod instance;
 mod window_auth;
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
-use tauri::{Manager, WindowEvent};
+use tauri::{AppHandle, Manager, WindowEvent};
 use thiserror::Error;
 use window_auth::{MAIN, OVERLAY_VOICE};
+
+#[derive(Default)]
+struct ShutdownState(AtomicBool);
+
+pub(crate) fn shutdown_app(app: &AppHandle) {
+    if let Some(state) = app.try_state::<ShutdownState>() {
+        if state.0.swap(true, Ordering::AcqRel) {
+            return;
+        }
+    }
+    if let Some(engine) = app.try_state::<sources::mock::MockEngine>() {
+        if let Err(error) = engine.stop() {
+            tracing::warn!(%error, "退出前停止 Mock 模拟失败");
+        }
+    }
+    app.exit(0);
+}
 
 #[derive(Debug, Error)]
 pub enum StartupError {
@@ -32,19 +52,21 @@ pub fn run() -> Result<(), StartupError> {
             instance::activate_existing_main(app);
         }))
         .setup(|app| {
+            app.manage(ShutdownState::default());
+
             let config = config::ConfigStore::open_app_data();
-            let initial_voice = match &config {
-                Ok(store) => store
-                    .get()
-                    .map(|cfg| cfg.overlays.voice)
-                    .unwrap_or_else(|_| config::AppConfig::default().overlays.voice),
+            let initial_config = match &config {
+                Ok(store) => store.get().unwrap_or_else(|_| config::AppConfig::default()),
                 Err(error) => {
                     tracing::error!(%error, "配置存储初始化失败");
-                    config::AppConfig::default().overlays.voice
+                    config::AppConfig::default()
                 }
             };
             app.manage(config);
 
+            let initial_source_mode: domain::DataSourceMode =
+                initial_config.data_source.mode.into();
+            let initial_voice = initial_config.overlays.voice;
             let initial_voice_visible = initial_voice.visible;
             let overlay_manager = overlay::OverlayManager::new(app.handle().clone(), initial_voice);
             app.manage(overlay_manager);
@@ -53,31 +75,11 @@ pub fn run() -> Result<(), StartupError> {
             let voice_store = Arc::new(voice::VoiceStateStore::new(move |event| {
                 voice::events::emit(&handle, event);
                 match event {
-                    voice::VoiceEvent::Snapshot(snapshot) => {
-                        let valid = snapshot.sync_state == domain::SyncState::Ready
-                            && !snapshot.members.is_empty();
+                    voice::VoiceEvent::Snapshot { has_valid_data, .. }
+                    | voice::VoiceEvent::Delta { has_valid_data, .. } => {
                         handle
                             .state::<overlay::OverlayManager>()
-                            .set_has_valid_data(valid);
-                    }
-                    voice::VoiceEvent::Delta(delta) => {
-                        if matches!(
-                            delta.kind,
-                            domain::VoiceDeltaKind::MemberJoined
-                                | domain::VoiceDeltaKind::MemberLeft
-                        ) {
-                            let app = handle.clone();
-                            let _ = handle.run_on_main_thread(move || {
-                                if let Ok(snapshot) =
-                                    app.state::<Arc<voice::VoiceStateStore>>().snapshot()
-                                {
-                                    let valid = snapshot.sync_state == domain::SyncState::Ready
-                                        && !snapshot.members.is_empty();
-                                    app.state::<overlay::OverlayManager>()
-                                        .set_has_valid_data(valid);
-                                }
-                            });
-                        }
+                            .set_has_valid_data(has_valid_data);
                     }
                     voice::VoiceEvent::Activity(_) => {}
                     voice::VoiceEvent::SourceStatus(status) => {
@@ -93,6 +95,9 @@ pub fn run() -> Result<(), StartupError> {
                     }
                 }
             }));
+            if let Err(error) = voice_store.set_source_mode(initial_source_mode) {
+                tracing::warn!(%error, "初始化数据源模式到语音状态存储失败");
+            }
             app.manage(Arc::clone(&voice_store));
             app.manage(sources::mock::MockEngine::new(voice_store));
 
@@ -119,7 +124,7 @@ pub fn run() -> Result<(), StartupError> {
         })
         .on_window_event(|window, event| {
             if window.label() == MAIN && matches!(event, WindowEvent::CloseRequested { .. }) {
-                window.app_handle().exit(0);
+                shutdown_app(window.app_handle());
             }
         })
         .invoke_handler(tauri::generate_handler![

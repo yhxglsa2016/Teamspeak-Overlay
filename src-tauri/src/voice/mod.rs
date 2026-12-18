@@ -5,8 +5,8 @@ use std::sync::Mutex;
 use thiserror::Error;
 
 use crate::domain::{
-    ActivityKind, ChannelActivityEvent, ChannelMember, DataSourceKind, DecimalId, SourceStatus,
-    SyncState, VoiceDeltaEvent, VoiceDeltaKind, VoiceMemberPatch, VoiceSnapshot,
+    ActivityKind, ChannelActivityEvent, ChannelMember, DataSourceKind, DataSourceMode, DecimalId,
+    SourceStatus, SyncState, VoiceDeltaEvent, VoiceDeltaKind, VoiceMemberPatch, VoiceSnapshot,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -33,8 +33,14 @@ pub enum MemberChange {
 
 #[derive(Clone, Copy, Debug)]
 pub enum VoiceEvent<'a> {
-    Snapshot(&'a VoiceSnapshot),
-    Delta(&'a VoiceDeltaEvent),
+    Snapshot {
+        snapshot: &'a VoiceSnapshot,
+        has_valid_data: bool,
+    },
+    Delta {
+        delta: &'a VoiceDeltaEvent,
+        has_valid_data: bool,
+    },
     Activity(&'a ChannelActivityEvent),
     SourceStatus(&'a SourceStatus),
 }
@@ -105,6 +111,15 @@ impl VoiceStateStore {
         Ok(state.source_status.clone())
     }
 
+    pub fn set_source_mode(&self, mode: DataSourceMode) -> Result<SourceStatus, StoreError> {
+        let mut state = self.lock()?;
+        if state.source_status.mode != mode {
+            state.source_status.mode = mode;
+            (self.publish)(VoiceEvent::SourceStatus(&state.source_status));
+        }
+        Ok(state.source_status.clone())
+    }
+
     pub fn reset_session(
         &self,
         reset: SessionReset,
@@ -160,7 +175,11 @@ impl VoiceStateStore {
     fn commit_snapshot(&self, state: &mut State, snapshot: VoiceSnapshot) {
         state.snapshot = snapshot;
         state.sequence = 0;
-        (self.publish)(VoiceEvent::Snapshot(&state.snapshot));
+        let has_valid_data = has_valid_voice_data(&state.snapshot);
+        (self.publish)(VoiceEvent::Snapshot {
+            snapshot: &state.snapshot,
+            has_valid_data,
+        });
     }
 
     pub fn apply_delta(
@@ -230,7 +249,11 @@ impl VoiceStateStore {
 
         state.sequence = sequence;
         state.snapshot.updated_at_ms = timestamp_ms;
-        (self.publish)(VoiceEvent::Delta(&delta));
+        let has_valid_data = has_valid_voice_data(&state.snapshot);
+        (self.publish)(VoiceEvent::Delta {
+            delta: &delta,
+            has_valid_data,
+        });
         if let (SyncState::Ready, Some((kind, nickname, reason))) =
             (state.snapshot.sync_state, activity)
         {
@@ -247,6 +270,10 @@ impl VoiceStateStore {
         }
         Ok(Some(delta))
     }
+}
+
+fn has_valid_voice_data(snapshot: &VoiceSnapshot) -> bool {
+    snapshot.sync_state == SyncState::Ready && !snapshot.members.is_empty()
 }
 
 fn update(current: &mut ChannelMember, next: ChannelMember, delta: &mut VoiceDeltaEvent) -> bool {

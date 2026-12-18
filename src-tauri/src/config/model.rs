@@ -28,12 +28,22 @@ pub struct DataSourceConfig {
     pub ts3_bridge_port: u16,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DataSourceMode {
     Auto,
     Ts6,
     Ts3,
+}
+
+impl From<DataSourceMode> for crate::domain::DataSourceMode {
+    fn from(mode: DataSourceMode) -> Self {
+        match mode {
+            DataSourceMode::Auto => Self::Auto,
+            DataSourceMode::Ts6 => Self::Ts6,
+            DataSourceMode::Ts3 => Self::Ts3,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
@@ -221,5 +231,27 @@ impl AppConfig {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DataSourceMode;
+    use crate::domain::DataSourceMode as DomainDataSourceMode;
+
+    #[test]
+    fn data_source_mode_converts_to_domain_mode() {
+        assert_eq!(
+            DomainDataSourceMode::from(DataSourceMode::Auto),
+            DomainDataSourceMode::Auto
+        );
+        assert_eq!(
+            DomainDataSourceMode::from(DataSourceMode::Ts6),
+            DomainDataSourceMode::Ts6
+        );
+        assert_eq!(
+            DomainDataSourceMode::from(DataSourceMode::Ts3),
+            DomainDataSourceMode::Ts3
+        );
     }
 }

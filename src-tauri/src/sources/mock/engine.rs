@@ -526,8 +526,14 @@ impl MockEngine {
     }
 
     fn stop_inner(&self, now: u64) -> Result<MockRuntimeState, MockError> {
+        let was_active = {
+            let inner = self.lock_inner()?;
+            inner.enabled || inner.task.is_some()
+        };
         self.stop_active_task()?;
-        invalidate_mock_session(&self.store, now)?;
+        if was_active {
+            invalidate_mock_session(&self.store, now)?;
+        }
         let mut inner = self.lock_inner()?;
         inner.enabled = false;
         inner.active_preset = None;
@@ -788,6 +794,18 @@ impl MockEngine {
     }
 }
 
+impl Drop for MockEngine {
+    fn drop(&mut self) {
+        let task = match self.inner.get_mut() {
+            Ok(inner) => inner.task.take(),
+            Err(poisoned) => poisoned.into_inner().task.take(),
+        };
+        if let Some(task) = task {
+            task.cancel_and_join();
+        }
+    }
+}
+
 pub fn run_script_deterministically(
     script_id: MockScriptId,
     base_ts_ms: u64,
@@ -796,8 +814,8 @@ pub fn run_script_deterministically(
     let sink = Arc::clone(&events);
     let store = VoiceStateStore::new(move |event| {
         let recorded = match event {
-            VoiceEvent::Snapshot(snapshot) => TraceEvent::Snapshot(snapshot.clone()),
-            VoiceEvent::Delta(delta) => TraceEvent::Delta(delta.clone()),
+            VoiceEvent::Snapshot { snapshot, .. } => TraceEvent::Snapshot(snapshot.clone()),
+            VoiceEvent::Delta { delta, .. } => TraceEvent::Delta(delta.clone()),
             VoiceEvent::Activity(activity) => TraceEvent::Activity(activity.clone()),
             VoiceEvent::SourceStatus(status) => TraceEvent::Status(status.clone()),
         };

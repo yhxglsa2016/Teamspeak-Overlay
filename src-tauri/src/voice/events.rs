@@ -12,8 +12,8 @@ pub const SOURCE_STATUS_EVENT: &str = "source://status";
 pub fn emit(app: &AppHandle, event: VoiceEvent<'_>) {
     let overlay = EventTarget::webview_window(OVERLAY_VOICE);
     let result = match event {
-        VoiceEvent::Snapshot(snapshot) => app.emit_to(overlay, SNAPSHOT_EVENT, snapshot),
-        VoiceEvent::Delta(delta) => app.emit_to(overlay, DELTA_EVENT, delta),
+        VoiceEvent::Snapshot { snapshot, .. } => app.emit_to(overlay, SNAPSHOT_EVENT, snapshot),
+        VoiceEvent::Delta { delta, .. } => app.emit_to(overlay, DELTA_EVENT, delta),
         VoiceEvent::Activity(activity) => app.emit_to(overlay, ACTIVITY_EVENT, activity),
         VoiceEvent::SourceStatus(status) => app.emit_to(
             EventTarget::webview_window(MAIN),

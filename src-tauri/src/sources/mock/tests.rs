@@ -1,6 +1,6 @@
 use std::{
     collections::HashSet,
-    sync::{Arc, Mutex},
+    sync::{mpsc, Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -30,8 +30,8 @@ fn recorded_store() -> (Arc<VoiceStateStore>, Arc<Mutex<Vec<RecordedEvent>>>) {
     let sink = Arc::clone(&events);
     let store = VoiceStateStore::new(move |event| {
         let recorded = match event {
-            VoiceEvent::Snapshot(snapshot) => RecordedEvent::Snapshot(snapshot.clone()),
-            VoiceEvent::Delta(delta) => RecordedEvent::Delta(delta.clone()),
+            VoiceEvent::Snapshot { snapshot, .. } => RecordedEvent::Snapshot(snapshot.clone()),
+            VoiceEvent::Delta { delta, .. } => RecordedEvent::Delta(delta.clone()),
             VoiceEvent::Activity(activity) => RecordedEvent::Activity(activity.clone()),
             VoiceEvent::SourceStatus(status) => RecordedEvent::Status(status.clone()),
         };
@@ -917,4 +917,202 @@ fn wire_contract_uses_camel_case_tags_and_ids() {
         assert_eq!(wire, expected);
         assert_eq!(serde_json::from_value::<MockAction>(wire).unwrap(), action);
     }
+}
+
+#[test]
+fn manual_mock_join_and_leave_with_inline_callback_never_deadlocks() {
+    let (done_tx, done_rx) = mpsc::channel();
+    thread::spawn(move || {
+        // Mirrors lib.rs main-thread inline publish callback behavior during trigger_mock_action.
+        let validity_history = Arc::new(Mutex::new((false, Vec::<bool>::new())));
+        let delta_flags = Arc::new(Mutex::new(Vec::<(VoiceDeltaKind, bool)>::new()));
+        let validity_sink = Arc::clone(&validity_history);
+        let delta_sink = Arc::clone(&delta_flags);
+
+        let store = Arc::new(VoiceStateStore::new(move |event| match event {
+            VoiceEvent::Snapshot { has_valid_data, .. } => {
+                let mut guard = validity_sink.lock().unwrap();
+                if guard.0 != has_valid_data {
+                    guard.0 = has_valid_data;
+                    guard.1.push(has_valid_data);
+                }
+            }
+            VoiceEvent::Delta {
+                delta,
+                has_valid_data,
+            } => {
+                delta_sink
+                    .lock()
+                    .unwrap()
+                    .push((delta.kind, has_valid_data));
+                let mut guard = validity_sink.lock().unwrap();
+                if guard.0 != has_valid_data {
+                    guard.0 = has_valid_data;
+                    guard.1.push(has_valid_data);
+                }
+            }
+            VoiceEvent::Activity(_) | VoiceEvent::SourceStatus(_) => {}
+        }));
+
+        let engine = MockEngine::new(Arc::clone(&store));
+        engine.start_preset(MockPreset::Preset5).unwrap();
+
+        // Manual join (5 -> 6 members).
+        engine
+            .trigger_action(MockAction::MemberJoin {
+                member_id: Some("mock:1:9001".to_string()),
+                nickname: Some("TempGuest".to_string()),
+            })
+            .unwrap();
+
+        // Leave all 6 members one by one; the 6th leave transitions has_valid_data true -> false.
+        for _ in 0..6 {
+            engine
+                .trigger_action(MockAction::MemberLeave { member_id: None })
+                .unwrap();
+        }
+        assert!(store.snapshot().unwrap().members.is_empty());
+
+        // Rapid join / leave burst from empty Ready session.
+        for index in 0..4 {
+            let member_id = format!("mock:1:91{index}");
+            engine
+                .trigger_action(MockAction::MemberJoin {
+                    member_id: Some(member_id.clone()),
+                    nickname: Some(format!("Burst{index}")),
+                })
+                .unwrap();
+            engine
+                .trigger_action(MockAction::MemberLeave {
+                    member_id: Some(member_id),
+                })
+                .unwrap();
+        }
+
+        // Re-join once and stop.
+        engine
+            .trigger_action(MockAction::MemberJoin {
+                member_id: Some("mock:1:9200".to_string()),
+                nickname: Some("FinalGuest".to_string()),
+            })
+            .unwrap();
+        engine.stop().unwrap();
+
+        let transitions = validity_history.lock().unwrap().1.clone();
+        let deltas = delta_flags.lock().unwrap().clone();
+        let _ = done_tx.send((transitions, deltas));
+    });
+
+    let (transitions, deltas) = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("Mock 手动成员进出在同步内联发布回调下发生死锁或超时");
+    assert_eq!(
+        transitions,
+        vec![
+            true,  // Preset5 Ready (5 members)
+            false, // 6th MemberLeave (1 -> 0)
+            true, false, // Burst 0 join -> leave
+            true, false, // Burst 1 join -> leave
+            true, false, // Burst 2 join -> leave
+            true, false, // Burst 3 join -> leave
+            true,  // FinalGuest join (0 -> 1)
+            false, // stop() Invalidated
+        ]
+    );
+    assert_eq!(
+        deltas,
+        vec![
+            (VoiceDeltaKind::MemberJoined, true),
+            (VoiceDeltaKind::MemberLeft, true),
+            (VoiceDeltaKind::MemberLeft, true),
+            (VoiceDeltaKind::MemberLeft, true),
+            (VoiceDeltaKind::MemberLeft, true),
+            (VoiceDeltaKind::MemberLeft, true),
+            (VoiceDeltaKind::MemberLeft, false),
+            (VoiceDeltaKind::MemberJoined, true),
+            (VoiceDeltaKind::MemberLeft, false),
+            (VoiceDeltaKind::MemberJoined, true),
+            (VoiceDeltaKind::MemberLeft, false),
+            (VoiceDeltaKind::MemberJoined, true),
+            (VoiceDeltaKind::MemberLeft, false),
+            (VoiceDeltaKind::MemberJoined, true),
+            (VoiceDeltaKind::MemberLeft, false),
+            (VoiceDeltaKind::MemberJoined, true),
+        ]
+    );
+}
+
+#[test]
+fn stop_is_idempotent_and_non_blocking_when_called_repeatedly() {
+    let (store, events) = recorded_store();
+    let engine = MockEngine::new(Arc::clone(&store));
+
+    // Stopping a never-started engine multiple times is a safe no-op.
+    for _ in 0..2 {
+        let state = engine.stop().unwrap();
+        assert!(!state.enabled);
+        assert!(!state.script_running);
+        assert!(!state.random_running);
+    }
+    assert!(events.lock().unwrap().is_empty());
+
+    // Start a background script, then stop repeatedly.
+    engine.run_script(MockScriptId::S01RapidInterrupt).unwrap();
+    let started = Instant::now();
+    let first = engine.stop().unwrap();
+    assert!(!first.enabled);
+    assert!(!first.script_running);
+    let event_count_after_first = events.lock().unwrap().len();
+
+    let second = engine.stop().unwrap();
+    let third = engine.stop().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(second, first);
+    assert_eq!(third, first);
+    assert_eq!(events.lock().unwrap().len(), event_count_after_first);
+}
+
+#[test]
+fn dropping_mock_engine_wakes_and_joins_running_background_threads_promptly() {
+    // Case 1: running fixed script.
+    let (script_store, script_events) = recorded_store();
+    let script_engine = MockEngine::new(Arc::clone(&script_store));
+    let running = script_engine
+        .run_script(MockScriptId::S02FullTalkingPriority)
+        .unwrap();
+    assert!(running.script_running);
+
+    let drop_started = Instant::now();
+    drop(script_engine);
+    assert!(
+        drop_started.elapsed() < Duration::from_secs(1),
+        "Drop 运行中的剧本 MockEngine 应立即唤醒并 join 后台线程"
+    );
+    let count_after_drop = script_events.lock().unwrap().len();
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        script_events.lock().unwrap().len(),
+        count_after_drop,
+        "Drop 后不应再有孤儿剧本线程向 store 推送事件"
+    );
+
+    // Case 2: infinite random simulator loop.
+    let (random_store, random_events) = recorded_store();
+    let random_engine = MockEngine::new(Arc::clone(&random_store));
+    let random_state = random_engine.start_random(Some(99)).unwrap();
+    assert!(random_state.random_running);
+
+    let drop_started = Instant::now();
+    drop(random_engine);
+    assert!(
+        drop_started.elapsed() < Duration::from_secs(1),
+        "Drop 运行中的随机模拟 MockEngine 应立即唤醒并 join 后台线程"
+    );
+    let count_after_drop = random_events.lock().unwrap().len();
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        random_events.lock().unwrap().len(),
+        count_after_drop,
+        "Drop 后不应再有孤儿随机线程向 store 推送事件"
+    );
 }

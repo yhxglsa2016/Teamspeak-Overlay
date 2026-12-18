@@ -7,7 +7,7 @@ use tauri::{
     AppHandle, Manager, Wry,
 };
 
-use crate::{domain::DataSourceKind, instance, overlay::OverlayManager, sources::mock::MockEngine};
+use crate::{domain::DataSourceKind, instance, overlay::OverlayManager};
 
 pub const TRAY_ID: &str = "main-tray";
 pub const TRAY_MENU_TOGGLE_VISIBLE: &str = "tray-toggle-visible";
@@ -273,14 +273,7 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             }
         }
         TRAY_MENU_OPEN_SETTINGS => instance::activate_existing_main(app),
-        TRAY_MENU_QUIT => {
-            if let Some(engine) = app.try_state::<MockEngine>() {
-                if let Err(error) = engine.stop() {
-                    tracing::warn!(%error, "退出前停止 Mock 模拟失败");
-                }
-            }
-            app.exit(0);
-        }
+        TRAY_MENU_QUIT => crate::shutdown_app(app),
         _ => {}
     }
 }
