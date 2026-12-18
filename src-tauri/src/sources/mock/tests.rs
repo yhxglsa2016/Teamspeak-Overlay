@@ -1317,3 +1317,48 @@ fn dropping_mock_engine_wakes_and_joins_running_background_threads_promptly() {
         "Drop 后不应再有孤儿随机线程向 store 推送事件"
     );
 }
+
+#[test]
+fn p207_stale_task_generation_completion_is_ignored_on_switch_and_stop() {
+    let (store, _events) = recorded_store();
+    let (tx, rx) = mpsc::channel();
+    let engine = MockEngine::with_state_callback(Arc::clone(&store), move |state| {
+        let _ = tx.send(state);
+    });
+
+    // 启动第一个剧本任务，记录其 task_generation。
+    let first = engine.run_script(MockScriptId::S01RapidInterrupt).unwrap();
+    assert!(first.script_running);
+    let gen_first = engine.current_task_generation();
+
+    // 切换至随机任务，分配全新 task_generation。
+    let second = engine.start_random(Some(123)).unwrap();
+    assert!(second.random_running);
+    let gen_second = engine.current_task_generation();
+    assert!(gen_second > gen_first);
+
+    // 模拟旧剧本任务的过期自然结束回调迟到：不得清除当前运行中的随机任务，也不得发送过期通知。
+    engine.simulate_finish_task(gen_first, super::engine::TaskKind::Script);
+    assert!(engine.state().unwrap().random_running);
+    assert!(
+        rx.try_recv().is_err(),
+        "过期 task_generation 回调不得触发状态通知"
+    );
+
+    // 切换预设后，旧随机任务的过期完成回调同样必须被忽略。
+    let preset = engine.start_preset(MockPreset::Preset5).unwrap();
+    assert!(preset.enabled);
+    assert!(!preset.random_running);
+    let gen_preset = engine.current_task_generation();
+    assert!(gen_preset > gen_second);
+    engine.simulate_finish_task(gen_second, super::engine::TaskKind::Random);
+    assert!(rx.try_recv().is_err());
+
+    // 停止后再次重放任意旧代号回调同样被忽略。
+    let stopped = engine.stop().unwrap();
+    assert!(!stopped.enabled);
+    engine.simulate_finish_task(gen_first, super::engine::TaskKind::Script);
+    engine.simulate_finish_task(gen_second, super::engine::TaskKind::Random);
+    engine.simulate_finish_task(gen_preset, super::engine::TaskKind::Script);
+    assert!(rx.try_recv().is_err());
+}

@@ -279,7 +279,7 @@ fn apply_patch_preserves_latest_position_and_visibility_and_returns_merged_confi
         monitor_id: Some("secondary".into()),
     })?;
 
-    let merged = store.apply_patch(AppConfigPatch::from_wire(json!({
+    let (merged, rev1) = store.apply_patch(AppConfigPatch::from_wire(json!({
         "overlays": {
             "voice": {
                 "maxVisibleUsers": 12,
@@ -292,6 +292,7 @@ fn apply_patch_preserves_latest_position_and_visibility_and_returns_merged_confi
             }
         }
     }))?)?;
+    assert!(rev1 >= 3);
     assert!(!merged.overlays.voice.visible);
     assert_eq!(merged.overlays.voice.x, -1920);
     assert_eq!(merged.overlays.voice.y, -480);
@@ -309,7 +310,7 @@ fn apply_patch_preserves_latest_position_and_visibility_and_returns_merged_confi
     assert_eq!(store.get()?, merged);
     assert_eq!(ConfigStore::open_in(&directory.0)?.get()?, merged);
 
-    let merged = store.apply_patch(AppConfigPatch::from_wire(json!({
+    let (merged, rev2) = store.apply_patch(AppConfigPatch::from_wire(json!({
         "dataSource": {
             "mode": "ts3",
             "defaultPreferred": "ts3",
@@ -317,6 +318,7 @@ fn apply_patch_preserves_latest_position_and_visibility_and_returns_merged_confi
             "ts3BridgePort": 24000
         }
     }))?)?;
+    assert_eq!(rev2, rev1 + 1);
     assert_eq!(merged.data_source.mode, model::DataSourceMode::Ts3);
     assert_eq!(
         merged.data_source.default_preferred,

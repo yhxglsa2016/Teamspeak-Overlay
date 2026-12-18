@@ -192,7 +192,8 @@ export function ConnectionsPage({
             <div className="settings-row-text">
               <div className="settings-row-title">配对与授权</div>
               <div className="settings-row-desc">
-                清除本地 DPAPI 密钥并立即重新发起授权；授权成功后也可随时重新配对。
+                {ts6Details.repair.disabledReason ??
+                  "清除本地 DPAPI 密钥并立即重新发起授权；授权成功后也可随时重新配对。"}
               </div>
             </div>
             <button
@@ -203,6 +204,7 @@ export function ConnectionsPage({
                   : "settings-btn"
               }
               disabled={ts6Details.repair.disabled}
+              title={ts6Details.repair.disabledReason ?? undefined}
               onClick={onRepairTs6Pairing}
             >
               {ts6Details.repair.label}

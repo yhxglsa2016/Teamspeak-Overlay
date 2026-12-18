@@ -147,6 +147,7 @@ pub struct SourceArbiter {
     real_active_source: Option<DataSourceKind>,
     real_active_since_ms: Option<u64>,
     last_self_talk_ms: SelfTalkTracker,
+    last_evaluated_ms: u64,
 }
 
 impl SourceArbiter {
@@ -171,6 +172,7 @@ impl SourceArbiter {
             real_active_source: None,
             real_active_since_ms: None,
             last_self_talk_ms: SelfTalkTracker::default(),
+            last_evaluated_ms: 0,
         }
     }
 
@@ -226,6 +228,7 @@ impl SourceArbiter {
         self.real_active_source = None;
         self.real_active_since_ms = None;
         self.last_self_talk_ms.clear_all();
+        self.last_evaluated_ms = now_ms;
         Ok(())
     }
 
@@ -286,10 +289,33 @@ impl SourceArbiter {
     fn apply_update_in_place(&mut self, update: &SourceStatusUpdate) {
         match update {
             SourceStatusUpdate::Mode(mode) => self.mode = *mode,
-            SourceStatusUpdate::Ts6(status) => self.ts6 = status.clone(),
-            SourceStatusUpdate::Ts3(status) => self.ts3 = status.clone(),
+            SourceStatusUpdate::Ts6(status) => {
+                if !status.ready {
+                    self.last_self_talk_ms.clear(DataSourceKind::Ts6);
+                }
+                self.ts6 = status.clone();
+            }
+            SourceStatusUpdate::Ts3(status) => {
+                if !status.ready {
+                    self.last_self_talk_ms.clear(DataSourceKind::Ts3);
+                }
+                self.ts3 = status.clone();
+            }
             SourceStatusUpdate::MockEnabled(enabled) => self.mock_enabled = *enabled,
         }
+    }
+
+    /// 在单次仲裁内原子更新数据源切换模式与默认优先源。
+    pub fn apply_data_source_config(
+        &mut self,
+        mode: DataSourceMode,
+        default_preferred: PreferredSource,
+        now_ms: u64,
+    ) -> Result<ArbiterOutcome, ArbiterError> {
+        self.ensure_initialized(now_ms)?;
+        self.mode = mode;
+        self.default_preferred = default_preferred;
+        self.reconcile(now_ms)
     }
 
     pub fn set_mode(
@@ -338,6 +364,46 @@ impl SourceArbiter {
     pub fn arbitrate(&mut self, now_ms: u64) -> Result<ArbiterOutcome, ArbiterError> {
         self.ensure_initialized(now_ms)?;
         self.reconcile(now_ms)
+    }
+
+    /// 计算下一次仅因时间推进就需要重新仲裁的精确时间戳（毫秒）。
+    ///
+    /// 仅在自动模式、未被 Mock 接管且 TS6/TS3 同时就绪时返回下一次会改变活动源的
+    /// 到期时刻（涵盖 `10_000ms` 保持期与含边界的 `30_000ms` 自身发言窗口）。
+    pub fn next_recompute_deadline_ms(&self) -> Option<u64> {
+        if self.mock_enabled
+            || self.mode != DataSourceMode::Auto
+            || !self.ts6.ready
+            || !self.ts3.ready
+        {
+            return None;
+        }
+        let mut candidates = Vec::with_capacity(3);
+        if let Some(last) = self.last_self_talk_ms.last(DataSourceKind::Ts6) {
+            let expiry = last.saturating_add(SELF_TALK_WINDOW_MS).saturating_add(1);
+            if expiry > self.last_evaluated_ms {
+                candidates.push(expiry);
+            }
+        }
+        if let Some(last) = self.last_self_talk_ms.last(DataSourceKind::Ts3) {
+            let expiry = last.saturating_add(SELF_TALK_WINDOW_MS).saturating_add(1);
+            if expiry > self.last_evaluated_ms {
+                candidates.push(expiry);
+            }
+        }
+        if let (Some(active), Some(since)) = (self.real_active_source, self.real_active_since_ms) {
+            if is_real_source(active) && self.is_ready(active) {
+                let expiry = since.saturating_add(ACTIVE_SOURCE_HOLD_MS);
+                if expiry > self.last_evaluated_ms {
+                    candidates.push(expiry);
+                }
+            }
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        candidates
+            .into_iter()
+            .find(|&deadline| self.decide_both_ready(deadline) != self.active_source)
     }
 
     fn decide_active(&self, now_ms: u64) -> DataSourceKind {
@@ -407,6 +473,7 @@ impl SourceArbiter {
     }
 
     fn reconcile(&mut self, now_ms: u64) -> Result<ArbiterOutcome, ArbiterError> {
+        self.last_evaluated_ms = now_ms;
         let decision = self.decide_active(now_ms);
         if decision != self.active_source {
             let previous = self.active_source;
@@ -491,6 +558,7 @@ impl SourceArbiter {
         self.session_ready = stored.sync_state == SyncState::Ready;
         if self.session_ready && is_real_source(input.source) && snapshot_self_talking(&stored) {
             self.last_self_talk_ms.record(input.source, now_ms);
+            self.last_evaluated_ms = self.last_evaluated_ms.max(now_ms);
         }
         let mut outcome = ArbiterOutcome::empty(self.active_source, self.session_id);
         outcome.input_accepted = true;
@@ -563,6 +631,7 @@ impl SourceArbiter {
         if let Some(status) = self_talk {
             if is_real_source(input.source) && is_actual_talk(status) {
                 self.last_self_talk_ms.record(input.source, now_ms);
+                self.last_evaluated_ms = self.last_evaluated_ms.max(now_ms);
             }
         }
         let mut outcome = ArbiterOutcome::empty(self.active_source, self.session_id);
@@ -2302,5 +2371,64 @@ mod tests {
         assert!(!during_sync.input_accepted);
         assert!(h.snapshot().members.is_empty());
         assert_eq!(h.snapshot().sync_state, SyncState::Syncing);
+    }
+
+    #[test]
+    fn p107_disconnect_ready_false_clears_last_self_talk_and_deadline_matches_boundaries() {
+        let mut h = Harness::new(DataSourceMode::Auto, PreferredSource::Ts3);
+        let ts3 = Ts3Status {
+            server_listening: true,
+            plugin_connected: true,
+            plugin_authenticated: true,
+            in_server: true,
+            ready: true,
+            plugin_version: Some("1.0.0".into()),
+            last_error: None,
+        };
+        h.arbiter.update_ts3_status(ts3, 1_000).unwrap();
+        h.arbiter.update_ts6_status(ts6_ready(), 1_000).unwrap();
+        assert_eq!(h.arbiter.active_source(), DataSourceKind::Ts3);
+        assert_eq!(h.arbiter.next_recompute_deadline_ms(), None);
+
+        // TS6 自身发言抢占后，下一次到期时刻为 2_000 + 30_000 + 1 = 32_001ms。
+        let outcome = h
+            .arbiter
+            .report_self_talk(DataSourceKind::Ts6, TalkStatus::Talking, 2_000)
+            .unwrap();
+        assert!(outcome.input_accepted);
+        assert_eq!(h.arbiter.active_source(), DataSourceKind::Ts6);
+        assert_eq!(h.arbiter.next_recompute_deadline_ms(), Some(32_001));
+
+        // TS6 普通断线（ready = false）立即清空 last_self_talk_ms。
+        h.arbiter
+            .update_ts6_status(
+                Ts6Status {
+                    auth_state: Ts6AuthState::Disconnected,
+                    in_server: false,
+                    ready: false,
+                    last_error: None,
+                },
+                3_000,
+            )
+            .unwrap();
+        assert_eq!(h.arbiter.active_source(), DataSourceKind::Ts3);
+        assert_eq!(h.arbiter.next_recompute_deadline_ms(), None);
+
+        // 短时间重连（仍在原 30s 内），旧发言历史已被清空，不应抢占 TS3。
+        h.arbiter.update_ts6_status(ts6_ready(), 4_000).unwrap();
+        assert_eq!(h.arbiter.active_source(), DataSourceKind::Ts3);
+        assert_eq!(h.arbiter.next_recompute_deadline_ms(), None);
+
+        // 修改 default_preferred 为 TS6：保持期截止 3_000 + 10_000 = 13_000ms。
+        h.arbiter
+            .set_default_preferred(PreferredSource::Ts6, 5_000)
+            .unwrap();
+        assert_eq!(h.arbiter.active_source(), DataSourceKind::Ts3);
+        assert_eq!(h.arbiter.next_recompute_deadline_ms(), Some(13_000));
+        h.arbiter.arbitrate(12_999).unwrap();
+        assert_eq!(h.arbiter.active_source(), DataSourceKind::Ts3);
+        h.arbiter.arbitrate(13_000).unwrap();
+        assert_eq!(h.arbiter.active_source(), DataSourceKind::Ts6);
+        assert_eq!(h.arbiter.next_recompute_deadline_ms(), None);
     }
 }

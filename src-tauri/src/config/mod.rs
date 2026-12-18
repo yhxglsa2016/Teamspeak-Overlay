@@ -42,9 +42,14 @@ pub enum ConfigError {
     },
 }
 
+struct ConfigStateInner {
+    config: AppConfig,
+    revision: u64,
+}
+
 pub struct ConfigStore {
     path: PathBuf,
-    current: Mutex<AppConfig>,
+    current: Mutex<ConfigStateInner>,
 }
 
 impl ConfigStore {
@@ -93,48 +98,56 @@ impl ConfigStore {
         };
         Ok(Self {
             path,
-            current: Mutex::new(config),
+            current: Mutex::new(ConfigStateInner {
+                config,
+                revision: 0,
+            }),
         })
     }
 
     pub fn get(&self) -> Result<AppConfig, ConfigError> {
-        Ok(self.lock()?.clone())
+        Ok(self.lock()?.config.clone())
     }
 
-    pub fn update(&self, config: AppConfig) -> Result<(), ConfigError> {
+    /// 完整替换并原子写盘；写盘成功后持锁递增单调版本号并返回 `(AppConfig, revision)`。
+    pub fn update(&self, config: AppConfig) -> Result<(AppConfig, u64), ConfigError> {
         let mut current = self.lock()?;
-        self.commit(&mut current, config)
+        let revision = self.commit(&mut current, config.clone())?;
+        Ok((config, revision))
     }
 
-    /// 在配置互斥锁内基于最新已提交状态合并字段补丁并原子写盘，返回合并后的完整配置。
-    pub fn apply_patch(&self, patch: AppConfigPatch) -> Result<AppConfig, ConfigError> {
+    /// 在配置互斥锁内基于最新已提交状态合并字段补丁并原子写盘，返回 `(合并后配置, revision)`。
+    pub fn apply_patch(&self, patch: AppConfigPatch) -> Result<(AppConfig, u64), ConfigError> {
         let mut current = self.lock()?;
-        let mut next = current.clone();
+        let mut next = current.config.clone();
         patch.apply_to(&mut next);
-        self.commit(&mut current, next.clone())?;
-        Ok(next)
+        let revision = self.commit(&mut current, next.clone())?;
+        Ok((next, revision))
     }
 
     pub fn save_voice_position(&self, position: VoiceOverlayPosition) -> Result<(), ConfigError> {
         let mut current = self.lock()?;
-        let mut next = current.clone();
+        let mut next = current.config.clone();
         next.overlays.voice.x = position.x;
         next.overlays.voice.y = position.y;
         next.overlays.voice.monitor_id = position.monitor_id;
-        self.commit(&mut current, next)
+        let _ = self.commit(&mut current, next)?;
+        Ok(())
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, AppConfig>, ConfigError> {
+    fn lock(&self) -> Result<MutexGuard<'_, ConfigStateInner>, ConfigError> {
         self.current
             .lock()
             .map_err(|_| ConfigError::StoreUnavailable)
     }
 
-    fn commit(&self, current: &mut AppConfig, next: AppConfig) -> Result<(), ConfigError> {
+    fn commit(&self, current: &mut ConfigStateInner, next: AppConfig) -> Result<u64, ConfigError> {
         next.validate()?;
         write_atomic(&self.path, &next)?;
-        *current = next;
-        Ok(())
+        let revision = current.revision.saturating_add(1);
+        current.config = next;
+        current.revision = revision;
+        Ok(revision)
     }
 }
 

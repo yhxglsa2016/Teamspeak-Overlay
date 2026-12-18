@@ -22,7 +22,7 @@ use thiserror::Error;
 use window_auth::{MAIN, OVERLAY_VOICE};
 
 use crate::sources::{
-    coordinator::SourceCoordinator,
+    coordinator::{ArbiterDeadlineTimer, SourceCoordinator},
     status::PreferredSource,
     ts6::{auth::Ts6AuthConfig, runtime::Ts6Runtime},
 };
@@ -30,10 +30,22 @@ use crate::sources::{
 #[derive(Default)]
 struct ShutdownState(AtomicBool);
 
+#[cfg(test)]
 pub(crate) async fn stop_background_services(
     runtime: Option<&Ts6Runtime>,
     mock_engine: Option<&sources::mock::MockEngine>,
 ) {
+    stop_all_background_services(runtime, mock_engine, None).await;
+}
+
+pub(crate) async fn stop_all_background_services(
+    runtime: Option<&Ts6Runtime>,
+    mock_engine: Option<&sources::mock::MockEngine>,
+    arbiter_timer: Option<&ArbiterDeadlineTimer>,
+) {
+    if let Some(timer) = arbiter_timer {
+        timer.shutdown().await;
+    }
     if let Some(runtime) = runtime {
         runtime.shutdown().await;
     }
@@ -56,7 +68,13 @@ pub(crate) fn shutdown_app(app: &AppHandle) {
     let runtime_state = app.try_state::<Option<Arc<Ts6Runtime>>>();
     let runtime = runtime_state.as_deref().and_then(Option::as_deref);
     let mock_state = app.try_state::<sources::mock::MockEngine>();
-    tauri::async_runtime::block_on(stop_background_services(runtime, mock_state.as_deref()));
+    let timer_state = app.try_state::<Option<ArbiterDeadlineTimer>>();
+    let timer = timer_state.as_deref().and_then(Option::as_ref);
+    tauri::async_runtime::block_on(stop_all_background_services(
+        runtime,
+        mock_state.as_deref(),
+        timer,
+    ));
     app.exit(0);
 }
 
@@ -86,6 +104,7 @@ pub fn run() -> Result<(), StartupError> {
                 }
             };
             app.manage(config);
+            app.manage(commands::config::ConfigSyncCoordinator::new());
 
             let initial_source_mode: domain::DataSourceMode =
                 initial_config.data_source.mode.into();
@@ -135,6 +154,20 @@ pub fn run() -> Result<(), StartupError> {
             }
             app.manage(Arc::clone(&coordinator));
             app.manage(Arc::clone(&voice_store));
+
+            let arbiter_timer: Option<ArbiterDeadlineTimer> = {
+                let async_handle = tauri::async_runtime::handle();
+                let tokio_handle = async_handle.inner().clone();
+                let _entered = tokio_handle.enter();
+                match coordinator.spawn_deadline_timer() {
+                    Ok(timer) => Some(timer),
+                    Err(error) => {
+                        tracing::warn!(%error, "启动多源仲裁到期重算计时器失败");
+                        None
+                    }
+                }
+            };
+            app.manage(arbiter_timer);
 
             let ts6_runtime: Option<Arc<Ts6Runtime>> =
                 match crate::security::Ts6ApiKeyStore::open_app_data() {

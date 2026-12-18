@@ -9,29 +9,30 @@
 
 use std::{
     sync::{
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use thiserror::Error;
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
 
 use crate::{
-    domain::{DataSourceKind, DecimalId, Ts6AuthState, Ts6Status},
+    domain::{DataSourceKind, DecimalId, SyncState, TalkStatus, Ts6AuthState, Ts6Status},
     security::Ts6ApiKeyStore,
     sources::{
         arbiter::{SessionResetTrigger, SourceResyncRequest},
         coordinator::SourceCoordinator,
+        status::is_actual_talk,
     },
 };
 
 use super::{
-    auth::{AuthStatus, Ts6AuthClient, Ts6AuthConfig, Ts6AuthEvent, Ts6Frame},
+    auth::{AuthError, AuthStatus, Ts6AuthClient, Ts6AuthConfig, Ts6AuthEvent, Ts6Frame},
     session::{SessionOutput, Ts6Session},
 };
 
@@ -46,18 +47,40 @@ pub enum Ts6RuntimeError {
     InvalidPort,
     #[error("TS6 运行时适配器已停止")]
     Unavailable,
+    #[error("正在等待 TS6 客户端授权确认，请先在 TS6 弹窗中处理当前请求")]
+    AwaitingApproval,
+    #[error("正在执行重新配对，请勿重复操作")]
+    RepairInProgress,
+    #[error("清除本地 TS6 授权密钥失败，未发起重新配对")]
+    KeyClearFailed,
+    #[error("切换 TS6 端口失败：{0}")]
+    PortSwitchFailed(String),
 }
 
 enum RuntimeCommand {
-    Repair,
-    SetPort(u16),
+    Repair {
+        reply: oneshot::Sender<Result<(), Ts6RuntimeError>>,
+    },
+    SetPort {
+        port: u16,
+        reply: oneshot::Sender<Result<(), Ts6RuntimeError>>,
+    },
     Resync(SourceResyncRequest),
     Stop,
 }
 
+struct RepairFlightGuard<'a>(&'a AtomicBool);
+
+impl Drop for RepairFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub struct Ts6Runtime {
     commands: mpsc::UnboundedSender<RuntimeCommand>,
-    port: AtomicU16,
+    applied_port: Arc<AtomicU16>,
+    repair_in_flight: AtomicBool,
     join: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -75,43 +98,67 @@ impl Ts6Runtime {
             tokio::runtime::Handle::try_current().map_err(|_| Ts6RuntimeError::NoRuntime)?;
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let resync_tx = command_tx.clone();
-        coordinator.set_resync_handler(move |request| {
+        coordinator.add_resync_handler(move |request| {
             if request.source == DataSourceKind::Ts6 {
                 let _ = resync_tx.send(RuntimeCommand::Resync(request));
             }
         });
-        let initial_port = config.port;
-        let task = handle.spawn(run_supervisor(coordinator, config, key_store, command_rx));
+        let applied_port = Arc::new(AtomicU16::new(config.port));
+        let task = handle.spawn(run_supervisor(
+            coordinator,
+            config,
+            key_store,
+            Arc::clone(&applied_port),
+            command_rx,
+        ));
         Ok(Self {
             commands: command_tx,
-            port: AtomicU16::new(initial_port),
+            applied_port,
+            repair_in_flight: AtomicBool::new(false),
             join: Mutex::new(Some(task)),
         })
     }
 
+    /// 返回后台适配器最近一次已实际生效的 Remote Apps 端口。
     pub fn port(&self) -> u16 {
-        self.port.load(Ordering::Acquire)
+        self.applied_port.load(Ordering::Acquire)
     }
 
-    /// 主动重新配对：清除本地 DPAPI 密钥并以空密钥立即重连。
-    pub fn repair(&self) -> Result<(), Ts6RuntimeError> {
+    /// 主动重新配对：等待后端关闭旧连接并清除本地 DPAPI 密钥后，以空密钥立即重连。
+    ///
+    /// 若当前处于 `AwaitingApproval` 等待授权态或已有配对正在进行，将直接拒绝重复请求；
+    /// 若本地密钥清除失败，返回明确中文错误且不会假装已清钥继续重连。
+    pub async fn repair(&self) -> Result<(), Ts6RuntimeError> {
+        if self
+            .repair_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(Ts6RuntimeError::RepairInProgress);
+        }
+        let _guard = RepairFlightGuard(&self.repair_in_flight);
+        let (reply_tx, reply_rx) = oneshot::channel();
         self.commands
-            .send(RuntimeCommand::Repair)
-            .map_err(|_| Ts6RuntimeError::Unavailable)
+            .send(RuntimeCommand::Repair { reply: reply_tx })
+            .map_err(|_| Ts6RuntimeError::Unavailable)?;
+        reply_rx.await.map_err(|_| Ts6RuntimeError::Unavailable)?
     }
 
-    /// 运行中切换 Remote Apps 端口：停止旧认证连接并连接到新端口。
-    pub fn set_port(&self, port: u16) -> Result<(), Ts6RuntimeError> {
+    /// 运行中切换 Remote Apps 端口：等待后台任务完成端口应用后再更新已生效端口。
+    ///
+    /// 若运行时已停止或通道已关闭，明确返回 [`Ts6RuntimeError::Unavailable`]，绝不静默成功。
+    pub async fn set_port(&self, port: u16) -> Result<(), Ts6RuntimeError> {
         if port == 0 {
             return Err(Ts6RuntimeError::InvalidPort);
         }
-        let previous = self.port.swap(port, Ordering::AcqRel);
-        if previous == port {
-            return Ok(());
-        }
+        let (reply_tx, reply_rx) = oneshot::channel();
         self.commands
-            .send(RuntimeCommand::SetPort(port))
-            .map_err(|_| Ts6RuntimeError::Unavailable)
+            .send(RuntimeCommand::SetPort {
+                port,
+                reply: reply_tx,
+            })
+            .map_err(|_| Ts6RuntimeError::Unavailable)?;
+        reply_rx.await.map_err(|_| Ts6RuntimeError::Unavailable)?
     }
 
     /// 优雅停止认证与协议任务，带总体有界超时保护，绝不永久阻塞调用线程。
@@ -147,13 +194,6 @@ impl Drop for Ts6Runtime {
     }
 }
 
-fn unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 fn is_post_auth_state(state: Ts6AuthState) -> bool {
     matches!(
         state,
@@ -168,10 +208,38 @@ fn is_terminal_auth_state(state: Ts6AuthState) -> bool {
     )
 }
 
+fn detect_self_talk_in_outputs(outputs: &[SessionOutput]) -> Option<TalkStatus> {
+    let mut detected = None;
+    for output in outputs {
+        match output {
+            SessionOutput::Reset(view) | SessionOutput::Snapshot(view) => {
+                if view.sync_state == SyncState::Ready {
+                    if let Some(member) = view
+                        .members
+                        .iter()
+                        .find(|member| member.is_self && is_actual_talk(member.talk_status))
+                    {
+                        detected = Some(member.talk_status);
+                    }
+                }
+            }
+            SessionOutput::MemberJoined { member, .. }
+            | SessionOutput::MemberUpdated { member, .. } => {
+                if member.is_self && is_actual_talk(member.talk_status) {
+                    detected = Some(member.talk_status);
+                }
+            }
+            SessionOutput::MemberLeft { .. } => {}
+        }
+    }
+    detected
+}
+
 struct Driver {
     coordinator: Arc<SourceCoordinator>,
     key_store: Ts6ApiKeyStore,
     config: Ts6AuthConfig,
+    applied_port: Arc<AtomicU16>,
     session: Ts6Session,
     client: Option<Ts6AuthClient>,
     events_open: bool,
@@ -188,11 +256,13 @@ impl Driver {
         coordinator: Arc<SourceCoordinator>,
         config: Ts6AuthConfig,
         key_store: Ts6ApiKeyStore,
+        applied_port: Arc<AtomicU16>,
     ) -> Self {
         Self {
             coordinator,
             key_store,
             config,
+            applied_port,
             session: Ts6Session::new(),
             client: None,
             events_open: false,
@@ -205,28 +275,49 @@ impl Driver {
         }
     }
 
+    fn now_ms(&self) -> u64 {
+        self.coordinator.current_time_ms()
+    }
+
     fn start_client(&mut self) {
+        let _ = self.start_client_with_initial_status(Ts6AuthState::Disconnected, None);
+    }
+
+    fn start_client_with_initial_status(
+        &mut self,
+        initial_state: Ts6AuthState,
+        initial_error: Option<String>,
+    ) -> Result<(), Ts6RuntimeError> {
         self.client = None;
         self.events_open = false;
         self.auth_rx = None;
         self.active_gen = None;
         self.min_accepted_gen = 0;
-        match Ts6AuthClient::spawn(self.config.clone(), self.key_store.clone()) {
+        let result = match Ts6AuthClient::spawn_with_initial_status(
+            self.config.clone(),
+            self.key_store.clone(),
+            initial_state,
+            initial_error,
+        ) {
             Ok(client) => {
                 self.auth_state = client.status();
                 self.auth_rx = Some(client.subscribe_status());
                 self.events_open = true;
                 self.client = Some(client);
+                Ok(())
             }
             Err(error) => {
+                let message = error.to_string();
                 self.auth_state = AuthStatus {
                     connection_gen: 0,
                     state: Ts6AuthState::Disconnected,
-                    last_error: Some(format!("启动 TS6 适配器失败：{error}")),
+                    last_error: Some(format!("启动 TS6 适配器失败：{message}")),
                 };
+                Err(Ts6RuntimeError::PortSwitchFailed(message))
             }
-        }
+        };
         self.publish_status();
+        result
     }
 
     fn publish_status(&mut self) {
@@ -430,11 +521,30 @@ impl Driver {
             return;
         }
 
-        let now = unix_ms();
+        let now = self.now_ms();
         let before_ready = self.session.is_ready();
         let before_connection = self.session.current_connection_id();
         let before_channel = self.session.current_channel_id();
         let outputs = self.session.handle_json(now, &frame.payload);
+
+        if self.session.is_protocol_incompatible() {
+            if let Some(client) = &self.client {
+                let _ = client.mark_incompatible_for(frame.connection_gen);
+            }
+            self.min_accepted_gen = self
+                .min_accepted_gen
+                .max(frame.connection_gen.saturating_add(1));
+            self.active_gen = None;
+            self.reset_session_state();
+            self.auth_state = AuthStatus {
+                connection_gen: frame.connection_gen,
+                state: Ts6AuthState::Incompatible,
+                last_error: Some("TS6 协议响应结构不兼容（分类码：PROTOCOL_INCOMPATIBLE）".into()),
+            };
+            self.publish_status();
+            return;
+        }
+
         let after_connection = self.session.current_connection_id();
         let after_channel = self.session.current_channel_id();
         let had_reset = outputs
@@ -462,6 +572,18 @@ impl Driver {
 
         self.advance_auth_sync();
         self.publish_status();
+
+        // 即使 TS6 当前不是活动数据源（无活动仲裁 session_id），自身真实发言也必须立即上报以触发仲裁抢占。
+        if self.session.is_ready() {
+            if let Some(talk_status) = detect_self_talk_in_outputs(&outputs) {
+                if let Err(error) =
+                    self.coordinator
+                        .report_self_talk_status(DataSourceKind::Ts6, talk_status, now)
+                {
+                    tracing::warn!(%error, "上报 TS6 自身发言状态失败");
+                }
+            }
+        }
 
         let session_id = self.arbiter_session_id;
         for output in outputs {
@@ -525,7 +647,7 @@ impl Driver {
         {
             return;
         }
-        let now = unix_ms();
+        let now = self.now_ms();
         let snapshot = self.session.view(now).into_snapshot(request.session_id, 0);
         if let Err(error) = self
             .coordinator
@@ -536,45 +658,96 @@ impl Driver {
     }
 
     fn reset_session_state(&mut self) {
-        let now = unix_ms();
+        let now = self.now_ms();
         let _ = self.session.disconnect(now);
         self.arbiter_session_id = None;
     }
 
-    fn handle_repair(&mut self) {
-        self.reset_session_state();
-        self.active_gen = None;
-        self.auth_state = AuthStatus::default();
-        match &self.client {
-            Some(client) => match client.repair_with_barrier() {
-                Ok(barrier) => {
-                    self.min_accepted_gen = self.min_accepted_gen.max(barrier.saturating_add(1));
-                    self.publish_status();
-                    self.drain_stale_events();
+    async fn handle_repair(&mut self) -> Result<(), Ts6RuntimeError> {
+        let client_awaiting = self
+            .client
+            .as_ref()
+            .is_some_and(|client| client.status().state == Ts6AuthState::AwaitingApproval);
+        if self.auth_state.state == Ts6AuthState::AwaitingApproval || client_awaiting {
+            return Err(Ts6RuntimeError::AwaitingApproval);
+        }
+        let Some(client) = &self.client else {
+            return Err(Ts6RuntimeError::Unavailable);
+        };
+        match client.repair_with_barrier().await {
+            Ok(barrier) => {
+                self.reset_session_state();
+                self.active_gen = None;
+                self.auth_state = AuthStatus::default();
+                self.min_accepted_gen = self.min_accepted_gen.max(barrier.saturating_add(1));
+                self.publish_status();
+                self.drain_stale_events();
+                Ok(())
+            }
+            Err(AuthError::AwaitingApproval) => Err(Ts6RuntimeError::AwaitingApproval),
+            Err(AuthError::RepairInProgress) => Err(Ts6RuntimeError::RepairInProgress),
+            Err(AuthError::KeyClearFailed) => {
+                tracing::warn!("清除本地 TS6 授权密钥失败，未继续发起重新配对");
+                self.reset_session_state();
+                self.active_gen = None;
+                if let Some(client) = &self.client {
+                    self.auth_state = client.status();
                 }
-                Err(error) => {
-                    tracing::warn!(%error, "发起 TS6 重新配对失败");
-                    self.auth_state.last_error = Some(format!("发起重新配对失败：{error}"));
-                    self.last_status = None;
-                    self.publish_status();
+                if self.auth_state.last_error.is_none() {
+                    self.auth_state.last_error = Some(
+                        "清除本地 TS6 授权密钥失败，未发起重新配对（分类码：KEY_CLEAR_FAILED）"
+                            .into(),
+                    );
                 }
-            },
-            None => {
-                self.auth_state.last_error = Some("TS6 适配器尚未启动，无法重新配对".into());
                 self.last_status = None;
                 self.publish_status();
+                Err(Ts6RuntimeError::KeyClearFailed)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "发起 TS6 重新配对失败");
+                Err(Ts6RuntimeError::Unavailable)
             }
         }
     }
 
-    async fn handle_set_port(&mut self, port: u16) {
+    async fn handle_set_port(&mut self, port: u16) -> Result<(), Ts6RuntimeError> {
+        if port == 0 {
+            return Err(Ts6RuntimeError::InvalidPort);
+        }
+        if self.config.port == port && self.client.is_some() {
+            self.applied_port.store(port, Ordering::Release);
+            return Ok(());
+        }
+        let client_status = self.client.as_ref().map(Ts6AuthClient::status);
+        let was_rejected = self.auth_state.state == Ts6AuthState::Rejected
+            || client_status
+                .as_ref()
+                .is_some_and(|status| status.state == Ts6AuthState::Rejected);
+        let preserved_error = if was_rejected {
+            self.auth_state
+                .last_error
+                .clone()
+                .or_else(|| client_status.and_then(|status| status.last_error))
+        } else {
+            None
+        };
+
         self.stop_client().await;
         self.config.port = port;
         self.reset_session_state();
-        self.auth_state = AuthStatus::default();
         self.min_accepted_gen = 0;
-        self.publish_status();
-        self.start_client();
+
+        let result = if was_rejected {
+            self.start_client_with_initial_status(Ts6AuthState::Rejected, preserved_error)
+        } else {
+            self.auth_state = AuthStatus::default();
+            self.publish_status();
+            self.start_client_with_initial_status(Ts6AuthState::Disconnected, None)
+        };
+        if result.is_ok() {
+            self.applied_port.store(port, Ordering::Release);
+        }
+        result
     }
 
     async fn stop_client(&mut self) {
@@ -597,9 +770,10 @@ async fn run_supervisor(
     coordinator: Arc<SourceCoordinator>,
     config: Ts6AuthConfig,
     key_store: Ts6ApiKeyStore,
+    applied_port: Arc<AtomicU16>,
     mut command_rx: mpsc::UnboundedReceiver<RuntimeCommand>,
 ) {
-    let mut driver = Driver::new(coordinator, config, key_store);
+    let mut driver = Driver::new(coordinator, config, key_store, applied_port);
     driver.start_client();
 
     loop {
@@ -628,9 +802,13 @@ async fn run_supervisor(
                 driver.publish_status();
                 break;
             }
-            Wake::Command(Some(RuntimeCommand::Repair)) => driver.handle_repair(),
-            Wake::Command(Some(RuntimeCommand::SetPort(port))) => {
-                driver.handle_set_port(port).await;
+            Wake::Command(Some(RuntimeCommand::Repair { reply })) => {
+                let result = driver.handle_repair().await;
+                let _ = reply.send(result);
+            }
+            Wake::Command(Some(RuntimeCommand::SetPort { port, reply })) => {
+                let result = driver.handle_set_port(port).await;
+                let _ = reply.send(result);
             }
             Wake::Command(Some(RuntimeCommand::Resync(request))) => {
                 driver.handle_resync(request);
@@ -1232,7 +1410,7 @@ mod tests {
             DataSourceKind::None
         );
 
-        runtime.repair().unwrap();
+        runtime.repair().await.unwrap();
         let (second_index, second_request) =
             tokio::time::timeout(Duration::from_secs(3), request_rx.recv())
                 .await
@@ -1698,7 +1876,7 @@ mod tests {
         .await;
         let session_a = store.snapshot().unwrap().session_id;
 
-        runtime.set_port(server_b.port).unwrap();
+        runtime.set_port(server_b.port).await.unwrap();
         assert_eq!(runtime.port(), server_b.port);
         wait_until(
             || {
@@ -1721,7 +1899,7 @@ mod tests {
             Ts6AuthState::Ready
         );
 
-        runtime.set_port(server_a.port).unwrap();
+        runtime.set_port(server_a.port).await.unwrap();
         wait_until(
             || {
                 let snapshot = store.snapshot().unwrap();
@@ -1784,7 +1962,7 @@ mod tests {
             .expect("TS6 运行时应在超时前优雅退出");
         assert!(shutdown_started.elapsed() < Duration::from_secs(2));
         assert!(matches!(
-            runtime.repair(),
+            runtime.repair().await,
             Err(Ts6RuntimeError::Unavailable)
         ));
         tokio::time::timeout(Duration::from_secs(2), closed.notified())
@@ -1814,7 +1992,12 @@ mod tests {
         let (store, coordinator, _recorded) =
             setup_coordinator(DataSourceMode::Auto, PreferredSource::Ts6);
         let key_store = Ts6ApiKeyStore::in_directory(directory.path());
-        let mut driver = Driver::new(Arc::clone(&coordinator), test_auth_config(5899), key_store);
+        let mut driver = Driver::new(
+            Arc::clone(&coordinator),
+            test_auth_config(5899),
+            key_store,
+            Arc::new(AtomicU16::new(5899)),
+        );
 
         driver.apply_auth_status(AuthStatus {
             connection_gen: 1,
@@ -1860,9 +2043,22 @@ mod tests {
     #[tokio::test]
     async fn p101_repair_drops_all_queued_frames_from_previous_generation() {
         let directory = TestDirectory::new().unwrap();
-        let handler: ServerHandler = Arc::new(move |mut socket, _| {
+        let handler: ServerHandler = Arc::new(move |mut socket, index| {
             Box::pin(async move {
                 let _ = read_json(&mut socket).await;
+                if index == 0 {
+                    send_frame(
+                        &mut socket,
+                        auth_ready_frame(
+                            Some("p101-key"),
+                            1,
+                            (10, "OldSelf"),
+                            (11, "OldPeer"),
+                            (1, "OldChannel"),
+                        ),
+                    )
+                    .await;
+                }
                 drain_until_close(&mut socket).await;
             })
         });
@@ -1874,8 +2070,19 @@ mod tests {
             Arc::clone(&coordinator),
             test_auth_config(server.port),
             key_store,
+            Arc::new(AtomicU16::new(server.port)),
         );
         driver.start_client();
+        wait_until(
+            || {
+                driver
+                    .client
+                    .as_ref()
+                    .is_some_and(|client| client.status().state == Ts6AuthState::Authenticated)
+            },
+            "后台认证客户端进入 Authenticated",
+        )
+        .await;
 
         // 先让第 1 代进入就绪并写入旧成员。
         driver.apply_auth_status(AuthStatus {
@@ -1891,7 +2098,7 @@ mod tests {
         assert!(coordinator.source_status().unwrap().ts6.ready);
 
         // 触发 repair：设置代号屏障并清空旧会话。
-        driver.handle_repair();
+        driver.handle_repair().await.unwrap();
         assert!(!coordinator.source_status().unwrap().ts6.ready);
         assert!(driver.min_accepted_gen >= 2);
 
@@ -1916,7 +2123,7 @@ mod tests {
         }));
 
         let status = coordinator.source_status().unwrap();
-        assert_eq!(status.ts6.auth_state, Ts6AuthState::Disconnected);
+        assert_ne!(status.ts6.auth_state, Ts6AuthState::Ready);
         assert!(!status.ts6.ready);
         assert_eq!(status.active_source, DataSourceKind::None);
         assert!(store.snapshot().unwrap().members.is_empty());
@@ -1946,7 +2153,12 @@ mod tests {
         let (_store, coordinator, _recorded) =
             setup_coordinator(DataSourceMode::Auto, PreferredSource::Ts6);
         let key_store = Ts6ApiKeyStore::in_directory(directory.path());
-        let mut driver = Driver::new(Arc::clone(&coordinator), test_auth_config(5899), key_store);
+        let mut driver = Driver::new(
+            Arc::clone(&coordinator),
+            test_auth_config(5899),
+            key_store,
+            Arc::new(AtomicU16::new(5899)),
+        );
         let (tx, rx) = watch::channel(AuthStatus::default());
         driver.auth_rx = Some(rx);
         drop(tx);
@@ -2037,14 +2249,23 @@ mod tests {
         let (runtime, _key_store) = spawn_runtime(&coordinator, server_a.port, &directory);
 
         let _ = tokio::time::timeout(Duration::from_secs(2), flooded.notified()).await;
+        wait_until(
+            || {
+                coordinator
+                    .source_status()
+                    .is_ok_and(|status| status.ts6.ready)
+            },
+            "饱和流初始连接进入 Ready",
+        )
+        .await;
 
         let repair_started = StdInstant::now();
-        runtime.repair().unwrap();
+        runtime.repair().await.unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(2), flooded.notified()).await;
         assert!(repair_started.elapsed() < Duration::from_secs(1));
 
         let switch_started = StdInstant::now();
-        runtime.set_port(server_b.port).unwrap();
+        runtime.set_port(server_b.port).await.unwrap();
         wait_until(
             || {
                 store.snapshot().is_ok_and(|snap| {
@@ -2145,7 +2366,7 @@ mod tests {
         .expect("TS6 与 Mock 随机线程并发退出不得死锁");
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(matches!(
-            runtime.repair(),
+            runtime.repair().await,
             Err(Ts6RuntimeError::Unavailable)
         ));
         let mock_after = engine.state().unwrap();
@@ -2156,5 +2377,594 @@ mod tests {
             coordinator.source_status().unwrap().active_source,
             DataSourceKind::None
         );
+    }
+
+    #[tokio::test]
+    async fn p105_repair_during_awaiting_approval_is_rejected_without_second_auth_request() {
+        let directory = TestDirectory::new().unwrap();
+        let (request_tx, mut request_rx) = test_mpsc::unbounded_channel::<(usize, Value)>();
+        let approve = Arc::new(Notify::new());
+        let handler: ServerHandler = {
+            let request_tx = request_tx.clone();
+            let approve = Arc::clone(&approve);
+            Arc::new(move |mut socket, index| {
+                let request_tx = request_tx.clone();
+                let approve = Arc::clone(&approve);
+                Box::pin(async move {
+                    if let Some(request) = read_json(&mut socket).await {
+                        let _ = request_tx.send((index, request));
+                    }
+                    approve.notified().await;
+                    send_frame(
+                        &mut socket,
+                        auth_ready_frame(
+                            Some("approved-key"),
+                            1,
+                            (10, "Self"),
+                            (11, "Peer"),
+                            (1, "Lobby"),
+                        ),
+                    )
+                    .await;
+                    drain_until_close(&mut socket).await;
+                })
+            })
+        };
+        let server = spawn_server(handler).await.unwrap();
+        let (store, coordinator, _recorded) =
+            setup_coordinator(DataSourceMode::Auto, PreferredSource::Ts6);
+        let (runtime, _key_store) = spawn_runtime(&coordinator, server.port, &directory);
+
+        let (index, request) = tokio::time::timeout(Duration::from_secs(3), request_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(index, 0);
+        assert_eq!(request["payload"]["content"]["apiKey"], "");
+
+        wait_until(
+            || {
+                coordinator
+                    .source_status()
+                    .is_ok_and(|status| status.ts6.auth_state == Ts6AuthState::AwaitingApproval)
+            },
+            "进入 AwaitingApproval",
+        )
+        .await;
+
+        let err = runtime
+            .repair()
+            .await
+            .expect_err("等待授权期间必须拒绝重复重新配对");
+        assert!(matches!(err, Ts6RuntimeError::AwaitingApproval));
+        assert!(err.to_string().contains("等待 TS6 客户端授权确认"));
+
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert_eq!(
+            server.accepts.load(Ordering::SeqCst),
+            1,
+            "等待授权期间拒绝 repair 后不得建立二次连接"
+        );
+        assert!(request_rx.try_recv().is_err(), "不得重发二次授权请求");
+        assert_eq!(
+            coordinator.source_status().unwrap().ts6.auth_state,
+            Ts6AuthState::AwaitingApproval
+        );
+
+        // 原连接被用户点击允许后仍可顺利完成认证与同步。
+        approve.notify_one();
+        wait_until(
+            || {
+                store
+                    .snapshot()
+                    .is_ok_and(|snap| snap.source == DataSourceKind::Ts6 && snap.members.len() == 2)
+                    && coordinator
+                        .source_status()
+                        .is_ok_and(|status| status.ts6.auth_state == Ts6AuthState::Ready)
+            },
+            "原连接批准后进入 Ready",
+        )
+        .await;
+        assert_eq!(server.accepts.load(Ordering::SeqCst), 1);
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn p105_concurrent_repair_is_single_flight() {
+        let directory = TestDirectory::new().unwrap();
+        let handler: ServerHandler = Arc::new(move |mut socket, _| {
+            Box::pin(async move {
+                let _ = read_json(&mut socket).await;
+                send_frame(
+                    &mut socket,
+                    auth_ready_frame(Some("sf-key"), 1, (10, "Self"), (11, "Peer"), (1, "Lobby")),
+                )
+                .await;
+                drain_until_close(&mut socket).await;
+            })
+        });
+        let server = spawn_server(handler).await.unwrap();
+        let (_store, coordinator, _recorded) =
+            setup_coordinator(DataSourceMode::Auto, PreferredSource::Ts6);
+        let (runtime, _key_store) = spawn_runtime(&coordinator, server.port, &directory);
+        let runtime = Arc::new(runtime);
+
+        wait_until(
+            || {
+                coordinator
+                    .source_status()
+                    .is_ok_and(|status| status.ts6.auth_state == Ts6AuthState::Ready)
+            },
+            "进入 Ready",
+        )
+        .await;
+
+        let (first, second) = tokio::join!(runtime.repair(), runtime.repair());
+        let results = [first, second];
+        let ok_count = results.iter().filter(|res| res.is_ok()).count();
+        let in_progress_count = results
+            .iter()
+            .filter(|res| matches!(res, Err(Ts6RuntimeError::RepairInProgress)))
+            .count();
+        assert_eq!(ok_count, 1, "并发 repair 应仅放行 1 次");
+        assert_eq!(
+            in_progress_count, 1,
+            "重复并发 repair 必须返回 RepairInProgress"
+        );
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn p105_repair_returns_error_when_key_store_clear_fails_and_never_reconnects() {
+        let directory = TestDirectory::new().unwrap();
+        let key_store = Ts6ApiKeyStore::in_directory(directory.path());
+        // 在密钥文件路径处放置非空目录，使 fs::remove_file 确定性失败。
+        fs::create_dir_all(key_store.path()).unwrap();
+        fs::write(key_store.path().join("lock.txt"), b"keep").unwrap();
+
+        let handler: ServerHandler = Arc::new(move |mut socket, _| {
+            Box::pin(async move {
+                let _ = read_json(&mut socket).await;
+                send_frame(
+                    &mut socket,
+                    auth_ready_frame(None, 1, (10, "Self"), (11, "Peer"), (1, "Lobby")),
+                )
+                .await;
+                drain_until_close(&mut socket).await;
+            })
+        });
+        let server = spawn_server(handler).await.unwrap();
+        let (_store, coordinator, _recorded) =
+            setup_coordinator(DataSourceMode::Auto, PreferredSource::Ts6);
+        let runtime = Ts6Runtime::spawn(
+            Arc::clone(&coordinator),
+            test_auth_config(server.port),
+            key_store.clone(),
+        )
+        .unwrap();
+
+        wait_until(
+            || {
+                coordinator
+                    .source_status()
+                    .is_ok_and(|status| status.ts6.auth_state == Ts6AuthState::Ready)
+            },
+            "进入 Ready",
+        )
+        .await;
+        assert_eq!(server.accepts.load(Ordering::SeqCst), 1);
+
+        let err = runtime
+            .repair()
+            .await
+            .expect_err("store.clear() 失败时 repair 必须返回 Err");
+        assert!(matches!(err, Ts6RuntimeError::KeyClearFailed));
+        assert!(err.to_string().contains("清除本地 TS6 授权密钥失败"));
+
+        // 绝不能假装清钥成功并继续发起重连。
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert_eq!(server.accepts.load(Ordering::SeqCst), 1);
+        assert!(key_store.path().exists());
+        assert!(!coordinator.source_status().unwrap().ts6.ready);
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn p105_set_port_while_rejected_preserves_rejected_until_explicit_repair() {
+        let directory = TestDirectory::new().unwrap();
+        let drop_notify = Arc::new(Notify::new());
+        let handler_a: ServerHandler = {
+            let drop_notify = Arc::clone(&drop_notify);
+            Arc::new(move |mut socket, _| {
+                let drop_notify = Arc::clone(&drop_notify);
+                Box::pin(async move {
+                    let _ = read_json(&mut socket).await;
+                    drop_notify.notified().await;
+                    drop(socket);
+                })
+            })
+        };
+        let handler_b: ServerHandler = Arc::new(move |mut socket, _| {
+            Box::pin(async move {
+                let _ = read_json(&mut socket).await;
+                send_frame(
+                    &mut socket,
+                    auth_ready_frame(
+                        Some("port-b-repaired"),
+                        2,
+                        (20, "SelfB"),
+                        (21, "PeerB"),
+                        (2, "Beta"),
+                    ),
+                )
+                .await;
+                drain_until_close(&mut socket).await;
+            })
+        });
+        let server_a = spawn_server(handler_a).await.unwrap();
+        let server_b = spawn_server(handler_b).await.unwrap();
+        let (store, coordinator, _recorded) =
+            setup_coordinator(DataSourceMode::Auto, PreferredSource::Ts6);
+        let (runtime, _key_store) = spawn_runtime(&coordinator, server_a.port, &directory);
+
+        wait_until(
+            || {
+                coordinator
+                    .source_status()
+                    .is_ok_and(|status| status.ts6.auth_state == Ts6AuthState::AwaitingApproval)
+            },
+            "端口 A 进入 AwaitingApproval",
+        )
+        .await;
+        drop_notify.notify_one();
+        wait_until(
+            || {
+                coordinator
+                    .source_status()
+                    .is_ok_and(|status| status.ts6.auth_state == Ts6AuthState::Rejected)
+            },
+            "端口 A 进入 Rejected",
+        )
+        .await;
+        assert_eq!(server_a.accepts.load(Ordering::SeqCst), 1);
+
+        // Rejected 状态下切换端口到 server_b：必须保持 Rejected，绝不自动连接/重发授权！
+        runtime.set_port(server_b.port).await.unwrap();
+        assert_eq!(runtime.port(), server_b.port);
+        tokio::time::sleep(Duration::from_millis(240)).await;
+        assert_eq!(
+            server_b.accepts.load(Ordering::SeqCst),
+            0,
+            "Rejected 状态切换端口后不得自动连接新端口"
+        );
+        let status = coordinator.source_status().unwrap();
+        assert_eq!(status.ts6.auth_state, Ts6AuthState::Rejected);
+        assert!(!status.ts6.ready);
+
+        // 仅当用户显式触发 repair 后，才在新端口重新发起配对并就绪。
+        runtime.repair().await.unwrap();
+        wait_until(
+            || {
+                store.snapshot().is_ok_and(|snap| {
+                    snap.source == DataSourceKind::Ts6
+                        && snap.connection_id == Some(DecimalId(2))
+                        && snap.members.len() == 2
+                }) && coordinator
+                    .source_status()
+                    .is_ok_and(|status| status.ts6.auth_state == Ts6AuthState::Ready)
+            },
+            "显式 repair 后在新端口恢复 Ready",
+        )
+        .await;
+        assert_eq!(server_b.accepts.load(Ordering::SeqCst), 1);
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn p106_set_port_after_shutdown_returns_err_and_never_short_circuits_ok() {
+        let directory = TestDirectory::new().unwrap();
+        let handler: ServerHandler = Arc::new(move |mut socket, _| {
+            Box::pin(async move {
+                let _ = read_json(&mut socket).await;
+                send_frame(
+                    &mut socket,
+                    auth_ready_frame(Some("k"), 1, (10, "Self"), (11, "Peer"), (1, "Lobby")),
+                )
+                .await;
+                drain_until_close(&mut socket).await;
+            })
+        });
+        let server = spawn_server(handler).await.unwrap();
+        let (_store, coordinator, _recorded) =
+            setup_coordinator(DataSourceMode::Auto, PreferredSource::Ts6);
+        let (runtime, _key_store) = spawn_runtime(&coordinator, server.port, &directory);
+        let original_port = runtime.port();
+
+        runtime.shutdown().await;
+        assert!(matches!(
+            runtime.set_port(5900).await,
+            Err(Ts6RuntimeError::Unavailable)
+        ));
+        assert_eq!(
+            runtime.port(),
+            original_port,
+            "通道已关闭时不得修改已生效端口"
+        );
+        // 再次调用相同目标端口 5900 仍必须返回 Err，绝不被错误短路为 Ok(())。
+        assert!(matches!(
+            runtime.set_port(5900).await,
+            Err(Ts6RuntimeError::Unavailable)
+        ));
+    }
+
+    #[tokio::test]
+    async fn p107_non_active_ts6_self_talk_preempts_ts3_and_deadline_switches_back() {
+        let directory = TestDirectory::new().unwrap();
+        let (frame_tx, frame_rx) = test_mpsc::unbounded_channel::<Value>();
+        let receiver_holder = Arc::new(Mutex::new(Some(frame_rx)));
+        let handler: ServerHandler = {
+            let receiver_holder = Arc::clone(&receiver_holder);
+            Arc::new(move |mut socket, _| {
+                let maybe_rx = receiver_holder
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take());
+                Box::pin(async move {
+                    let _ = read_json(&mut socket).await;
+                    send_frame(
+                        &mut socket,
+                        auth_ready_frame(
+                            Some("dual-preempt-key"),
+                            1,
+                            (10, "Ts6Self"),
+                            (11, "Ts6Peer"),
+                            (1, "Ts6Room"),
+                        ),
+                    )
+                    .await;
+                    if let Some(mut rx) = maybe_rx {
+                        while let Some(frame) = rx.recv().await {
+                            send_frame(&mut socket, frame).await;
+                        }
+                    }
+                    drain_until_close(&mut socket).await;
+                })
+            })
+        };
+        let server = spawn_server(handler).await.unwrap();
+
+        let now = Arc::new(AtomicU64::new(1_000));
+        let clock = Arc::clone(&now);
+        let (store, _recorded) = recorded_store();
+        let coordinator = Arc::new(
+            SourceCoordinator::with_options(
+                Arc::clone(&store),
+                DataSourceMode::Auto,
+                PreferredSource::Ts3,
+            )
+            .with_clock(Arc::new(move || clock.load(Ordering::Acquire))),
+        );
+        coordinator.initialize_at(1_000).unwrap();
+
+        // 合成 TS3 替身先就绪并成为活动源（处于 10s 保持期内）。
+        let ts3_ready = crate::domain::Ts3Status {
+            server_listening: true,
+            plugin_connected: true,
+            plugin_authenticated: true,
+            in_server: true,
+            ready: true,
+            plugin_version: Some("1.0.0".into()),
+            last_error: None,
+        };
+        coordinator.update_ts3_status_at(ts3_ready, 1_000).unwrap();
+        assert_eq!(
+            coordinator.source_status().unwrap().active_source,
+            DataSourceKind::Ts3
+        );
+
+        let (runtime, _key_store) = spawn_runtime(&coordinator, server.port, &directory);
+        // TS6 后台同步就绪，但当前活动源仍为默认优先的 TS3。
+        wait_until(
+            || {
+                coordinator.source_status().is_ok_and(|status| {
+                    status.ts6.ready && status.active_source == DataSourceKind::Ts3
+                })
+            },
+            "TS6 后台就绪且 TS3 保持活动源",
+        )
+        .await;
+
+        // 1) 在 TS3 10s 保持期内（t=3_000），非活动源 TS6 收到 talkStatusChanged 自身发言 -> 立即抢占！
+        now.store(3_000, Ordering::Release);
+        frame_tx
+            .send(json!({
+                "type": "talkStatusChanged",
+                "payload": {"connectionId": 1, "clientId": 10, "status": 1, "isWhisper": false}
+            }))
+            .unwrap();
+        wait_until(
+            || {
+                let status = coordinator.source_status().unwrap();
+                let snap = store.snapshot().unwrap();
+                status.active_source == DataSourceKind::Ts6
+                    && snap.source == DataSourceKind::Ts6
+                    && snap.sync_state == SyncState::Ready
+                    && snap
+                        .members
+                        .iter()
+                        .any(|m| m.is_self && m.talk_status == TalkStatus::Talking)
+            },
+            "非活动源 TS6 自身发言立即抢占 TS3 并推送快照",
+        )
+        .await;
+
+        // 2) 到期时刻（3_000 + 30_000 + 1 = 33_001）由 arbitrate_if_due 自动切回默认优先源 TS3。
+        assert_eq!(
+            coordinator.next_arbitration_deadline_ms().unwrap(),
+            Some(33_001)
+        );
+        now.store(33_001, Ordering::Release);
+        assert_eq!(
+            coordinator.arbitrate_if_due(33_001).unwrap().active_source,
+            DataSourceKind::Ts3
+        );
+
+        // 3) 再次通过 clientPropertiesUpdated (flagTalking=true) 在保持期内触发自身发言抢占！
+        frame_tx
+            .send(json!({
+                "type": "talkStatusChanged",
+                "payload": {"connectionId": 1, "clientId": 10, "status": 0, "isWhisper": false}
+            }))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        now.store(35_000, Ordering::Release);
+        frame_tx
+            .send(json!({
+                "type": "clientPropertiesUpdated",
+                "payload": {
+                    "connectionId": 1,
+                    "clientId": 10,
+                    "properties": {"flagTalking": true}
+                }
+            }))
+            .unwrap();
+        wait_until(
+            || {
+                coordinator
+                    .source_status()
+                    .is_ok_and(|status| status.active_source == DataSourceKind::Ts6)
+                    && store
+                        .snapshot()
+                        .is_ok_and(|snap| snap.source == DataSourceKind::Ts6)
+            },
+            "clientPropertiesUpdated(flagTalking=true) 触发非活动源 TS6 抢占",
+        )
+        .await;
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn p201_auth_ok_with_invalid_connections_promotes_runtime_to_incompatible_without_retry()
+    {
+        let directory = TestDirectory::new().unwrap();
+        let handler: ServerHandler = Arc::new(move |mut socket, _| {
+            Box::pin(async move {
+                let _ = read_json(&mut socket).await;
+                send_frame(
+                    &mut socket,
+                    json!({
+                        "type": "auth",
+                        "status": {"code": 0, "message": "ok"},
+                        "payload": {
+                            "apiKey": "SECRET_DO_NOT_LEAK",
+                            "connections": "not-an-array",
+                            "currentConnectionId": 0
+                        }
+                    }),
+                )
+                .await;
+                drain_until_close(&mut socket).await;
+            })
+        });
+        let server = spawn_server(handler).await.unwrap();
+        let (_store, coordinator, _recorded) =
+            setup_coordinator(DataSourceMode::Auto, PreferredSource::Ts6);
+        let (runtime, _key_store) = spawn_runtime(&coordinator, server.port, &directory);
+
+        wait_until(
+            || {
+                coordinator
+                    .source_status()
+                    .is_ok_and(|status| status.ts6.auth_state == Ts6AuthState::Incompatible)
+            },
+            "status.code=0 且非法 connections 推进至 Incompatible",
+        )
+        .await;
+
+        let status = coordinator.source_status().unwrap();
+        assert_eq!(status.ts6.auth_state, Ts6AuthState::Incompatible);
+        assert!(!status.ts6.ready);
+        assert!(!status.ts6.in_server);
+        let err = status.ts6.last_error.unwrap_or_default();
+        assert!(err.contains("PROTOCOL_INCOMPATIBLE"), "last_error={err}");
+        assert!(!err.contains("SECRET_DO_NOT_LEAK"));
+
+        // 进入 Incompatible 后必须停止自动重试。
+        tokio::time::sleep(Duration::from_millis(240)).await;
+        assert_eq!(server.accepts.load(Ordering::SeqCst), 1);
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn p107_initial_auth_snapshot_with_self_talking_preempts_active_ts3() {
+        let directory = TestDirectory::new().unwrap();
+        let handler: ServerHandler = Arc::new(move |mut socket, _| {
+            Box::pin(async move {
+                let _ = read_json(&mut socket).await;
+                let mut frame = auth_ready_frame(
+                    Some("init-talk-key"),
+                    1,
+                    (10, "TalkingSelf"),
+                    (11, "SilentPeer"),
+                    (1, "Lobby"),
+                );
+                frame["payload"]["connections"][0]["clientInfos"][0]["properties"]["flagTalking"] =
+                    json!(true);
+                send_frame(&mut socket, frame).await;
+                drain_until_close(&mut socket).await;
+            })
+        });
+        let server = spawn_server(handler).await.unwrap();
+        let now = Arc::new(AtomicU64::new(2_000));
+        let clock = Arc::clone(&now);
+        let (store, _recorded) = recorded_store();
+        let coordinator = Arc::new(
+            SourceCoordinator::with_options(
+                Arc::clone(&store),
+                DataSourceMode::Auto,
+                PreferredSource::Ts3,
+            )
+            .with_clock(Arc::new(move || clock.load(Ordering::Acquire))),
+        );
+        coordinator.initialize_at(1_000).unwrap();
+        coordinator
+            .update_ts3_status_at(
+                crate::domain::Ts3Status {
+                    server_listening: true,
+                    plugin_connected: true,
+                    plugin_authenticated: true,
+                    in_server: true,
+                    ready: true,
+                    plugin_version: Some("1.0.0".into()),
+                    last_error: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(
+            coordinator.source_status().unwrap().active_source,
+            DataSourceKind::Ts3
+        );
+
+        let (runtime, _key_store) = spawn_runtime(&coordinator, server.port, &directory);
+        wait_until(
+            || {
+                let status = coordinator.source_status().unwrap();
+                let snap = store.snapshot().unwrap();
+                status.active_source == DataSourceKind::Ts6
+                    && snap.source == DataSourceKind::Ts6
+                    && snap
+                        .members
+                        .iter()
+                        .any(|m| m.is_self && m.talk_status == TalkStatus::Talking)
+            },
+            "初始 auth 快照中自身正在发言立即抢占 TS3",
+        )
+        .await;
+        runtime.shutdown().await;
     }
 }

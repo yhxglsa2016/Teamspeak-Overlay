@@ -1,9 +1,9 @@
 # M2-T4 TS6 端到端接入、设置页与真实语音联调 —— 验证记录
 
 - **验收日期**：2026-12-18
-- **验收分支**：`feat/m2-t4-ts6-integration`
-- **验收范围**：M2-T4 代码集成与自动化验证部分（真实 TS6 客户端联调待用户实机确认）
-- **自动化结论**：**PASS（代码集成与自动化门禁全部通过）**
+- **验收分支**：`fix/g2-batch3-repair-config-arbiter`（合并前累计含 `feat/m2-t4-ts6-integration` 及 G2 终审修复批次 1~3）
+- **验收范围**：M2-T4 代码集成、G2 终审问题（`P0-01`、`P1-01~P1-07`、`P2-01~P2-08`）自动化闭环验证部分（真实 TS6 客户端联调待用户实机确认）
+- **自动化结论**：**PASS（代码集成、G2 终审全量修复与累积自动化门禁全部通过）**
 - **人工实机验收状态**：**待用户实机确认（本文档不伪造任何实机结果）**
 
 ---
@@ -18,7 +18,7 @@
 | 前端生产构建 | `pnpm build` | PASS |
 | Rust 格式化校验 | `cargo fmt --check` | PASS |
 | Rust 静态检查 | `cargo clippy --all-targets -- -D warnings` | PASS |
-| Rust 单元与集成测试 | `cargo test` | PASS（156 项） |
+| Rust 单元与集成测试 | `cargo test` | PASS（193 项） |
 | M0 TS6 样本回归 | `node scripts/m0/verify-ts6-fixtures.mjs` | PASS（脱敏器自测 + 5 份样本） |
 | 桌面客户端构建 | `pnpm exec tauri build --no-bundle` | PASS（生成 `teamspeak-overlay.exe`） |
 
@@ -38,6 +38,12 @@
 | `ts6Port` 动态切换 | `ts6_port_change_restarts_adapter_on_new_loopback_port` | 运行中切换端口 A→B→A，旧连接收敛，新端口中认证快照就绪并建立新 `session_id` | PASS |
 | 优雅关闭 | `graceful_shutdown_joining_runtime_and_stopping_mock_releases_tasks` | 停止 TS6 运行时等待后台认证/传输任务退出、WebSocket 连接关闭；随后停止 Mock，Store 清空且无残留运行状态 | PASS |
 | 命令权限 | `commands::ts6::tests::repair_ts6_pairing_is_main_window_only`；`tests::command_capabilities_are_scoped_to_the_intended_windows` | `repair_ts6_pairing` 仅 `main` 窗口可用，`overlay-voice` 与非法 label 返回 `WindowAccessDenied`；`capabilities/main.json`、`build.rs`、`lib.rs` 权限列表一致且 `overlay-voice` 不包含该权限 | PASS |
+| G2 批次 1（`P0-01`/`P1-01`/`P1-04`/`P2-02~04`） | `saturated_queue_shutdown_repair_and_set_port_never_deadlock`、`hanging_tcp_handshake_shutdown_exits_within_bound`、`mock_random_thread_and_ts6_shutdown_together_without_deadlock`、`p101_*`、`p204_*`、`logging::tests::*`、`security::tests::*` | 饱和队列关闭无死锁、有界关闭超时、单调 `connection_gen` 帧隔离、`last_error` 与全量下游帧脱敏、`tungstenite` 日志上限 `WARN`、DPAPI RAII 易失清零与 4 MiB 帧上限 | PASS |
+| G2 批次 2（`P1-02`/`P1-03`/`P2-01` 解析侧） | `sources::ts6::protocol::tests::*`、`sources::ts6::session::tests::*` | 路径 A 显式区分 `Known/Redacted/Missing/Unknown`、保持 `connections[]` 原始顺序、非法 `connections` 产生 `IncompatiblePayload` 标记、自身切频道清除过期发言不伪造 `last_talk_ended_at_ms`、他人离服清除客户端缓存 | PASS |
+| G2 批次 3（`P1-05` 重新配对与 `Rejected` 切端口） | `p105_repair_during_awaiting_approval_is_rejected_without_second_auth_request`、`p105_concurrent_repair_is_single_flight`、`p105_repair_returns_error_when_key_store_clear_fails_and_never_reconnects`、`p105_set_port_while_rejected_preserves_rejected_until_explicit_repair` | `AwaitingApproval` 拒重不重弹授权、并发 `repair` 单飞、`store.clear()` 失败返回真实中文错误且不继续重连、`Rejected` 切端口保持 `Rejected` 直到显式 `repair` | PASS |
+| G2 批次 3（`P1-06` 配置版本顺序与端口一致） | `commands::config::tests::p106_*`、`sources::coordinator::tests::p106_*`、`sources::ts6::runtime::tests::p106_*` | `ConfigStore` 单调 `revision` + `ConfigSyncCoordinator` 拒绝旧版本覆盖、子系统同步失败不短路并聚合报错、原子 `apply_data_source_config`、`Ts6Runtime` 停机后 `set_port` 持续返回 `Err` 不短路 `Ok` | PASS |
+| G2 批次 3（`P1-07` 非活动源抢占与到期重算） | `sources::arbiter::tests::p107_*`、`sources::coordinator::tests::p107_*`、`sources::ts6::runtime::tests::p107_*` | 双源 Ready 下非活动 TS6 自身发言（`talkStatusChanged`/`clientPropertiesUpdated`/初始快照）立即抢占 TS3、`ready=false` 清除 `last_self_talk_ms`、`next_recompute_deadline_ms` + `ArbiterDeadlineTimer` 精确到期切换并干净停止 | PASS |
+| G2 批次 3（`P2-01` 运行时接线 + `P2-07` Mock 代号校验） | `p201_auth_ok_with_invalid_connections_promotes_runtime_to_incompatible_without_retry`、`sources::mock::tests::p207_stale_task_generation_completion_is_ignored_on_switch_and_stop` | `status.code==0` 非法 `connections` 推进认证态至 `Incompatible` 并停止重试；Mock `task_generation` 拦截切预设/停机后的过期结束回调 | PASS |
 | 既有回归 | `sources::mock::tests::*`、`sources::ts6::protocol::tests::*`、`sources::ts6::auth::tests::*`、`sources::arbiter::tests::*` 等 | Mock 确定性剧本、9 态认证、协议样本回放、仲裁边界与既有前端测试全部持续通过 | PASS |
 
 ---
@@ -47,8 +53,8 @@
 | 覆盖项 | 验证要点 | 结果 |
 | :--- | :--- | :---: |
 | TS6 九态徽章与引导 | 枚举 `disconnected / connecting / authenticating / awaiting_approval / authenticated / synchronizing / ready / rejected / incompatible` 全部九态，校验中文徽章、色调与逐态引导文案（含 `Settings → Remote Apps`、弹窗点击「允许」、协议不兼容等提示） | PASS |
-| 重新配对按钮状态 | 常规态启用「重新配对」；`Rejected` 展示撤销旧授权指引；忙碌态显示「配对中…」并禁用；加载中禁用 | PASS |
-| 活动数据源展示 | `none / ts6 / ts3 / mock` 与加载中状态的中文标签、色调与说明（手动模式不回退语义） | PASS |
+| 重新配对按钮状态 | 常规态启用「重新配对」；`AwaitingApproval` 禁用并明确提示等待 TS6 客户端授权确认；`Rejected` 展示撤销旧授权指引；忙碌态显示「配对中…」并禁用；加载中禁用 | PASS |
+| 活动数据源与 `ts6.ready` 文案区分（`P2-06`） | `none / ts6 / ts3 / mock` 活动源说明及 `ts6.ready === true` 时按 `activeSource` 区分「已实时驱动语音悬浮窗」「已就绪（当前由 Mock 模拟预览接管）」「后台已就绪（当前未作为活动数据源）」 | PASS |
 
 ---
 
@@ -80,5 +86,14 @@
 
 ## 6. 结论
 
-- M2-T4 的**代码集成与自动化验证部分**已完成并通过全部累积门禁（G2 自动化检查项）。
+- M2-T4 的**代码集成、G2 终审修复批次 1~3（`P0-01`、`P1-01~P1-07`、`P2-01~P2-08`）与全量自动化验证部分**已完成并通过全部累积门禁（G2 自动化检查项）。
 - 由于真实 TS6 客户端实机联调尚未由用户确认，M2-T4 与 G2 的人工实机放行条件保持待确认状态，不以自动化结果冒充实机通过。
+
+---
+
+## 变更记录 (Changelog)
+
+| 日期 | 变更简述 |
+| :--- | :--- |
+| 2026-12-18 | 初版 M2-T4 端到端集成与自动化验证记录。 |
+| 2026-12-18 | G2 修复批次 3 收口同步：补充 G2 终审全部修复批次（`P0-01`、`P1-01~P1-07`、`P2-01~P2-08`）回归证据与最新自动化测试统计（前端 13 文件 / 132 项、Rust 193 项、M0 样本 5 份）。 |

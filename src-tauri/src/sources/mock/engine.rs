@@ -1,5 +1,8 @@
 use std::{
-    sync::{Arc, Condvar, Mutex, MutexGuard, Weak},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex, MutexGuard, Weak,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -247,7 +250,7 @@ struct Inner {
     random_seed: Option<u64>,
     session_id: Option<DecimalId>,
     guest_counter: u64,
-    next_task_id: u64,
+    task_generation: u64,
     task: Option<ActiveTask>,
 }
 
@@ -260,20 +263,20 @@ impl Default for Inner {
             random_seed: None,
             session_id: None,
             guest_counter: 1,
-            next_task_id: 1,
+            task_generation: 0,
             task: None,
         }
     }
 }
 
-#[derive(Clone, Copy)]
-enum TaskKind {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskKind {
     Script,
     Random,
 }
 
 struct ActiveTask {
-    id: u64,
+    generation: u64,
     kind: TaskKind,
     cancel: Arc<(Mutex<bool>, Condvar)>,
     handle: JoinHandle<()>,
@@ -300,10 +303,18 @@ type MockStateCallback = Arc<dyn Fn(MockRuntimeState) + Send + Sync>;
 
 struct EngineShared {
     inner: Mutex<Inner>,
+    current_generation: AtomicU64,
     state_callback: Option<MockStateCallback>,
 }
 
 impl EngineShared {
+    fn advance_generation(&self, inner: &mut Inner) -> u64 {
+        let next = inner.task_generation.wrapping_add(1).max(1);
+        inner.task_generation = next;
+        self.current_generation.store(next, Ordering::Release);
+        next
+    }
+
     fn build_state(&self, inner: &Inner) -> MockRuntimeState {
         let active_task = inner
             .task
@@ -323,23 +334,29 @@ impl EngineShared {
         }
     }
 
-    /// 固定剧本线程自然跑完最后一步后，清理运行中任务并推送最新状态。
-    fn finish_script_task(&self, task_id: u64) {
+    /// 后台模拟任务自然结束后，仅在当前 `task_generation` 仍匹配时才清除运行态并发送完成通知。
+    pub(crate) fn finish_task(&self, generation: u64, expected_kind: TaskKind) {
         let state = {
             let mut inner = match self.inner.lock() {
                 Ok(inner) => inner,
                 Err(poisoned) => poisoned.into_inner(),
             };
+            if inner.task_generation != generation {
+                return;
+            }
             let matches_task = inner
                 .task
                 .as_ref()
-                .is_some_and(|task| task.id == task_id && matches!(task.kind, TaskKind::Script));
+                .is_some_and(|task| task.generation == generation && task.kind == expected_kind);
             if !matches_task {
                 return;
             }
             inner.task = None;
             self.build_state(&inner)
         };
+        if self.current_generation.load(Ordering::Acquire) != generation {
+            return;
+        }
         if let Some(callback) = &self.state_callback {
             callback(state);
         }
@@ -364,6 +381,7 @@ impl MockEngine {
             op_lock: Mutex::new(()),
             shared: Arc::new(EngineShared {
                 inner: Mutex::new(Inner::default()),
+                current_generation: AtomicU64::new(0),
                 state_callback: None,
             }),
         }
@@ -389,9 +407,20 @@ impl MockEngine {
             op_lock: Mutex::new(()),
             shared: Arc::new(EngineShared {
                 inner: Mutex::new(Inner::default()),
+                current_generation: AtomicU64::new(0),
                 state_callback: Some(Arc::new(callback)),
             }),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_task_generation(&self) -> u64 {
+        self.shared.current_generation.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_finish_task(&self, generation: u64, kind: TaskKind) {
+        self.shared.finish_task(generation, kind);
     }
 
     fn lock_inner(&self) -> Result<MutexGuard<'_, Inner>, MockError> {
@@ -400,13 +429,6 @@ impl MockEngine {
 
     fn lock_op(&self) -> Result<MutexGuard<'_, ()>, MockError> {
         self.op_lock.lock().map_err(|_| MockError::Unavailable)
-    }
-
-    fn allocate_task_id(&self) -> Result<u64, MockError> {
-        let mut inner = self.lock_inner()?;
-        let id = inner.next_task_id;
-        inner.next_task_id = inner.next_task_id.wrapping_add(1).max(1);
-        Ok(id)
     }
 
     pub fn state(&self) -> Result<MockRuntimeState, MockError> {
@@ -504,6 +526,7 @@ impl MockEngine {
     fn stop_active_task(&self) -> Result<(), MockError> {
         let task = {
             let mut inner = self.lock_inner()?;
+            self.shared.advance_generation(&mut inner);
             inner.task.take()
         };
         if let Some(task) = task {
@@ -543,8 +566,9 @@ impl MockEngine {
         let members = script_initial_members_for(script_id, max_visible_users);
         let channel_name = script_channel_name(script_id, members.len());
         let ready = begin_mock_session(self.coordinator.as_ref(), members, &channel_name, now)?;
-        let task_id = self.allocate_task_id()?;
         let cancel = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut inner = self.lock_inner()?;
+        let generation = self.shared.advance_generation(&mut inner);
         let handle = match spawn_script_thread(
             Arc::clone(&self.coordinator),
             ready.session_id,
@@ -552,15 +576,15 @@ impl MockEngine {
             Arc::clone(&cancel),
             script_id,
             Arc::downgrade(&self.shared),
-            task_id,
+            generation,
         ) {
             Ok(handle) => handle,
             Err(error) => {
+                drop(inner);
                 let _ = invalidate_mock_session(self.coordinator.as_ref(), now);
                 return Err(error);
             }
         };
-        let mut inner = self.lock_inner()?;
         inner.enabled = true;
         inner.active_preset = definition.initial_preset;
         inner.active_script = Some(script_id);
@@ -568,7 +592,7 @@ impl MockEngine {
         inner.session_id = Some(ready.session_id);
         inner.guest_counter = 1;
         inner.task = Some(ActiveTask {
-            id: task_id,
+            generation,
             kind: TaskKind::Script,
             cancel,
             handle,
@@ -592,21 +616,24 @@ impl MockEngine {
             // 限制在 JavaScript 安全整数 53 位范围内，保证界面展示的 seed 可原样复现。
             (raw & 0x001F_FFFF_FFFF_FFFF).max(1)
         });
-        let task_id = self.allocate_task_id()?;
         let cancel = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut inner = self.lock_inner()?;
+        let generation = self.shared.advance_generation(&mut inner);
         let handle = match spawn_random_thread(
             Arc::clone(&self.coordinator),
             ready.session_id,
             actual_seed,
             Arc::clone(&cancel),
+            Arc::downgrade(&self.shared),
+            generation,
         ) {
             Ok(handle) => handle,
             Err(error) => {
+                drop(inner);
                 let _ = invalidate_mock_session(self.coordinator.as_ref(), now);
                 return Err(error);
             }
         };
-        let mut inner = self.lock_inner()?;
         inner.enabled = true;
         inner.active_preset = Some(MockPreset::Preset12);
         inner.active_script = None;
@@ -614,7 +641,7 @@ impl MockEngine {
         inner.session_id = Some(ready.session_id);
         inner.guest_counter = 1;
         inner.task = Some(ActiveTask {
-            id: task_id,
+            generation,
             kind: TaskKind::Random,
             cancel,
             handle,
@@ -898,16 +925,13 @@ impl MockEngine {
 
 impl Drop for MockEngine {
     fn drop(&mut self) {
-        let task = if let Some(shared) = Arc::get_mut(&mut self.shared) {
-            match shared.inner.get_mut() {
-                Ok(inner) => inner.task.take(),
-                Err(poisoned) => poisoned.into_inner().task.take(),
-            }
-        } else {
-            match self.shared.inner.lock() {
-                Ok(mut inner) => inner.task.take(),
-                Err(poisoned) => poisoned.into_inner().task.take(),
-            }
+        let task = {
+            let mut inner = match self.shared.inner.lock() {
+                Ok(inner) => inner,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            self.shared.advance_generation(&mut inner);
+            inner.task.take()
         };
         if let Some(task) = task {
             task.cancel_and_join();
@@ -1295,7 +1319,7 @@ fn spawn_script_thread(
     cancel: Arc<(Mutex<bool>, Condvar)>,
     script_id: MockScriptId,
     shared: Weak<EngineShared>,
-    task_id: u64,
+    generation: u64,
 ) -> Result<JoinHandle<()>, MockError> {
     thread::Builder::new()
         .name(format!("mock-script-{}", script_id.as_str()))
@@ -1303,7 +1327,7 @@ fn spawn_script_thread(
             let completed = script_loop(coordinator, session_id, steps, cancel);
             if completed {
                 if let Some(shared) = shared.upgrade() {
-                    shared.finish_script_task(task_id);
+                    shared.finish_task(generation, TaskKind::Script);
                 }
             }
         })
@@ -1337,10 +1361,19 @@ fn spawn_random_thread(
     session_id: DecimalId,
     seed: u64,
     cancel: Arc<(Mutex<bool>, Condvar)>,
+    shared: Weak<EngineShared>,
+    generation: u64,
 ) -> Result<JoinHandle<()>, MockError> {
     thread::Builder::new()
         .name("mock-random".to_string())
-        .spawn(move || random_loop(coordinator, session_id, seed, cancel))
+        .spawn(move || {
+            let natural_exit = random_loop(coordinator, session_id, seed, cancel);
+            if natural_exit {
+                if let Some(shared) = shared.upgrade() {
+                    shared.finish_task(generation, TaskKind::Random);
+                }
+            }
+        })
         .map_err(MockError::ThreadSpawn)
 }
 
@@ -1349,22 +1382,22 @@ fn random_loop(
     session_id: DecimalId,
     seed: u64,
     cancel: Arc<(Mutex<bool>, Condvar)>,
-) {
+) -> bool {
     let mut simulator = RandomSimulator::new(seed);
     loop {
         let delay_ms = simulator.next_delay_ms();
         if wait_for_cancel(&cancel, Duration::from_millis(delay_ms)) {
-            return;
+            return false;
         }
         let snapshot = match coordinator.snapshot() {
             Ok(snapshot) => snapshot,
-            Err(_) => return,
+            Err(_) => return true,
         };
         if snapshot.session_id != session_id
             || snapshot.source != DataSourceKind::Mock
             || snapshot.sync_state != SyncState::Ready
         {
-            return;
+            return true;
         }
         let Some(op) = simulator.next_op(&snapshot) else {
             continue;
@@ -1372,7 +1405,7 @@ fn random_loop(
         let now = unix_ms();
         match apply_op(&coordinator, session_id, &op, now) {
             Ok(_) => {}
-            Err(MockError::NotActive) => return,
+            Err(MockError::NotActive) => return true,
             Err(error) => {
                 tracing::warn!(%error, "Mock 随机步骤执行失败");
             }

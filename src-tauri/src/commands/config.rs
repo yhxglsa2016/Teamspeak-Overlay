@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use serde_json::Value;
 use tauri::{State, WebviewWindow};
@@ -6,6 +6,7 @@ use tauri::{State, WebviewWindow};
 use crate::{
     config::{
         AppConfig, AppConfigPatch, ConfigError, ConfigStore, PreferredSource as ConfigPreferred,
+        VoiceOverlayConfig,
     },
     domain::DataSourceMode,
     overlay::OverlayManager,
@@ -15,6 +16,33 @@ use crate::{
 
 type ConfigState = Result<ConfigStore, ConfigError>;
 type Ts6RuntimeState = Option<Arc<Ts6Runtime>>;
+
+/// 运行态配置同步顺序屏障：按 [`ConfigStore`] 返回的单调递增 `revision` 串行应用同步，
+/// 拒绝并发交错场景下的过期旧版本覆盖新运行态配置。
+#[derive(Default)]
+pub struct ConfigSyncCoordinator {
+    last_applied_revision: tokio::sync::Mutex<u64>,
+}
+
+impl ConfigSyncCoordinator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn sync_revision<F, Fut>(&self, revision: u64, apply: F) -> Result<bool, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(), String>>,
+    {
+        let mut last_applied = self.last_applied_revision.lock().await;
+        if revision <= *last_applied {
+            return Ok(false);
+        }
+        *last_applied = revision;
+        apply().await?;
+        Ok(true)
+    }
+}
 
 fn available(store: &ConfigState) -> Result<&ConfigStore, String> {
     store.as_ref().map_err(ToString::to_string)
@@ -57,38 +85,84 @@ fn preferred_from_config(preferred: ConfigPreferred) -> PreferredSource {
     }
 }
 
-fn apply_runtime_sync(
+async fn apply_runtime_sync_steps<FO, FC, FR, FRFut>(
     config: &AppConfig,
-    overlay: &OverlayManager,
-    coordinator: &SourceCoordinator,
-    runtime: Option<&Ts6Runtime>,
-) -> Result<(), String> {
+    sync_overlay: FO,
+    sync_coordinator: FC,
+    sync_ts6_port: FR,
+) -> Result<(), String>
+where
+    FO: FnOnce(VoiceOverlayConfig) -> Result<(), String>,
+    FC: FnOnce(DataSourceMode, PreferredSource) -> Result<(), String>,
+    FR: FnOnce(u16) -> FRFut,
+    FRFut: Future<Output = Result<(), String>>,
+{
     let next_voice = config.overlays.voice.clone();
     let next_source_mode: DataSourceMode = config.data_source.mode.into();
     let next_preferred = preferred_from_config(config.data_source.default_preferred);
-    overlay
-        .sync_from_config(next_voice)
-        .map_err(|error| format!("配置已保存，但同步悬浮窗状态失败：{error}"))?;
-    coordinator
-        .set_mode(next_source_mode)
-        .map_err(|error| format!("配置已保存，但同步数据源模式失败：{error}"))?;
-    coordinator
-        .set_default_preferred(next_preferred)
-        .map_err(|error| format!("配置已保存，但同步默认优先源失败：{error}"))?;
-    if let Some(runtime) = runtime {
-        if runtime.port() != config.data_source.ts6_port {
-            runtime
-                .set_port(config.data_source.ts6_port)
-                .map_err(|error| format!("配置已保存，但切换 TS6 端口失败：{error}"))?;
-        }
+    let next_ts6_port = config.data_source.ts6_port;
+
+    let mut errors = Vec::new();
+    if let Err(error) = sync_overlay(next_voice) {
+        errors.push(format!("同步悬浮窗状态失败：{error}"));
     }
-    Ok(())
+    if let Err(error) = sync_coordinator(next_source_mode, next_preferred) {
+        errors.push(format!("同步数据源配置失败：{error}"));
+    }
+    if let Err(error) = sync_ts6_port(next_ts6_port).await {
+        errors.push(format!("切换 TS6 端口失败：{error}"));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "配置已保存，但运行态同步存在异常：{}",
+            errors.join("；")
+        ))
+    }
+}
+
+async fn apply_runtime_sync(
+    sync_guard: &ConfigSyncCoordinator,
+    revision: u64,
+    config: &AppConfig,
+    overlay: &OverlayManager,
+    coordinator: &SourceCoordinator,
+    runtime: Option<Arc<Ts6Runtime>>,
+) -> Result<(), String> {
+    sync_guard
+        .sync_revision(revision, || {
+            apply_runtime_sync_steps(
+                config,
+                |voice| overlay.sync_from_config(voice).map(|_| ()),
+                |mode, preferred| {
+                    coordinator
+                        .apply_data_source_config(mode, preferred)
+                        .map(|_| ())
+                        .map_err(|error| error.to_string())
+                },
+                |port| async move {
+                    if let Some(runtime) = runtime {
+                        if runtime.port() != port {
+                            runtime
+                                .set_port(port)
+                                .await
+                                .map_err(|error| error.to_string())?;
+                        }
+                    }
+                    Ok(())
+                },
+            )
+        })
+        .await
+        .map(|_| ())
 }
 
 #[tauri::command]
-pub fn update_config(
+pub async fn update_config(
     window: WebviewWindow,
     store: State<'_, ConfigState>,
+    sync_guard: State<'_, ConfigSyncCoordinator>,
     overlay: State<'_, OverlayManager>,
     coordinator: State<'_, Arc<SourceCoordinator>>,
     runtime: State<'_, Ts6RuntimeState>,
@@ -96,16 +170,25 @@ pub fn update_config(
 ) -> Result<(), String> {
     require_full_config_access(window.label())?;
     let config = AppConfig::from_wire(config).map_err(|error| error.to_string())?;
-    available(&store)?
-        .update(config.clone())
+    let (committed, revision) = available(&store)?
+        .update(config)
         .map_err(|error| error.to_string())?;
-    apply_runtime_sync(&config, &overlay, &coordinator, runtime.as_deref())
+    apply_runtime_sync(
+        &sync_guard,
+        revision,
+        &committed,
+        &overlay,
+        &coordinator,
+        runtime.as_ref().cloned(),
+    )
+    .await
 }
 
 #[tauri::command]
-pub fn patch_config(
+pub async fn patch_config(
     window: WebviewWindow,
     store: State<'_, ConfigState>,
+    sync_guard: State<'_, ConfigSyncCoordinator>,
     overlay: State<'_, OverlayManager>,
     coordinator: State<'_, Arc<SourceCoordinator>>,
     runtime: State<'_, Ts6RuntimeState>,
@@ -113,10 +196,18 @@ pub fn patch_config(
 ) -> Result<AppConfig, String> {
     require_full_config_access(window.label())?;
     let patch = AppConfigPatch::from_wire(patch).map_err(|error| error.to_string())?;
-    let merged = available(&store)?
+    let (merged, revision) = available(&store)?
         .apply_patch(patch)
         .map_err(|error| error.to_string())?;
-    apply_runtime_sync(&merged, &overlay, &coordinator, runtime.as_deref())?;
+    apply_runtime_sync(
+        &sync_guard,
+        revision,
+        &merged,
+        &overlay,
+        &coordinator,
+        runtime.as_ref().cloned(),
+    )
+    .await?;
     Ok(merged)
 }
 
@@ -164,5 +255,120 @@ mod tests {
         for label in [OVERLAY_VOICE, "overlay-lyrics", "", "Main", "main-preview"] {
             assert_eq!(require_full_config_access(label), Err(WindowAccessDenied));
         }
+    }
+
+    #[tokio::test]
+    async fn p106_stale_revision_never_overwrites_newer_runtime_sync() {
+        use std::sync::Mutex;
+
+        let sync_guard = Arc::new(ConfigSyncCoordinator::new());
+        let applied_modes = Arc::new(Mutex::new(
+            Vec::<(DataSourceMode, PreferredSource, u16)>::new(),
+        ));
+
+        let mut old_config = AppConfig::default();
+        old_config.data_source.mode = crate::config::AppConfig::default().data_source.mode;
+        old_config.data_source.ts6_port = 5901;
+
+        let mut newer_config = AppConfig::default();
+        newer_config.data_source.ts6_port = 5902;
+        newer_config.data_source.default_preferred = ConfigPreferred::Ts3;
+
+        // 新版本（revision = 2）先到达运行态同步并生效。
+        let applied_new = sync_guard
+            .sync_revision(2, || {
+                let applied_modes = Arc::clone(&applied_modes);
+                async move {
+                    apply_runtime_sync_steps(
+                        &newer_config,
+                        |_| Ok(()),
+                        |mode, preferred| {
+                            applied_modes.lock().unwrap().push((
+                                mode,
+                                preferred,
+                                newer_config.data_source.ts6_port,
+                            ));
+                            Ok(())
+                        },
+                        |_| async { Ok(()) },
+                    )
+                    .await
+                }
+            })
+            .await
+            .unwrap();
+        assert!(applied_new);
+
+        // 并发交错的旧版本（revision = 1）晚到时必须被拒绝，绝不覆盖 revision = 2 的运行态。
+        let applied_old = sync_guard
+            .sync_revision(1, || {
+                let applied_modes = Arc::clone(&applied_modes);
+                async move {
+                    apply_runtime_sync_steps(
+                        &old_config,
+                        |_| Ok(()),
+                        |mode, preferred| {
+                            applied_modes.lock().unwrap().push((
+                                mode,
+                                preferred,
+                                old_config.data_source.ts6_port,
+                            ));
+                            Ok(())
+                        },
+                        |_| async { Ok(()) },
+                    )
+                    .await
+                }
+            })
+            .await
+            .unwrap();
+        assert!(!applied_old);
+
+        let recorded = applied_modes.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![(DataSourceMode::Auto, PreferredSource::Ts3, 5902)]
+        );
+    }
+
+    #[tokio::test]
+    async fn p106_runtime_sync_aggregates_all_subsystem_errors_without_short_circuiting() {
+        use std::sync::Mutex;
+
+        let mut config = AppConfig::default();
+        config.data_source.ts6_port = 6100;
+        let mut coordinator_called = false;
+        let ts6_port_seen = Arc::new(Mutex::new(None::<u16>));
+        let port_sink = Arc::clone(&ts6_port_seen);
+
+        let result = apply_runtime_sync_steps(
+            &config,
+            |_| Err("悬浮窗句柄暂不可用".into()),
+            |_mode, _preferred| {
+                coordinator_called = true;
+                Ok(())
+            },
+            |port| {
+                let port_sink = Arc::clone(&port_sink);
+                async move {
+                    *port_sink.lock().unwrap() = Some(port);
+                    Err("TS6 运行时适配器已停止".into())
+                }
+            },
+        )
+        .await;
+
+        assert!(
+            coordinator_called,
+            "Overlay 失败不得跳过 SourceCoordinator 同步"
+        );
+        assert_eq!(
+            *ts6_port_seen.lock().unwrap(),
+            Some(6100),
+            "Overlay 失败不得跳过 Ts6Runtime 端口同步"
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains("同步悬浮窗状态失败"), "error={error}");
+        assert!(error.contains("切换 TS6 端口失败"), "error={error}");
     }
 }

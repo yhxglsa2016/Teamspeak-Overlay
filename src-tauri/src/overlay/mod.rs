@@ -360,7 +360,7 @@ impl OverlayManager {
         if let Ok(store) = self.app.state::<ConfigState>().as_ref() {
             let mut cfg = store.get().map_err(|error| error.to_string())?;
             cfg.overlays.voice.visible = visible;
-            store.update(cfg).map_err(|error| error.to_string())?;
+            let _ = store.update(cfg).map_err(|error| error.to_string())?;
         }
 
         let should_show = {

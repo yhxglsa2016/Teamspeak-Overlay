@@ -328,12 +328,15 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
   }
 
   async function handleRepairTs6Pairing() {
+    if (ts6RepairBusy || sourceStatus?.ts6.authState === "awaiting_approval") {
+      return;
+    }
     setTs6RepairBusy(true);
     setError("");
     setNotice("");
     try {
       await invoke("repair_ts6_pairing");
-      setNotice("已清除本地授权密钥并发起重新配对，请在 TS6 客户端弹窗中点击「允许」");
+      setNotice("已清除本地密钥并重新发起连接，请在 TS6 客户端确认授权");
       void invoke<SourceStatus>("get_source_status").then(
         (status) => setSourceStatus(status),
         () => undefined,

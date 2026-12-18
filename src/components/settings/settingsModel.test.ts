@@ -13,6 +13,7 @@ import {
   MOCK_PRESET_BUTTONS,
   MOCK_SCRIPT_BUTTONS,
   PREFERRED_SOURCE_OPTIONS,
+  TS6_REPAIR_AWAITING_HINT,
   TS6_REPAIR_BUSY_LABEL,
   TS6_REPAIR_BUTTON_LABEL,
   TS6_REVOKE_GUIDANCE,
@@ -527,6 +528,7 @@ test("describes all nine TS6 auth states with badges guidance and repair state",
 
   for (const item of cases) {
     const status = makeSourceStatus({
+      activeSource: item.ready ? "ts6" : "none",
       ts6: {
         authState: item.authState,
         inServer: item.inServer,
@@ -540,12 +542,56 @@ test("describes all nine TS6 auth states with badges guidance and repair state",
     expect(details.inServer).toBe(item.inServer);
     expect(details.ready).toBe(item.ready);
     expect(details.lastError).toBeNull();
+    const isAwaiting = item.authState === "awaiting_approval";
     expect(details.repair).toEqual({
       label: TS6_REPAIR_BUTTON_LABEL,
-      disabled: false,
+      disabled: isAwaiting,
+      disabledReason: isAwaiting ? TS6_REPAIR_AWAITING_HINT : null,
       showRevokeHint: item.authState === "rejected",
     });
   }
+
+  const awaiting = describeTs6Status(
+    makeSourceStatus({
+      ts6: { authState: "awaiting_approval", inServer: false, ready: false, lastError: null },
+    }),
+  );
+  expect(awaiting.repair.disabled).toBe(true);
+  expect(awaiting.repair.disabledReason).toContain("等待 TS6 客户端授权确认");
+
+  const readyDriving = describeTs6Status(
+    makeSourceStatus({
+      activeSource: "ts6",
+      ts6: { authState: "ready", inServer: true, ready: true, lastError: null },
+    }),
+  );
+  expect(readyDriving.guidance).toContain("已实时驱动语音悬浮窗");
+
+  const readyUnderMock = describeTs6Status(
+    makeSourceStatus({
+      activeSource: "mock",
+      mockEnabled: true,
+      ts6: { authState: "ready", inServer: true, ready: true, lastError: null },
+    }),
+  );
+  expect(readyUnderMock.guidance).toContain("已就绪（当前由 Mock 模拟预览接管）");
+
+  const readyInactiveTs3 = describeTs6Status(
+    makeSourceStatus({
+      activeSource: "ts3",
+      ts6: { authState: "ready", inServer: true, ready: true, lastError: null },
+    }),
+  );
+  expect(readyInactiveTs3.guidance).toContain("后台已就绪（当前未作为活动数据源）");
+
+  const readyManualLockedOut = describeTs6Status(
+    makeSourceStatus({
+      mode: "ts3",
+      activeSource: "none",
+      ts6: { authState: "ready", inServer: true, ready: true, lastError: null },
+    }),
+  );
+  expect(readyManualLockedOut.guidance).toContain("后台已就绪（当前未作为活动数据源）");
 
   const readySyncing = describeTs6Status(
     makeSourceStatus({
@@ -569,6 +615,7 @@ test("describes all nine TS6 auth states with badges guidance and repair state",
   expect(rejected.repair).toEqual({
     label: TS6_REPAIR_BUSY_LABEL,
     disabled: true,
+    disabledReason: null,
     showRevokeHint: true,
   });
   expect(TS6_REVOKE_GUIDANCE).toContain("Settings → Remote Apps");
@@ -580,6 +627,7 @@ test("describes all nine TS6 auth states with badges guidance and repair state",
   expect(loading.repair).toEqual({
     label: TS6_REPAIR_BUTTON_LABEL,
     disabled: true,
+    disabledReason: null,
     showRevokeHint: false,
   });
 });

@@ -8,7 +8,7 @@ use std::{
     fmt,
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -18,7 +18,7 @@ use serde::Serialize;
 use serde_json::Value;
 use thiserror::Error;
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
     time::{sleep, Instant, Sleep},
 };
@@ -63,6 +63,12 @@ pub enum AuthError {
     InvalidTimeout,
     #[error("TS6 退避配置无效")]
     InvalidBackoff,
+    #[error("正在等待 TS6 客户端授权确认，请先在 TS6 弹窗中处理当前请求")]
+    AwaitingApproval,
+    #[error("正在执行重新配对，请勿重复操作")]
+    RepairInProgress,
+    #[error("清除本地 TS6 授权密钥失败，未发起重新配对")]
+    KeyClearFailed,
 }
 
 pub fn is_valid_app_identifier(identifier: &str) -> bool {
@@ -267,6 +273,7 @@ pub enum AuthInput {
     },
     BeginSynchronizing,
     SyncReady,
+    ProtocolIncompatible,
     Repair,
     Stop,
 }
@@ -305,6 +312,7 @@ impl fmt::Debug for AuthInput {
                 .finish(),
             Self::BeginSynchronizing => formatter.write_str("BeginSynchronizing"),
             Self::SyncReady => formatter.write_str("SyncReady"),
+            Self::ProtocolIncompatible => formatter.write_str("ProtocolIncompatible"),
             Self::Repair => formatter.write_str("Repair"),
             Self::Stop => formatter.write_str("Stop"),
         }
@@ -359,6 +367,22 @@ impl Default for AuthMachine {
 impl AuthMachine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_initial_state(state: Ts6AuthState, last_error: Option<String>) -> Self {
+        Self {
+            state,
+            retry_attempt: 0,
+            last_error,
+            pairing_flow: false,
+        }
+    }
+
+    fn halt_with_error(&mut self, error: String) {
+        self.state = Disconnected;
+        self.retry_attempt = 0;
+        self.last_error = Some(error);
+        self.pairing_flow = false;
     }
 
     pub fn state(&self) -> Ts6AuthState {
@@ -570,6 +594,16 @@ impl AuthMachine {
                     Err(AuthTransitionError)
                 }
             }
+            AuthInput::ProtocolIncompatible => match self.state {
+                Authenticated | Synchronizing | Ready => {
+                    self.state = Incompatible;
+                    self.last_error =
+                        Some("TS6 协议响应结构不兼容（分类码：PROTOCOL_INCOMPATIBLE）".into());
+                    self.pairing_flow = false;
+                    Ok(effects)
+                }
+                _ => Err(AuthTransitionError),
+            },
         }
     }
 }
@@ -773,17 +807,34 @@ fn sanitize_downstream_frame(text: &str) -> Option<String> {
 
 #[derive(Debug)]
 enum AuthCommand {
-    Repair,
-    BeginSynchronizing { connection_gen: Option<u64> },
-    SyncReady { connection_gen: Option<u64> },
+    Repair {
+        reply: oneshot::Sender<Result<u64, AuthError>>,
+    },
+    BeginSynchronizing {
+        connection_gen: Option<u64>,
+    },
+    SyncReady {
+        connection_gen: Option<u64>,
+    },
+    MarkIncompatible {
+        connection_gen: Option<u64>,
+    },
     Stop,
+}
+
+struct RepairFlightGuard<'a>(&'a AtomicBool);
+
+impl Drop for RepairFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 pub struct Ts6AuthClient {
     status: watch::Receiver<AuthStatus>,
     events: mpsc::Receiver<Ts6AuthEvent>,
     commands: mpsc::UnboundedSender<AuthCommand>,
-    next_gen: Arc<AtomicU64>,
+    repair_in_flight: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -799,25 +850,43 @@ impl fmt::Debug for Ts6AuthClient {
 impl Ts6AuthClient {
     /// Start the authentication supervisor task. Requires an active Tokio runtime.
     pub fn spawn(config: Ts6AuthConfig, store: Ts6ApiKeyStore) -> Result<Self, AuthError> {
+        Self::spawn_with_initial_status(config, store, Disconnected, None)
+    }
+
+    /// Start the authentication supervisor task with an explicit initial status (e.g., preserving
+    /// `Rejected` across port switches so no unsolicited authorization prompt is triggered).
+    pub(crate) fn spawn_with_initial_status(
+        config: Ts6AuthConfig,
+        store: Ts6ApiKeyStore,
+        initial_state: Ts6AuthState,
+        initial_error: Option<String>,
+    ) -> Result<Self, AuthError> {
         config.validate()?;
         let handle = tokio::runtime::Handle::try_current().map_err(|_| AuthError::NoRuntime)?;
-        let (status_tx, status_rx) = watch::channel(AuthStatus::default());
+        let initial_status = AuthStatus {
+            connection_gen: 0,
+            state: initial_state,
+            last_error: initial_error.clone(),
+        };
+        let (status_tx, status_rx) = watch::channel(initial_status);
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::channel(AUTH_EVENT_CHANNEL_CAPACITY);
         let next_gen = Arc::new(AtomicU64::new(1));
         let join = handle.spawn(run_supervisor(
             config,
             store,
+            initial_state,
+            initial_error,
             command_rx,
             status_tx,
             event_tx,
-            Arc::clone(&next_gen),
+            next_gen,
         ));
         Ok(Self {
             status: status_rx,
             events: event_rx,
             commands: command_tx,
-            next_gen,
+            repair_in_flight: Arc::new(AtomicBool::new(false)),
             join: Some(join),
         })
     }
@@ -836,17 +905,29 @@ impl Ts6AuthClient {
         &mut self.events
     }
 
-    /// Explicit re-pairing: clears the stored key and immediately reconnects in pairing mode.
-    pub fn repair(&self) -> Result<(), AuthError> {
-        self.repair_with_barrier().map(|_| ())
+    /// Explicit re-pairing: waits for old transport shutdown and DPAPI key deletion, then
+    /// reconnects in pairing mode. Rejects concurrent calls and calls during `AwaitingApproval`.
+    pub async fn repair(&self) -> Result<(), AuthError> {
+        self.repair_with_barrier().await.map(|_| ())
     }
 
     /// Explicit re-pairing returning a generation barrier strictly below the next connection's
     /// `connection_gen`, allowing callers to discard any queued events from older connections.
-    pub(crate) fn repair_with_barrier(&self) -> Result<u64, AuthError> {
-        let barrier = self.next_gen.fetch_add(1, Ordering::AcqRel);
-        self.send_command(AuthCommand::Repair)?;
-        Ok(barrier)
+    pub(crate) async fn repair_with_barrier(&self) -> Result<u64, AuthError> {
+        if self.status().state == AwaitingApproval {
+            return Err(AuthError::AwaitingApproval);
+        }
+        if self
+            .repair_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(AuthError::RepairInProgress);
+        }
+        let _guard = RepairFlightGuard(&self.repair_in_flight);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_command(AuthCommand::Repair { reply: reply_tx })?;
+        reply_rx.await.map_err(|_| AuthError::Unavailable)?
     }
 
     /// Advance from `Authenticated` to `Synchronizing` when channel parsing starts.
@@ -871,6 +952,14 @@ impl Ts6AuthClient {
 
     pub(crate) fn mark_sync_ready_for(&self, connection_gen: u64) -> Result<(), AuthError> {
         self.send_command(AuthCommand::SyncReady {
+            connection_gen: Some(connection_gen),
+        })
+    }
+
+    /// Advance to `Incompatible` and halt automatic retries when post-auth protocol payload
+    /// validation detects structural incompatibility.
+    pub(crate) fn mark_incompatible_for(&self, connection_gen: u64) -> Result<(), AuthError> {
+        self.send_command(AuthCommand::MarkIncompatible {
             connection_gen: Some(connection_gen),
         })
     }
@@ -986,32 +1075,46 @@ fn perform_repair(
     machine: &mut AuthMachine,
     status_tx: &watch::Sender<AuthStatus>,
     event_tx: &mpsc::Sender<Ts6AuthEvent>,
+    next_gen: &AtomicU64,
     connection_gen: u64,
-) {
+) -> Result<u64, AuthError> {
     match store.clear() {
         Ok(true) => tracing::info!("已清除本地 TS6 授权密钥，准备重新配对"),
         Ok(false) => {}
-        Err(error) => tracing::warn!(%error, "清除本地 TS6 授权密钥失败"),
+        Err(error) => {
+            tracing::warn!(%error, "清除本地 TS6 授权密钥失败，中止重新配对");
+            return Err(AuthError::KeyClearFailed);
+        }
     }
+    let barrier = next_gen.fetch_add(1, Ordering::AcqRel);
     *cached_key = None;
     if let Ok(effects) = machine.step(AuthInput::Repair) {
         apply_key_effects(store, cached_key, &effects);
     }
     publish_status(status_tx, event_tx, machine, connection_gen);
+    Ok(barrier)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_supervisor(
     config: Ts6AuthConfig,
     store: Ts6ApiKeyStore,
+    initial_state: Ts6AuthState,
+    initial_error: Option<String>,
     mut command_rx: mpsc::UnboundedReceiver<AuthCommand>,
     status_tx: watch::Sender<AuthStatus>,
     event_tx: mpsc::Sender<Ts6AuthEvent>,
     next_gen: Arc<AtomicU64>,
 ) {
-    let mut machine = AuthMachine::new();
+    let mut machine = AuthMachine::with_initial_state(initial_state, initial_error);
     let mut cached_key = load_initial_key(&store);
     let mut current_gen: u64 = 0;
-    let mut mode = RunMode::StartConnect;
+    let mut mode = if matches!(machine.state(), Rejected | Incompatible) {
+        publish_status(&status_tx, &event_tx, &machine, current_gen);
+        RunMode::WaitCommands
+    } else {
+        RunMode::StartConnect
+    };
 
     'outer: loop {
         match mode {
@@ -1036,6 +1139,7 @@ async fn run_supervisor(
                             cached_key: &mut cached_key,
                             status_tx: &status_tx,
                             event_tx: &event_tx,
+                            next_gen: &next_gen,
                             command_rx: &mut command_rx,
                             transport: Some(transport),
                             events: Some(events),
@@ -1087,17 +1191,31 @@ async fn run_supervisor(
                                     publish_status(&status_tx, &event_tx, &machine, current_gen);
                                     break 'outer;
                                 }
-                                Some(AuthCommand::Repair) => {
-                                    perform_repair(
+                                Some(AuthCommand::Repair { reply }) => {
+                                    match perform_repair(
                                         &store,
                                         &mut cached_key,
                                         &mut machine,
                                         &status_tx,
                                         &event_tx,
+                                        &next_gen,
                                         current_gen,
-                                    );
-                                    mode = RunMode::StartConnect;
-                                    break;
+                                    ) {
+                                        Ok(barrier) => {
+                                            let _ = reply.send(Ok(barrier));
+                                            mode = RunMode::StartConnect;
+                                            break;
+                                        }
+                                        Err(error) => {
+                                            machine.halt_with_error(
+                                                "清除本地 TS6 授权密钥失败，未发起重新配对（分类码：KEY_CLEAR_FAILED）".into(),
+                                            );
+                                            publish_status(&status_tx, &event_tx, &machine, current_gen);
+                                            let _ = reply.send(Err(error));
+                                            mode = RunMode::WaitCommands;
+                                            break;
+                                        }
+                                    }
                                 }
                                 Some(AuthCommand::BeginSynchronizing { connection_gen }) => {
                                     if connection_gen.is_none_or(|gen| gen == current_gen)
@@ -1111,6 +1229,15 @@ async fn run_supervisor(
                                         && machine.step(AuthInput::SyncReady).is_ok()
                                     {
                                         publish_status(&status_tx, &event_tx, &machine, current_gen);
+                                    }
+                                }
+                                Some(AuthCommand::MarkIncompatible { connection_gen }) => {
+                                    if connection_gen.is_none_or(|gen| gen == current_gen)
+                                        && machine.step(AuthInput::ProtocolIncompatible).is_ok()
+                                    {
+                                        publish_status(&status_tx, &event_tx, &machine, current_gen);
+                                        mode = RunMode::WaitCommands;
+                                        break;
                                     }
                                 }
                             }
@@ -1129,17 +1256,25 @@ async fn run_supervisor(
                         publish_status(&status_tx, &event_tx, &machine, current_gen);
                         break 'outer;
                     }
-                    Some(AuthCommand::Repair) => {
-                        perform_repair(
+                    Some(AuthCommand::Repair { reply }) => {
+                        match perform_repair(
                             &store,
                             &mut cached_key,
                             &mut machine,
                             &status_tx,
                             &event_tx,
+                            &next_gen,
                             current_gen,
-                        );
-                        mode = RunMode::StartConnect;
-                        break;
+                        ) {
+                            Ok(barrier) => {
+                                let _ = reply.send(Ok(barrier));
+                                mode = RunMode::StartConnect;
+                                break;
+                            }
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                            }
+                        }
                     }
                     Some(AuthCommand::BeginSynchronizing { connection_gen }) => {
                         if connection_gen.is_none_or(|gen| gen == current_gen)
@@ -1151,6 +1286,13 @@ async fn run_supervisor(
                     Some(AuthCommand::SyncReady { connection_gen }) => {
                         if connection_gen.is_none_or(|gen| gen == current_gen)
                             && machine.step(AuthInput::SyncReady).is_ok()
+                        {
+                            publish_status(&status_tx, &event_tx, &machine, current_gen);
+                        }
+                    }
+                    Some(AuthCommand::MarkIncompatible { connection_gen }) => {
+                        if connection_gen.is_none_or(|gen| gen == current_gen)
+                            && machine.step(AuthInput::ProtocolIncompatible).is_ok()
                         {
                             publish_status(&status_tx, &event_tx, &machine, current_gen);
                         }
@@ -1169,6 +1311,7 @@ struct Session<'a> {
     cached_key: &'a mut Option<String>,
     status_tx: &'a watch::Sender<AuthStatus>,
     event_tx: &'a mpsc::Sender<Ts6AuthEvent>,
+    next_gen: &'a AtomicU64,
     command_rx: &'a mut mpsc::UnboundedReceiver<AuthCommand>,
     transport: Option<TransportClient>,
     events: Option<mpsc::Receiver<TransportEvent>>,
@@ -1244,17 +1387,35 @@ impl<'a> Session<'a> {
                 self.close_transport().await;
                 Some(SessionOutcome::Stopped)
             }
-            Some(AuthCommand::Repair) => {
+            Some(AuthCommand::Repair { reply }) => {
+                if self.machine.state() == AwaitingApproval {
+                    let _ = reply.send(Err(AuthError::AwaitingApproval));
+                    return None;
+                }
                 self.close_transport().await;
-                perform_repair(
+                match perform_repair(
                     self.store,
                     self.cached_key,
                     self.machine,
                     self.status_tx,
                     self.event_tx,
+                    self.next_gen,
                     self.connection_gen,
-                );
-                Some(SessionOutcome::RestartImmediate)
+                ) {
+                    Ok(barrier) => {
+                        let _ = reply.send(Ok(barrier));
+                        Some(SessionOutcome::RestartImmediate)
+                    }
+                    Err(error) => {
+                        self.machine.halt_with_error(
+                            "清除本地 TS6 授权密钥失败，未发起重新配对（分类码：KEY_CLEAR_FAILED）"
+                                .into(),
+                        );
+                        self.publish();
+                        let _ = reply.send(Err(error));
+                        Some(SessionOutcome::Halted)
+                    }
+                }
             }
             Some(AuthCommand::BeginSynchronizing { connection_gen }) => {
                 if connection_gen.is_none_or(|gen| gen == self.connection_gen)
@@ -1269,6 +1430,20 @@ impl<'a> Session<'a> {
                     && self.machine.step(AuthInput::SyncReady).is_ok()
                 {
                     self.publish();
+                }
+                None
+            }
+            Some(AuthCommand::MarkIncompatible { connection_gen }) => {
+                if connection_gen.is_none_or(|gen| gen == self.connection_gen)
+                    && self.machine.step(AuthInput::ProtocolIncompatible).is_ok()
+                {
+                    self.publish();
+                    self.close_transport().await;
+                    tracing::warn!(
+                        connection_gen = self.connection_gen,
+                        "TS6 协议负载不兼容，已停止自动重试"
+                    );
+                    return Some(SessionOutcome::Halted);
                 }
                 None
             }
@@ -2065,7 +2240,7 @@ mod tests {
         assert_eq!(server.accepts.load(Ordering::SeqCst), 1);
         assert!(request_rx.try_recv().is_err(), "must not re-request auth");
 
-        client.repair()?;
+        client.repair().await?;
         let second_request = tokio::time::timeout(Duration::from_secs(2), request_rx.recv())
             .await
             .map_err(|_| "second request timeout")?
@@ -2372,7 +2547,7 @@ mod tests {
         assert!(!err.contains(SECRET));
         assert!(err.contains("AUTH_REJECTED"));
 
-        client.repair()?;
+        client.repair().await?;
 
         // 从统一有序事件流中依次读取 Authenticated、2 条脱敏帧与 Disconnected，避免 watch 合并跳过中间态。
         let mut received_frames = Vec::new();
@@ -2459,7 +2634,7 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), flooded.notified()).await;
 
         let repair_started = StdInstant::now();
-        let barrier = client.repair_with_barrier()?;
+        let barrier = client.repair_with_barrier().await?;
         // 清理旧代号积压事件后，新代号应迅速完成重连并进入 Authenticated。
         while client.events().try_recv().is_ok() {}
         let deadline = StdInstant::now() + Duration::from_secs(1);

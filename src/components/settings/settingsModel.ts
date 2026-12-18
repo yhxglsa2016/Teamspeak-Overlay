@@ -395,6 +395,8 @@ export class ConfigPatchScheduler {
 
 export const TS6_REPAIR_BUTTON_LABEL = "重新配对";
 export const TS6_REPAIR_BUSY_LABEL = "配对中…";
+export const TS6_REPAIR_AWAITING_HINT =
+  "正在等待 TS6 客户端授权确认，请先在 TS6 弹窗中处理当前请求，期间不可重复发起配对。";
 export const TS6_REVOKE_GUIDANCE =
   "请在 TeamSpeak 客户端 Settings → Remote Apps 中撤销该应用的旧授权记录，然后点击「重新配对」重新发起授权。";
 
@@ -407,6 +409,7 @@ export interface Ts6StatusDetails {
   repair: {
     label: string;
     disabled: boolean;
+    disabledReason: string | null;
     showRevokeHint: boolean;
   };
 }
@@ -452,8 +455,14 @@ export function ts6StatusGuidance(status: SourceStatus): string {
     case "synchronizing":
       return "已授权，正在等待进入服务器频道并同步当前成员、发言与属性状态；同步完成前不会生成进出动态。";
     case "ready":
-      if (ready && inServer) {
-        return "TS6 频道同步完成，当前频道成员与发言状态已实时驱动语音悬浮窗。";
+      if (ready) {
+        if (status.activeSource === "ts6") {
+          return "TS6 频道同步完成，当前频道成员与发言状态已实时驱动语音悬浮窗。";
+        }
+        if (status.activeSource === "mock") {
+          return "TS6 频道同步已就绪（当前由 Mock 模拟预览接管），关闭 Mock 后将自动恢复。";
+        }
+        return "TS6 频道同步后台已就绪（当前未作为活动数据源）。";
       }
       if (inServer) {
         return "已授权并进入服务器，正在等待当前频道成员同步完成。";
@@ -480,11 +489,13 @@ export function describeTs6Status(
       repair: {
         label: TS6_REPAIR_BUTTON_LABEL,
         disabled: true,
+        disabledReason: null,
         showRevokeHint: false,
       },
     };
   }
   const ts6 = status.ts6;
+  const awaitingApproval = ts6.authState === "awaiting_approval";
   return {
     pill: ts6StatusPill(status),
     guidance: ts6StatusGuidance(status),
@@ -493,7 +504,8 @@ export function describeTs6Status(
     lastError: ts6.lastError,
     repair: {
       label: busy ? TS6_REPAIR_BUSY_LABEL : TS6_REPAIR_BUTTON_LABEL,
-      disabled: busy,
+      disabled: busy || awaitingApproval,
+      disabledReason: awaitingApproval ? TS6_REPAIR_AWAITING_HINT : null,
       showRevokeHint: ts6.authState === "rejected",
     },
   };
