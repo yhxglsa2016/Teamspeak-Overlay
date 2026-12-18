@@ -1,0 +1,273 @@
+//! 单个已连接 TS3 Bridge 会话的协议状态处理。
+//!
+//! 会话负责握手、未认证拦截、单会话占用、数据帧 `bridgeSessionId`/`seq` 校验、
+//! 快照分片重组、语音会话隔离与重同步请求生成，不直接触碰网络或上层语音存储。
+
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
+use super::auth::{auth_error, HandshakeStep, ServerHandshake};
+use super::protocol::{
+    AuthErrorCode, DataFrameHeader, DeltaFrame, DeltaPayload, Message, ResyncReason, ResyncReq,
+    SnapshotChunk, SnapshotFrame, SnapshotPayload, SnapshotReassembler,
+};
+
+/// Bridge Server 向上层输出的无敏感凭据事件。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BridgeEvent {
+    /// 插件完成双向鉴权并成功占用唯一会话槽位。
+    Authenticated {
+        bridge_session_id: String,
+        plugin_version: String,
+    },
+    /// 完整快照或分片重组完成的快照。
+    Snapshot {
+        bridge_session_id: String,
+        voice_session_id: u64,
+        payload: SnapshotPayload,
+    },
+    /// 与当前语音会话匹配的增量事件。
+    Delta {
+        bridge_session_id: String,
+        voice_session_id: u64,
+        payload: DeltaPayload,
+    },
+    /// 已认证连接结束并释放唯一会话。
+    Disconnected { bridge_session_id: String },
+}
+
+#[derive(Default)]
+pub(crate) struct SessionOutcome {
+    pub(crate) responses: Vec<Message>,
+    pub(crate) events: Vec<BridgeEvent>,
+    pub(crate) close: bool,
+}
+
+struct ActiveSessionGuard {
+    slot: Arc<AtomicBool>,
+}
+
+impl Drop for ActiveSessionGuard {
+    fn drop(&mut self) {
+        self.slot.store(false, Ordering::Release);
+    }
+}
+
+/// 维护单个 TCP 连接的全部协议状态。
+pub struct BridgeSession {
+    handshake: ServerHandshake,
+    active_slot: Arc<AtomicBool>,
+    active_guard: Option<ActiveSessionGuard>,
+    bridge_session_id: Option<String>,
+    last_accepted_seq: u64,
+    voice_session_id: Option<u64>,
+    reassembler: SnapshotReassembler,
+}
+
+impl BridgeSession {
+    pub(crate) fn new(token: Arc<[u8; 32]>, active_slot: Arc<AtomicBool>) -> Self {
+        Self {
+            handshake: ServerHandshake::new(token),
+            active_slot,
+            active_guard: None,
+            bridge_session_id: None,
+            last_accepted_seq: 0,
+            voice_session_id: None,
+            reassembler: SnapshotReassembler::new(),
+        }
+    }
+
+    pub(crate) fn is_authenticated(&self) -> bool {
+        self.bridge_session_id.is_some()
+    }
+
+    pub(crate) fn bridge_session_id(&self) -> Option<&str> {
+        self.bridge_session_id.as_deref()
+    }
+
+    pub(crate) fn handle_message(&mut self, message: Message) -> SessionOutcome {
+        let mut outcome = SessionOutcome::default();
+        if !self.is_authenticated() {
+            self.handle_handshake(message, &mut outcome);
+            return outcome;
+        }
+
+        match message {
+            Message::Ping(ping) => {
+                outcome
+                    .responses
+                    .push(Message::Pong(super::protocol::Pong { ts_ms: ping.ts_ms }));
+            }
+            Message::Pong(_) => {}
+            Message::Snapshot(frame) => self.handle_snapshot(frame, &mut outcome),
+            Message::SnapshotChunk(chunk) => self.handle_chunk(chunk, &mut outcome),
+            Message::Delta(frame) => self.handle_delta(frame, &mut outcome),
+            Message::ResyncReq(_) => {}
+            _ => {
+                outcome.close = true;
+            }
+        }
+        outcome
+    }
+
+    fn handle_handshake(&mut self, message: Message, outcome: &mut SessionOutcome) {
+        match self.handshake.process(message) {
+            HandshakeStep::Challenge(challenge) => {
+                if self.active_slot.load(Ordering::Acquire) {
+                    tracing::warn!(code = "busy", "已有活跃的 TS3 Bridge 插件会话，拒绝新连接");
+                    outcome.responses.push(Message::AuthErr(auth_error(
+                        AuthErrorCode::Busy,
+                        "已存在活跃的已认证插件会话",
+                    )));
+                    outcome.close = true;
+                } else {
+                    outcome.responses.push(Message::Challenge(challenge));
+                }
+            }
+            HandshakeStep::Authenticated {
+                auth_ok,
+                plugin_version,
+            } => {
+                if self
+                    .active_slot
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    self.active_guard = Some(ActiveSessionGuard {
+                        slot: Arc::clone(&self.active_slot),
+                    });
+                    let bridge_session_id = auth_ok.bridge_session_id.clone();
+                    self.bridge_session_id = Some(bridge_session_id.clone());
+                    outcome.responses.push(Message::AuthOk(auth_ok));
+                    outcome.events.push(BridgeEvent::Authenticated {
+                        bridge_session_id,
+                        plugin_version,
+                    });
+                } else {
+                    tracing::warn!(code = "busy", "已有活跃的 TS3 Bridge 插件会话，拒绝新连接");
+                    outcome.responses.push(Message::AuthErr(auth_error(
+                        AuthErrorCode::Busy,
+                        "已存在活跃的已认证插件会话",
+                    )));
+                    outcome.close = true;
+                }
+            }
+            HandshakeStep::Reject(error) => {
+                tracing::warn!(code = error.code.as_str(), "TS3 Bridge 插件握手鉴权失败");
+                outcome.responses.push(Message::AuthErr(error));
+                outcome.close = true;
+            }
+        }
+    }
+
+    fn validate_data_header(
+        &mut self,
+        header: &DataFrameHeader,
+        outcome: &mut SessionOutcome,
+    ) -> bool {
+        let Some(current_session) = self.bridge_session_id.as_deref() else {
+            outcome.close = true;
+            return false;
+        };
+        if header.bridge_session_id != current_session {
+            tracing::warn!("TS3 Bridge 数据帧的 bridgeSessionId 与当前会话不匹配，断开连接");
+            outcome.close = true;
+            return false;
+        }
+        let Some(expected_seq) = self.last_accepted_seq.checked_add(1) else {
+            tracing::warn!("TS3 Bridge 数据帧序号耗尽，断开连接");
+            outcome.close = true;
+            return false;
+        };
+        if header.seq != expected_seq {
+            self.reassembler.reset();
+            self.send_resync(ResyncReason::SeqGap, outcome);
+            tracing::debug!("TS3 Bridge 数据帧序号断层，已请求插件重发快照");
+            return false;
+        }
+        self.last_accepted_seq = header.seq;
+        true
+    }
+
+    fn send_resync(&self, reason: ResyncReason, outcome: &mut SessionOutcome) {
+        if let Some(bridge_session_id) = self.bridge_session_id.clone() {
+            outcome.responses.push(Message::ResyncReq(ResyncReq {
+                bridge_session_id,
+                reason,
+            }));
+        }
+    }
+
+    fn handle_snapshot(&mut self, frame: SnapshotFrame, outcome: &mut SessionOutcome) {
+        if !self.validate_data_header(&frame.header, outcome) {
+            return;
+        }
+        self.reassembler.reset();
+        self.voice_session_id = Some(frame.header.voice_session_id);
+        let Some(bridge_session_id) = self.bridge_session_id.clone() else {
+            outcome.close = true;
+            return;
+        };
+        outcome.events.push(BridgeEvent::Snapshot {
+            bridge_session_id,
+            voice_session_id: frame.header.voice_session_id,
+            payload: frame.payload,
+        });
+    }
+
+    fn handle_chunk(&mut self, chunk: SnapshotChunk, outcome: &mut SessionOutcome) {
+        if !self.validate_data_header(&chunk.header, outcome) {
+            return;
+        }
+        match self.reassembler.push(&chunk) {
+            Ok(Some(assembled)) => {
+                self.voice_session_id = Some(assembled.voice_session_id);
+                let Some(bridge_session_id) = self.bridge_session_id.clone() else {
+                    outcome.close = true;
+                    return;
+                };
+                outcome.events.push(BridgeEvent::Snapshot {
+                    bridge_session_id,
+                    voice_session_id: assembled.voice_session_id,
+                    payload: assembled.payload,
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.reassembler.reset();
+                tracing::warn!(
+                    code = error.code(),
+                    "拒绝 TS3 Bridge 快照分片并请求插件重同步"
+                );
+                self.send_resync(ResyncReason::ServerRequest, outcome);
+            }
+        }
+    }
+
+    fn handle_delta(&mut self, frame: DeltaFrame, outcome: &mut SessionOutcome) {
+        if !self.validate_data_header(&frame.header, outcome) {
+            return;
+        }
+        match self.voice_session_id {
+            None => {
+                self.send_resync(ResyncReason::ServerRequest, outcome);
+            }
+            Some(current) if current != frame.header.voice_session_id => {
+                // 延迟到达的旧语音会话增量直接丢弃，不污染当前会话。
+            }
+            Some(_) => {
+                let Some(bridge_session_id) = self.bridge_session_id.clone() else {
+                    outcome.close = true;
+                    return;
+                };
+                outcome.events.push(BridgeEvent::Delta {
+                    bridge_session_id,
+                    voice_session_id: frame.header.voice_session_id,
+                    payload: frame.payload,
+                });
+            }
+        }
+    }
+}
