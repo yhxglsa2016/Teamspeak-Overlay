@@ -9,7 +9,7 @@
 | **T601 后入服初始化** | **PASS** | 新版白名单实机样本（`t601-t604-join-later-and-dual-server.ndjson`）完整记录：未入服 `auth` 返回 `connections: []`、`currentConnectionId: 0`；入服依次推送 `connectStatusChanged`（`status: 1→2→3→4`，其中 `status: 2/3/4` 通过 `info.clientId` 下发自身 ID）→ `serverPropertiesUpdated` → `channels` → `clientMoved`（频道 ID 为十进制字符串，成员早于订阅完成到达）→ `channelsSubscribed` → `clientSelfPropertyUpdated` → `clientPropertiesUpdated`。 |
 | **T602 已在服快照** | **PASS** | `auth`（如 `seq 174`）直接返回 `connections: [{ id, clientId, status: 4, channelInfos, clientInfos, properties }]`，`clientInfos` 元素字段为 `channelId`、`id`、`properties`。**关键发现**：用户停留在 TS6 设置页时 `currentConnectionId` 可能为 `0`，M2 须回退选择 `connections` 中首个 `status === 4` 的活跃连接。 |
 | **T603 授权与重连** | **PASS** | 首次配对拒绝时，TS6 6.0.0 直接以 `close(code: 1006)` 断开 WS（无 JSON 错误帧）；允许返回 `status.code === 0` 与 `apiKey`；断线后携已有 `apiKey` 静默重连（`seq 172→174`）无弹窗通过。 |
-| **T604 双服务器并发与 Tab 切换** | **PASS** | 样本 `t601-t604-join-later-and-dual-server.ndjson` 实采双服务器同时在线（`connectionId: 1` 含 3 名成员，`connectionId: 8` 含 12 名成员）并完成 A→B→A 切换与 B 断开（`status: 0`）：两连接各自独立推送携带 `connectionId` 的事件，均遵循 `channels → clientMoved → channelsSubscribed` 顺序；切换 Tab 未观察到 `currentConnectionIdChanged` 独立事件，M2 须以 `connectionId` 严格隔离会话。 |
+| **T604 双服务器并发与 Tab 切换** | **PASS（ID 复用转 M2-T2 夹具）** | 样本 `t601-t604-join-later-and-dual-server.ndjson` 实采双服务器同时在线（`connectionId: 1` 含 3 名成员，`connectionId: 8` 含 12 名成员）并完成 A→B→A 切换与 B 断开（`status: 0`）：两连接各自独立推送携带 `connectionId` 的事件，均遵循 `channels → clientMoved → channelsSubscribed` 顺序；切换 Tab 未观察到 `currentConnectionIdChanged` 独立事件，M2 须以 `connectionId` 严格隔离会话。**ID 复用说明**：查证官方 TS3 API 26 SDK `public_definitions.h`（L18～22），TS3/TS6 共用服务端协议，`clientID` 为按连接作用域分配的 `uint16_t`（`anyID`）且同服强制 `TS3_MIN_SECONDS_CLIENTID_REUSE = 300s`，因此跨服/重连 ID 复用碰撞已由用户拍板交由 M2-T2 确定性夹具与 M2-T4 联调覆盖。 |
 | **状态字段映射** | **PASS** | `talkStatusChanged` 为 `{ clientId, connectionId, isWhisper: false, status: 1\|0 }`；`clientSelfPropertyUpdated` 省略 `clientId`，发送 `{ connectionId, flag, newValue, oldValue }`；`clientPropertiesUpdated.properties` 实锤全部布尔字段：`away`（`true`/`false`）、`flagTalking`、`inputDeactivated`、`inputHardware`（`true`=启用）、`inputMuted`（`true`/`false`）、`isPrioritySpeaker`、`isRecording`（`true`/`false`）、`outputHardware`（`true`=启用）、`outputMuted`（`true`/`false`）。受单人无管理员测试环境限制，双人入站耳语（`isWhisper: true`）与管理员授予 `isPrioritySpeaker: true` 显式延至 M2-T4 联调复核（字段名与布尔类型已在快照中确认）。 |
 | **官方 `identifier` 约束** | **PASS（已同步 PRD）** | 官方要求 `identifier` 仅允许 `a-z` 与 `.`；已同步至 `docs/PRD.md` §3.3，并已用合规标识 `io.github.yhxglsa.teamspeakoverlay.capture` 与简体中文简介完成实机授权验证。 |
 
@@ -24,7 +24,7 @@ node scripts/m0/verify-ts6-fixtures.mjs $ts6Sample
 node scripts/m0/verify-ts6-fixtures.mjs
 ```
 
-自定义端口时加 `--port <端口>`。采样器仅连接 `127.0.0.1`，使用独立项目标识 `io.github.teamspeak-overlay.m0-capture`。握手依据公开的 `auth` 格式构造，每次 WebSocket 建立后发送一次。以实际 TS6 授权提示及回复确认兼容性。 [TeamSpeak 官方 Remote Apps 公告](https://community.teamspeak.com/t/teamspeak-5-0-0-beta54-x/22988)
+自定义端口时加 `--port <端口>`。采样器仅连接 `127.0.0.1`，使用独立项目标识 `io.github.yhxglsa.teamspeakoverlay.capture`。握手依据公开的 `auth` 格式构造，每次 WebSocket 建立后发送一次。以实际 TS6 授权提示及回复确认兼容性。 [TeamSpeak 官方 Remote Apps 公告](https://community.teamspeak.com/t/teamspeak-5-0-0-beta54-x/22988)
 
 - 输入 `m` 并回车记录操作标记，序号可写入验证记录。用 `d` 断开，等待终端显示关闭后按 Enter 手动重连。输入 `q` 完成采集。
 - 新进程发起一次无密钥认证。授权成功下发的密钥仅在本次进程内存中使用，手动重连沿用已有密钥。成功响应省略新密钥时仍沿用旧值。拒绝或撤销后采样器等待人工操作。重新配对时结束旧进程，在 TS6 撤销旧授权后以新文件启动。
@@ -69,3 +69,4 @@ node scripts/m0/verify-ts6-fixtures.mjs
 | 2026-12-18 | 补采完整 9 步状态流（`t602-full-states-and-recording.ndjson`），实锤 `isRecording`、`inputMuted`、`outputMuted`、`away`、`talkStatusChanged(1/0)` 与频道切换。 |
 | 2026-12-18 | 按 G0 终审修正 T601 事件顺序为 `channels → clientMoved → channelsSubscribed`，更新合规 `APP_ID` 与 `capture/` 路径，标记 T601 待新版白名单重采。 |
 | 2026-12-18 | 使用新版白名单与合规 `APP_ID` 重采 `t601-t604-join-later-and-dual-server.ndjson`，完整覆盖 T601（`status 1→4` 与 `info.clientId`）、T602（`connections[].status === 4`）与 T604 双服务器并发切换。 |
+| 2026-12-18 | 补充官方 SDK `TS3_MIN_SECONDS_CLIENTID_REUSE = 300s` 佐证并修正正文合规 `APP_ID` 引用，经用户确认完成 M0-T2 与 G0 放行。 |
