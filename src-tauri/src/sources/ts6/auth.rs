@@ -1,0 +1,1917 @@
+//! TS6 Remote Apps nine-state authentication machine and supervisor.
+//!
+//! Authorization success (`Authenticated`) is kept distinct from channel synchronization
+//! (`Synchronizing` -> `Ready`). M2-T2/M2-T4 advance synchronization through
+//! `Ts6AuthClient::begin_synchronizing` and `Ts6AuthClient::mark_sync_ready`.
+
+use std::{
+    fmt,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use serde::Serialize;
+use serde_json::Value;
+use thiserror::Error;
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+    time::{sleep, Instant, Sleep},
+};
+use Ts6AuthState::{
+    Authenticated, Authenticating, AwaitingApproval, Connecting, Disconnected, Incompatible, Ready,
+    Rejected, Synchronizing,
+};
+
+use crate::{
+    domain::Ts6AuthState,
+    security::{SecurityError, Ts6ApiKeyStore},
+};
+
+use super::transport::{
+    TransportClient, TransportConfig, TransportError, TransportEvent, DEFAULT_MAX_MESSAGE_BYTES,
+    DEFAULT_TS6_PORT,
+};
+
+pub const TS6_APP_IDENTIFIER: &str = "io.github.yhxglsa.teamspeakoverlay";
+pub const TS6_CLIENT_AUTHOR: &str = "yhxglsa2016";
+pub const TS6_CLIENT_NAME: &str = "TeamSpeak Overlay";
+pub const TS6_CLIENT_DESCRIPTION: &str = "TeamSpeak Overlay 语音状态悬浮窗（作者：yhxglsa2016）";
+pub const TS6_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(180);
+const AUTH_TIMER_IDLE: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[derive(Debug, Error)]
+pub enum AuthError {
+    #[error("当前没有可用的异步运行时")]
+    NoRuntime,
+    #[error("TS6 认证服务已停止")]
+    Unavailable,
+    #[error("TS6 端口无效")]
+    InvalidPort,
+    #[error("TS6 超时配置无效")]
+    InvalidTimeout,
+    #[error("TS6 退避配置无效")]
+    InvalidBackoff,
+}
+
+pub fn is_valid_app_identifier(identifier: &str) -> bool {
+    !identifier.is_empty()
+        && identifier
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'.')
+}
+
+/// Exponential backoff policy: `base → 2×base → 4×base → …` capped at `max_ms`,
+/// with configurable symmetric jitter (±20% by default).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BackoffPolicy {
+    pub base_ms: u64,
+    pub max_ms: u64,
+    pub jitter_ratio: f64,
+}
+
+impl Default for BackoffPolicy {
+    fn default() -> Self {
+        Self {
+            base_ms: 1_000,
+            max_ms: 8_000,
+            jitter_ratio: 0.20,
+        }
+    }
+}
+
+impl BackoffPolicy {
+    /// Deterministic delay calculation for an attempt index and a jitter sample in `[-1, 1]`.
+    pub fn delay_ms(&self, attempt: u32, jitter_sample: f64) -> u64 {
+        let shift = attempt.min(16);
+        let multiplier = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
+        let exponential = self.base_ms.saturating_mul(multiplier).min(self.max_ms);
+        let sample = if jitter_sample.is_finite() {
+            jitter_sample.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let ratio = if self.jitter_ratio.is_finite() && self.jitter_ratio >= 0.0 {
+            self.jitter_ratio
+        } else {
+            0.0
+        };
+        let factor = (1.0 + ratio * sample).max(0.0);
+        let delay = (exponential as f64 * factor).round();
+        if delay.is_finite() && delay > 0.0 {
+            delay as u64
+        } else {
+            0
+        }
+    }
+}
+
+pub trait JitterSource: Send + Sync + fmt::Debug {
+    /// Return a sample in `[-1.0, 1.0]`; values outside the range are clamped by the policy.
+    fn sample(&self) -> f64;
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FixedJitter(pub f64);
+
+impl JitterSource for FixedJitter {
+    fn sample(&self) -> f64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemJitter;
+
+impl JitterSource for SystemJitter {
+    fn sample(&self) -> f64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos() as u64);
+        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut state = nanos ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        state ^= state >> 30;
+        state = state.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        state ^= state >> 27;
+        state = state.wrapping_mul(0x94D0_49BB_1331_11EB);
+        state ^= state >> 31;
+        let unit = ((state >> 11) as f64) / ((1u64 << 53) as f64);
+        unit * 2.0 - 1.0
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Ts6AuthConfig {
+    pub port: u16,
+    pub connect_timeout: Duration,
+    pub auth_timeout: Duration,
+    pub backoff: BackoffPolicy,
+    pub jitter: Arc<dyn JitterSource>,
+}
+
+impl Default for Ts6AuthConfig {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_TS6_PORT,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            auth_timeout: DEFAULT_AUTH_TIMEOUT,
+            backoff: BackoffPolicy::default(),
+            jitter: Arc::new(SystemJitter),
+        }
+    }
+}
+
+impl Ts6AuthConfig {
+    fn validate(&self) -> Result<(), AuthError> {
+        if self.port == 0 {
+            return Err(AuthError::InvalidPort);
+        }
+        if self.connect_timeout.is_zero() || self.auth_timeout.is_zero() {
+            return Err(AuthError::InvalidTimeout);
+        }
+        if self.backoff.base_ms == 0
+            || self.backoff.max_ms == 0
+            || !self.backoff.jitter_ratio.is_finite()
+            || self.backoff.jitter_ratio < 0.0
+        {
+            return Err(AuthError::InvalidBackoff);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuthStatus {
+    pub state: Ts6AuthState,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthFailureKind {
+    Rejected,
+    Incompatible,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthInput {
+    StartConnecting,
+    SocketOpened {
+        has_existing_key: bool,
+    },
+    AuthRequestSent,
+    AuthSucceeded {
+        new_api_key: Option<String>,
+    },
+    AuthFailed {
+        kind: AuthFailureKind,
+        message: Option<String>,
+    },
+    AuthMalformed {
+        reason: String,
+    },
+    AuthTimeout,
+    TransportFailed {
+        reason: String,
+    },
+    ConnectionClosed {
+        code: Option<u16>,
+        reason: Option<String>,
+    },
+    BeginSynchronizing,
+    SyncReady,
+    Repair,
+    Stop,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum AuthEffect {
+    SaveApiKey(String),
+    ClearApiKey,
+    Retry { attempt: u32 },
+    ConnectNow,
+}
+
+impl fmt::Debug for AuthEffect {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SaveApiKey(_) => formatter.write_str("SaveApiKey([REDACTED])"),
+            Self::ClearApiKey => formatter.write_str("ClearApiKey"),
+            Self::Retry { attempt } => formatter
+                .debug_struct("Retry")
+                .field("attempt", attempt)
+                .finish(),
+            Self::ConnectNow => formatter.write_str("ConnectNow"),
+        }
+    }
+}
+
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+#[error("当前 TS6 认证状态不允许该转换")]
+pub struct AuthTransitionError;
+
+#[derive(Clone, Debug)]
+pub struct AuthMachine {
+    state: Ts6AuthState,
+    retry_attempt: u32,
+    last_error: Option<String>,
+    pairing_flow: bool,
+}
+
+impl Default for AuthMachine {
+    fn default() -> Self {
+        Self {
+            state: Disconnected,
+            retry_attempt: 0,
+            last_error: None,
+            pairing_flow: false,
+        }
+    }
+}
+
+impl AuthMachine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn state(&self) -> Ts6AuthState {
+        self.state
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    pub fn retry_attempt(&self) -> u32 {
+        self.retry_attempt
+    }
+
+    pub fn status(&self) -> AuthStatus {
+        AuthStatus {
+            state: self.state,
+            last_error: self.last_error.clone(),
+        }
+    }
+
+    fn schedule_retry(&mut self, error: Option<String>) -> AuthEffect {
+        let attempt = self.retry_attempt;
+        self.retry_attempt = self.retry_attempt.saturating_add(1);
+        self.state = Disconnected;
+        self.pairing_flow = false;
+        if let Some(error) = error {
+            self.last_error = Some(error);
+        }
+        AuthEffect::Retry { attempt }
+    }
+
+    pub fn step(&mut self, input: AuthInput) -> Result<Vec<AuthEffect>, AuthTransitionError> {
+        let mut effects = Vec::new();
+        match input {
+            AuthInput::Stop => {
+                self.state = Disconnected;
+                self.retry_attempt = 0;
+                self.pairing_flow = false;
+                Ok(effects)
+            }
+            AuthInput::Repair => {
+                self.state = Disconnected;
+                self.retry_attempt = 0;
+                self.last_error = None;
+                self.pairing_flow = false;
+                effects.push(AuthEffect::ClearApiKey);
+                effects.push(AuthEffect::ConnectNow);
+                Ok(effects)
+            }
+            AuthInput::StartConnecting => {
+                if self.state == Disconnected {
+                    self.state = Connecting;
+                    self.pairing_flow = false;
+                    Ok(effects)
+                } else {
+                    Err(AuthTransitionError)
+                }
+            }
+            AuthInput::SocketOpened { has_existing_key } => {
+                if self.state == Connecting {
+                    self.state = Authenticating;
+                    self.pairing_flow = !has_existing_key;
+                    Ok(effects)
+                } else {
+                    Err(AuthTransitionError)
+                }
+            }
+            AuthInput::AuthRequestSent => {
+                if self.state == Authenticating {
+                    if self.pairing_flow {
+                        self.state = AwaitingApproval;
+                    }
+                    Ok(effects)
+                } else {
+                    Err(AuthTransitionError)
+                }
+            }
+            AuthInput::AuthSucceeded { new_api_key } => match self.state {
+                Authenticating | AwaitingApproval => {
+                    self.state = Authenticated;
+                    self.retry_attempt = 0;
+                    self.last_error = None;
+                    self.pairing_flow = false;
+                    if let Some(key) = new_api_key.filter(|key| !key.is_empty()) {
+                        effects.push(AuthEffect::SaveApiKey(key));
+                    }
+                    Ok(effects)
+                }
+                _ => Err(AuthTransitionError),
+            },
+            AuthInput::AuthFailed { kind, message } => match self.state {
+                Authenticating | AwaitingApproval => {
+                    self.state = match kind {
+                        AuthFailureKind::Rejected => Rejected,
+                        AuthFailureKind::Incompatible => Incompatible,
+                    };
+                    self.last_error = Some(match message.filter(|text| !text.trim().is_empty()) {
+                        Some(message) => format!("TS6 认证失败：{message}"),
+                        None => match kind {
+                            AuthFailureKind::Rejected => "TS6 认证被拒绝或授权已撤销".into(),
+                            AuthFailureKind::Incompatible => "TS6 协议不兼容".into(),
+                        },
+                    });
+                    self.pairing_flow = false;
+                    Ok(effects)
+                }
+                _ => Err(AuthTransitionError),
+            },
+            AuthInput::AuthMalformed { reason } => match self.state {
+                Authenticating | AwaitingApproval => {
+                    self.state = Incompatible;
+                    self.last_error = Some(format!("TS6 协议响应不兼容：{reason}"));
+                    self.pairing_flow = false;
+                    Ok(effects)
+                }
+                _ => Err(AuthTransitionError),
+            },
+            AuthInput::AuthTimeout => match self.state {
+                Authenticating => {
+                    effects.push(self.schedule_retry(Some("等待 TS6 认证响应超时".into())));
+                    Ok(effects)
+                }
+                AwaitingApproval => {
+                    self.state = Rejected;
+                    self.last_error =
+                        Some("等待用户授权超时，请重新配对或检查 TS6 授权状态".into());
+                    self.pairing_flow = false;
+                    Ok(effects)
+                }
+                _ => Err(AuthTransitionError),
+            },
+            AuthInput::TransportFailed { reason } => match self.state {
+                Connecting => {
+                    effects.push(
+                        self.schedule_retry(Some(format!("连接 TS6 Remote Apps 失败：{reason}"))),
+                    );
+                    Ok(effects)
+                }
+                Authenticating => {
+                    effects.push(self.schedule_retry(Some(format!("TS6 认证连接中断：{reason}"))));
+                    Ok(effects)
+                }
+                AwaitingApproval => {
+                    self.state = Rejected;
+                    self.last_error = Some("等待授权期间连接异常中断，请重新配对".into());
+                    self.pairing_flow = false;
+                    Ok(effects)
+                }
+                Authenticated | Synchronizing | Ready => {
+                    effects.push(
+                        self.schedule_retry(Some(format!("TS6 Remote Apps 连接中断：{reason}"))),
+                    );
+                    Ok(effects)
+                }
+                _ => Err(AuthTransitionError),
+            },
+            AuthInput::ConnectionClosed { code, reason } => {
+                let description = close_description(code, reason.as_deref());
+                match self.state {
+                    Connecting | Authenticating | Authenticated | Synchronizing | Ready => {
+                        effects.push(self.schedule_retry(Some(format!(
+                            "TS6 Remote Apps 连接已断开（{description}）"
+                        ))));
+                        Ok(effects)
+                    }
+                    AwaitingApproval => {
+                        self.state = Rejected;
+                        self.last_error = Some(format!(
+                            "授权请求被拒绝或连接异常中断（{description}），请重新配对"
+                        ));
+                        self.pairing_flow = false;
+                        Ok(effects)
+                    }
+                    Disconnected | Rejected | Incompatible => Err(AuthTransitionError),
+                }
+            }
+            AuthInput::BeginSynchronizing => match self.state {
+                Authenticated | Synchronizing | Ready => {
+                    self.state = Synchronizing;
+                    Ok(effects)
+                }
+                _ => Err(AuthTransitionError),
+            },
+            AuthInput::SyncReady => {
+                if self.state == Synchronizing {
+                    self.state = Ready;
+                    Ok(effects)
+                } else {
+                    Err(AuthTransitionError)
+                }
+            }
+        }
+    }
+}
+
+fn close_description(code: Option<u16>, reason: Option<&str>) -> String {
+    let code_part = match code {
+        Some(code) => format!("关闭码 {code}"),
+        None => "异常断开，等效关闭码 1006".to_owned(),
+    };
+    match reason.filter(|text| !text.is_empty()) {
+        Some(reason) => format!("{code_part}，{reason}"),
+        None => code_part,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthResponse {
+    Success {
+        api_key: Option<String>,
+    },
+    Failure {
+        kind: AuthFailureKind,
+        message: Option<String>,
+    },
+}
+
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub enum AuthParseError {
+    #[error("认证响应不是有效 JSON")]
+    InvalidJson,
+    #[error("认证响应结构无效")]
+    InvalidStructure,
+    #[error("认证响应缺少状态码")]
+    MissingStatus,
+    #[error("认证前收到非 auth 帧")]
+    UnexpectedFrame,
+}
+
+/// Classify a non-zero auth status code. Version/structure failures map to `Incompatible`,
+/// everything else (including revoked/denied authorization) maps to `Rejected`.
+pub fn classify_auth_failure(_code: i64, message: Option<&str>) -> AuthFailureKind {
+    let text = message.unwrap_or("").to_ascii_lowercase();
+    let incompatible = text.contains("version")
+        || text.contains("incompatible")
+        || text.contains("unsupported")
+        || text.contains("protocol")
+        || text.contains("不兼容")
+        || text.contains("版本");
+    if incompatible {
+        AuthFailureKind::Incompatible
+    } else {
+        AuthFailureKind::Rejected
+    }
+}
+
+/// Parse the JSON frame returned for the initial `auth` request.
+/// A successful response without a new non-empty `apiKey` keeps the existing stored key.
+pub fn parse_auth_response(text: &str) -> Result<AuthResponse, AuthParseError> {
+    let value: Value = serde_json::from_str(text).map_err(|_| AuthParseError::InvalidJson)?;
+    let object = value.as_object().ok_or(AuthParseError::InvalidStructure)?;
+    let frame_type = object
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or(AuthParseError::InvalidStructure)?;
+    if frame_type != "auth" {
+        return Err(AuthParseError::UnexpectedFrame);
+    }
+    let status = object
+        .get("status")
+        .and_then(Value::as_object)
+        .ok_or(AuthParseError::MissingStatus)?;
+    let code = status
+        .get("code")
+        .and_then(Value::as_i64)
+        .ok_or(AuthParseError::MissingStatus)?;
+    let message = status
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if code == 0 {
+        let api_key = object
+            .get("payload")
+            .and_then(Value::as_object)
+            .and_then(|payload| payload.get("apiKey"))
+            .and_then(Value::as_str)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned);
+        Ok(AuthResponse::Success { api_key })
+    } else {
+        let kind = classify_auth_failure(code, message.as_deref());
+        Ok(AuthResponse::Failure { kind, message })
+    }
+}
+
+#[derive(Serialize)]
+struct AuthRequestPayload<'a> {
+    identifier: &'static str,
+    version: &'static str,
+    name: &'static str,
+    description: &'static str,
+    content: AuthRequestContent<'a>,
+}
+
+#[derive(Serialize)]
+struct AuthRequestContent<'a> {
+    #[serde(rename = "apiKey")]
+    api_key: &'a str,
+}
+
+#[derive(Serialize)]
+struct AuthRequest<'a> {
+    #[serde(rename = "type")]
+    frame_type: &'static str,
+    payload: AuthRequestPayload<'a>,
+}
+
+/// Build the single `auth` request frame. An empty `apiKey` requests first-time pairing.
+pub fn build_auth_request(api_key: Option<&str>) -> Result<String, serde_json::Error> {
+    let request = AuthRequest {
+        frame_type: "auth",
+        payload: AuthRequestPayload {
+            identifier: TS6_APP_IDENTIFIER,
+            version: TS6_CLIENT_VERSION,
+            name: TS6_CLIENT_NAME,
+            description: TS6_CLIENT_DESCRIPTION,
+            content: AuthRequestContent {
+                api_key: api_key.unwrap_or(""),
+            },
+        },
+    };
+    serde_json::to_string(&request)
+}
+
+/// Remove the `apiKey` field before forwarding the successful `auth` frame to downstream
+/// protocol parsing so the secret never travels beyond this module.
+fn strip_api_key_from_auth_frame(text: &str) -> Option<String> {
+    let mut value: Value = serde_json::from_str(text).ok()?;
+    if let Some(payload) = value.get_mut("payload").and_then(Value::as_object_mut) {
+        payload.remove("apiKey");
+    }
+    serde_json::to_string(&value).ok()
+}
+
+#[derive(Debug)]
+enum AuthCommand {
+    Repair,
+    BeginSynchronizing,
+    SyncReady,
+    Stop,
+}
+
+pub struct Ts6AuthClient {
+    status: watch::Receiver<AuthStatus>,
+    frames: mpsc::UnboundedReceiver<String>,
+    commands: mpsc::UnboundedSender<AuthCommand>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl fmt::Debug for Ts6AuthClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Ts6AuthClient")
+            .field("status", &self.status())
+            .finish()
+    }
+}
+
+impl Ts6AuthClient {
+    /// Start the authentication supervisor task. Requires an active Tokio runtime.
+    pub fn spawn(config: Ts6AuthConfig, store: Ts6ApiKeyStore) -> Result<Self, AuthError> {
+        config.validate()?;
+        let handle = tokio::runtime::Handle::try_current().map_err(|_| AuthError::NoRuntime)?;
+        let (status_tx, status_rx) = watch::channel(AuthStatus::default());
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (frame_tx, frame_rx) = mpsc::unbounded_channel();
+        let join = handle.spawn(run_supervisor(
+            config, store, command_rx, status_tx, frame_tx,
+        ));
+        Ok(Self {
+            status: status_rx,
+            frames: frame_rx,
+            commands: command_tx,
+            join: Some(join),
+        })
+    }
+
+    pub fn status(&self) -> AuthStatus {
+        self.status.borrow().clone()
+    }
+
+    pub fn subscribe_status(&self) -> watch::Receiver<AuthStatus> {
+        self.status.clone()
+    }
+
+    /// Stream of raw frames received after authentication (including the successful `auth`
+    /// frame so downstream parsing can build the initial snapshot).
+    pub fn frames(&mut self) -> &mut mpsc::UnboundedReceiver<String> {
+        &mut self.frames
+    }
+
+    /// Explicit re-pairing: clears the stored key and immediately reconnects in pairing mode.
+    pub fn repair(&self) -> Result<(), AuthError> {
+        self.send_command(AuthCommand::Repair)
+    }
+
+    /// Advance from `Authenticated` to `Synchronizing` when channel parsing starts.
+    pub fn begin_synchronizing(&self) -> Result<(), AuthError> {
+        self.send_command(AuthCommand::BeginSynchronizing)
+    }
+
+    /// Advance from `Synchronizing` to `Ready` once the current channel is fully synchronized.
+    pub fn mark_sync_ready(&self) -> Result<(), AuthError> {
+        self.send_command(AuthCommand::SyncReady)
+    }
+
+    fn send_command(&self, command: AuthCommand) -> Result<(), AuthError> {
+        self.commands
+            .send(command)
+            .map_err(|_| AuthError::Unavailable)
+    }
+
+    /// Gracefully stop the supervisor and transport, waiting until all tasks exit.
+    pub async fn shutdown(mut self) {
+        let _ = self.commands.send(AuthCommand::Stop);
+        if let Some(join) = self.join.take() {
+            let _ = join.await;
+        }
+    }
+}
+
+impl Drop for Ts6AuthClient {
+    fn drop(&mut self) {
+        if self.join.take().is_some() {
+            let _ = self.commands.send(AuthCommand::Stop);
+        }
+    }
+}
+
+enum RunMode {
+    StartConnect,
+    Backoff { attempt: u32 },
+    WaitCommands,
+}
+
+enum SessionOutcome {
+    Retry { attempt: u32 },
+    RestartImmediate,
+    Halted,
+    Stopped,
+}
+
+enum WakeUp {
+    Command(Option<AuthCommand>),
+    Event(Option<TransportEvent>),
+    Timer,
+}
+
+fn publish_status(status_tx: &watch::Sender<AuthStatus>, machine: &AuthMachine) {
+    status_tx.send_replace(machine.status());
+}
+
+fn retry_attempt(effects: &[AuthEffect]) -> Option<u32> {
+    effects.iter().find_map(|effect| match effect {
+        AuthEffect::Retry { attempt } => Some(*attempt),
+        _ => None,
+    })
+}
+
+fn load_initial_key(store: &Ts6ApiKeyStore) -> Option<String> {
+    match store.load() {
+        Ok(Some(key)) if !key.is_empty() => Some(key),
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!(%error, "读取 TS6 授权密钥失败，将按首次配对处理");
+            if matches!(error, SecurityError::CorruptSecret) {
+                if let Err(clear_error) = store.clear() {
+                    tracing::warn!(%clear_error, "清理损坏的 TS6 授权密钥失败");
+                }
+            }
+            None
+        }
+    }
+}
+
+fn apply_key_effects(
+    store: &Ts6ApiKeyStore,
+    cached_key: &mut Option<String>,
+    effects: &[AuthEffect],
+) {
+    for effect in effects {
+        match effect {
+            AuthEffect::SaveApiKey(key) => {
+                if let Err(error) = store.save(key) {
+                    tracing::warn!(%error, "保存 TS6 授权密钥失败");
+                }
+                *cached_key = Some(key.clone());
+            }
+            AuthEffect::ClearApiKey => {
+                *cached_key = None;
+            }
+            AuthEffect::Retry { .. } | AuthEffect::ConnectNow => {}
+        }
+    }
+}
+
+fn perform_repair(
+    store: &Ts6ApiKeyStore,
+    cached_key: &mut Option<String>,
+    machine: &mut AuthMachine,
+    status_tx: &watch::Sender<AuthStatus>,
+) {
+    match store.clear() {
+        Ok(true) => tracing::info!("已清除本地 TS6 授权密钥，准备重新配对"),
+        Ok(false) => {}
+        Err(error) => tracing::warn!(%error, "清除本地 TS6 授权密钥失败"),
+    }
+    *cached_key = None;
+    if let Ok(effects) = machine.step(AuthInput::Repair) {
+        apply_key_effects(store, cached_key, &effects);
+    }
+    publish_status(status_tx, machine);
+}
+
+async fn run_supervisor(
+    config: Ts6AuthConfig,
+    store: Ts6ApiKeyStore,
+    mut command_rx: mpsc::UnboundedReceiver<AuthCommand>,
+    status_tx: watch::Sender<AuthStatus>,
+    frame_tx: mpsc::UnboundedSender<String>,
+) {
+    let mut machine = AuthMachine::new();
+    let mut cached_key = load_initial_key(&store);
+    let mut mode = RunMode::StartConnect;
+
+    'outer: loop {
+        match mode {
+            RunMode::StartConnect => {
+                if machine.step(AuthInput::StartConnecting).is_err() {
+                    mode = RunMode::WaitCommands;
+                    continue;
+                }
+                publish_status(&status_tx, &machine);
+                let transport_config = TransportConfig {
+                    port: config.port,
+                    connect_timeout: config.connect_timeout,
+                    max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+                };
+                match TransportClient::spawn(transport_config) {
+                    Ok((transport, events)) => {
+                        let session = Session {
+                            config: &config,
+                            store: &store,
+                            machine: &mut machine,
+                            cached_key: &mut cached_key,
+                            status_tx: &status_tx,
+                            frame_tx: &frame_tx,
+                            command_rx: &mut command_rx,
+                            transport: Some(transport),
+                            events,
+                            auth_timer: Box::pin(sleep(AUTH_TIMER_IDLE)),
+                        };
+                        match session.run().await {
+                            SessionOutcome::Retry { attempt } => {
+                                mode = RunMode::Backoff { attempt };
+                            }
+                            SessionOutcome::RestartImmediate => {
+                                mode = RunMode::StartConnect;
+                            }
+                            SessionOutcome::Halted => {
+                                mode = RunMode::WaitCommands;
+                            }
+                            SessionOutcome::Stopped => break 'outer,
+                        }
+                    }
+                    Err(error) => {
+                        let reason = match error {
+                            TransportError::NoRuntime => "缺少异步运行时".to_owned(),
+                            other => other.to_string(),
+                        };
+                        if let Ok(effects) = machine.step(AuthInput::TransportFailed { reason }) {
+                            publish_status(&status_tx, &machine);
+                            mode = match retry_attempt(&effects) {
+                                Some(attempt) => RunMode::Backoff { attempt },
+                                None => RunMode::WaitCommands,
+                            };
+                        } else {
+                            mode = RunMode::WaitCommands;
+                        }
+                    }
+                }
+            }
+            RunMode::Backoff { attempt } => {
+                let delay_ms = config.backoff.delay_ms(attempt, config.jitter.sample());
+                tracing::info!(attempt, delay_ms, "TS6 连接将按退避策略重试");
+                let timer = sleep(Duration::from_millis(delay_ms));
+                tokio::pin!(timer);
+                loop {
+                    tokio::select! {
+                        _ = &mut timer => {
+                            mode = RunMode::StartConnect;
+                            break;
+                        }
+                        command = command_rx.recv() => {
+                            match command {
+                                None | Some(AuthCommand::Stop) => {
+                                    let _ = machine.step(AuthInput::Stop);
+                                    publish_status(&status_tx, &machine);
+                                    break 'outer;
+                                }
+                                Some(AuthCommand::Repair) => {
+                                    perform_repair(
+                                        &store,
+                                        &mut cached_key,
+                                        &mut machine,
+                                        &status_tx,
+                                    );
+                                    mode = RunMode::StartConnect;
+                                    break;
+                                }
+                                Some(AuthCommand::BeginSynchronizing) => {
+                                    if machine.step(AuthInput::BeginSynchronizing).is_ok() {
+                                        publish_status(&status_tx, &machine);
+                                    }
+                                }
+                                Some(AuthCommand::SyncReady) => {
+                                    if machine.step(AuthInput::SyncReady).is_ok() {
+                                        publish_status(&status_tx, &machine);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            RunMode::WaitCommands => loop {
+                match command_rx.recv().await {
+                    None | Some(AuthCommand::Stop) => {
+                        let _ = machine.step(AuthInput::Stop);
+                        publish_status(&status_tx, &machine);
+                        break 'outer;
+                    }
+                    Some(AuthCommand::Repair) => {
+                        perform_repair(&store, &mut cached_key, &mut machine, &status_tx);
+                        mode = RunMode::StartConnect;
+                        break;
+                    }
+                    Some(AuthCommand::BeginSynchronizing) => {
+                        if machine.step(AuthInput::BeginSynchronizing).is_ok() {
+                            publish_status(&status_tx, &machine);
+                        }
+                    }
+                    Some(AuthCommand::SyncReady) => {
+                        if machine.step(AuthInput::SyncReady).is_ok() {
+                            publish_status(&status_tx, &machine);
+                        }
+                    }
+                }
+            },
+        }
+    }
+    tracing::info!("TS6 认证服务已停止");
+}
+
+struct Session<'a> {
+    config: &'a Ts6AuthConfig,
+    store: &'a Ts6ApiKeyStore,
+    machine: &'a mut AuthMachine,
+    cached_key: &'a mut Option<String>,
+    status_tx: &'a watch::Sender<AuthStatus>,
+    frame_tx: &'a mpsc::UnboundedSender<String>,
+    command_rx: &'a mut mpsc::UnboundedReceiver<AuthCommand>,
+    transport: Option<TransportClient>,
+    events: mpsc::Receiver<TransportEvent>,
+    auth_timer: Pin<Box<Sleep>>,
+}
+
+impl<'a> Session<'a> {
+    fn publish(&self) {
+        publish_status(self.status_tx, self.machine);
+    }
+
+    fn arm_auth_timer(&mut self) {
+        self.auth_timer
+            .as_mut()
+            .reset(Instant::now() + self.config.auth_timeout);
+    }
+
+    fn disarm_auth_timer(&mut self) {
+        self.auth_timer
+            .as_mut()
+            .reset(Instant::now() + AUTH_TIMER_IDLE);
+    }
+
+    async fn close_transport(&mut self) {
+        if let Some(transport) = self.transport.take() {
+            transport.close().await;
+        }
+    }
+
+    async fn send_text(&self, text: String) -> Result<(), TransportError> {
+        match self.transport.as_ref() {
+            Some(transport) => transport.send_text(text).await,
+            None => Err(TransportError::Closed),
+        }
+    }
+
+    async fn handle_command(&mut self, command: Option<AuthCommand>) -> Option<SessionOutcome> {
+        match command {
+            None | Some(AuthCommand::Stop) => {
+                let _ = self.machine.step(AuthInput::Stop);
+                self.publish();
+                self.close_transport().await;
+                Some(SessionOutcome::Stopped)
+            }
+            Some(AuthCommand::Repair) => {
+                self.close_transport().await;
+                perform_repair(self.store, self.cached_key, self.machine, self.status_tx);
+                Some(SessionOutcome::RestartImmediate)
+            }
+            Some(AuthCommand::BeginSynchronizing) => {
+                if self.machine.step(AuthInput::BeginSynchronizing).is_ok() {
+                    self.publish();
+                }
+                None
+            }
+            Some(AuthCommand::SyncReady) => {
+                if self.machine.step(AuthInput::SyncReady).is_ok() {
+                    self.publish();
+                }
+                None
+            }
+        }
+    }
+
+    async fn handle_event(&mut self, event: Option<TransportEvent>) -> Option<SessionOutcome> {
+        match event {
+            Some(TransportEvent::Opened) => self.handle_opened().await,
+            Some(TransportEvent::Message(text)) => self.handle_message(text).await,
+            Some(TransportEvent::Closed { code, reason }) => self.handle_closed(code, reason).await,
+            Some(TransportEvent::Failed { message }) => self.handle_transport_failed(message).await,
+            None => {
+                self.handle_closed(None, Some("传输任务已结束".into()))
+                    .await
+            }
+        }
+    }
+
+    async fn handle_opened(&mut self) -> Option<SessionOutcome> {
+        let has_existing_key = self
+            .cached_key
+            .as_deref()
+            .is_some_and(|key| !key.is_empty());
+        if self
+            .machine
+            .step(AuthInput::SocketOpened { has_existing_key })
+            .is_err()
+        {
+            return None;
+        }
+        self.publish();
+        let api_key = self.cached_key.as_deref().filter(|key| !key.is_empty());
+        let request = match build_auth_request(api_key) {
+            Ok(request) => request,
+            Err(_) => {
+                let _ = self.machine.step(AuthInput::AuthMalformed {
+                    reason: "无法构造认证请求".into(),
+                });
+                self.publish();
+                self.close_transport().await;
+                return Some(SessionOutcome::Halted);
+            }
+        };
+        if let Err(error) = self.send_text(request).await {
+            return self.handle_transport_failed(error.to_string()).await;
+        }
+        if let Ok(effects) = self.machine.step(AuthInput::AuthRequestSent) {
+            apply_key_effects(self.store, self.cached_key, &effects);
+            self.publish();
+        }
+        self.arm_auth_timer();
+        tracing::info!(
+            pairing = !has_existing_key,
+            "已向 TS6 Remote Apps 发送认证请求"
+        );
+        None
+    }
+
+    async fn handle_message(&mut self, text: String) -> Option<SessionOutcome> {
+        match self.machine.state() {
+            Authenticating | AwaitingApproval => match parse_auth_response(&text) {
+                Ok(AuthResponse::Success { api_key }) => {
+                    if let Ok(effects) = self.machine.step(AuthInput::AuthSucceeded {
+                        new_api_key: api_key,
+                    }) {
+                        let issued_new_key = effects
+                            .iter()
+                            .any(|effect| matches!(effect, AuthEffect::SaveApiKey(_)));
+                        apply_key_effects(self.store, self.cached_key, &effects);
+                        self.publish();
+                        self.disarm_auth_timer();
+                        if let Some(sanitized) = strip_api_key_from_auth_frame(&text) {
+                            let _ = self.frame_tx.send(sanitized);
+                        }
+                        tracing::info!(new_key_issued = issued_new_key, "TS6 Remote Apps 认证成功");
+                    }
+                    None
+                }
+                Ok(AuthResponse::Failure { kind, message }) => {
+                    let _ = self.machine.step(AuthInput::AuthFailed { kind, message });
+                    self.publish();
+                    self.close_transport().await;
+                    tracing::warn!(
+                        state = ?self.machine.state(),
+                        "TS6 Remote Apps 认证未通过，已停止自动重试"
+                    );
+                    Some(SessionOutcome::Halted)
+                }
+                Err(error) => {
+                    let _ = self.machine.step(AuthInput::AuthMalformed {
+                        reason: error.to_string(),
+                    });
+                    self.publish();
+                    self.close_transport().await;
+                    tracing::warn!("TS6 认证响应结构不兼容，已停止自动重试");
+                    Some(SessionOutcome::Halted)
+                }
+            },
+            Authenticated | Synchronizing | Ready => {
+                let _ = self.frame_tx.send(text);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    async fn handle_closed(
+        &mut self,
+        code: Option<u16>,
+        reason: Option<String>,
+    ) -> Option<SessionOutcome> {
+        self.disarm_auth_timer();
+        match self
+            .machine
+            .step(AuthInput::ConnectionClosed { code, reason })
+        {
+            Ok(effects) => {
+                self.publish();
+                self.close_transport().await;
+                match retry_attempt(&effects) {
+                    Some(attempt) => Some(SessionOutcome::Retry { attempt }),
+                    None => Some(SessionOutcome::Halted),
+                }
+            }
+            Err(_) => {
+                self.close_transport().await;
+                Some(SessionOutcome::Halted)
+            }
+        }
+    }
+
+    async fn handle_transport_failed(&mut self, reason: String) -> Option<SessionOutcome> {
+        self.disarm_auth_timer();
+        match self.machine.step(AuthInput::TransportFailed { reason }) {
+            Ok(effects) => {
+                self.publish();
+                self.close_transport().await;
+                match retry_attempt(&effects) {
+                    Some(attempt) => Some(SessionOutcome::Retry { attempt }),
+                    None => Some(SessionOutcome::Halted),
+                }
+            }
+            Err(_) => {
+                self.close_transport().await;
+                Some(SessionOutcome::Halted)
+            }
+        }
+    }
+
+    async fn handle_timeout(&mut self) -> Option<SessionOutcome> {
+        self.disarm_auth_timer();
+        match self.machine.step(AuthInput::AuthTimeout) {
+            Ok(effects) => {
+                self.publish();
+                self.close_transport().await;
+                match retry_attempt(&effects) {
+                    Some(attempt) => Some(SessionOutcome::Retry { attempt }),
+                    None => Some(SessionOutcome::Halted),
+                }
+            }
+            Err(_) => None,
+        }
+    }
+
+    async fn run(mut self) -> SessionOutcome {
+        loop {
+            let wake = tokio::select! {
+                biased;
+                command = self.command_rx.recv() => WakeUp::Command(command),
+                event = self.events.recv() => WakeUp::Event(event),
+                _ = self.auth_timer.as_mut() => WakeUp::Timer,
+            };
+            let outcome = match wake {
+                WakeUp::Command(command) => self.handle_command(command).await,
+                WakeUp::Event(event) => self.handle_event(event).await,
+                WakeUp::Timer => self.handle_timeout().await,
+            };
+            if let Some(outcome) = outcome {
+                return outcome;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        env, fs,
+        future::Future,
+        io,
+        path::{Path, PathBuf},
+        pin::Pin,
+        sync::{
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Instant as StdInstant,
+    };
+
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::{
+        net::{TcpListener, TcpStream},
+        sync::{mpsc as test_mpsc, Notify},
+        task::JoinHandle,
+        time::Duration,
+    };
+    use tokio_tungstenite::{
+        accept_async,
+        tungstenite::protocol::{frame::coding::CloseCode, CloseFrame},
+        tungstenite::Message,
+        WebSocketStream,
+    };
+
+    use super::*;
+
+    #[test]
+    fn identifier_and_client_metadata_follow_ts6_constraints(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(TS6_APP_IDENTIFIER, "io.github.yhxglsa.teamspeakoverlay");
+        assert!(is_valid_app_identifier(TS6_APP_IDENTIFIER));
+        assert!(!is_valid_app_identifier("io.github.Bad-Id1"));
+        assert!(!is_valid_app_identifier(""));
+        assert_eq!(TS6_CLIENT_AUTHOR, "yhxglsa2016");
+        assert!(TS6_CLIENT_DESCRIPTION.contains("悬浮窗"));
+        assert!(TS6_CLIENT_DESCRIPTION.contains(TS6_CLIENT_AUTHOR));
+
+        let request: Value = serde_json::from_str(&build_auth_request(None)?)?;
+        assert_eq!(request["type"], "auth");
+        let payload = request["payload"].as_object().ok_or("payload missing")?;
+        assert_eq!(payload["identifier"], TS6_APP_IDENTIFIER);
+        assert_eq!(payload["version"], TS6_CLIENT_VERSION);
+        assert_eq!(payload["name"], TS6_CLIENT_NAME);
+        assert_eq!(payload["description"], TS6_CLIENT_DESCRIPTION);
+        assert_eq!(payload["content"]["apiKey"], "");
+
+        let existing: Value = serde_json::from_str(&build_auth_request(Some("key-123"))?)?;
+        assert_eq!(existing["payload"]["content"]["apiKey"], "key-123");
+        Ok(())
+    }
+
+    #[test]
+    fn nine_state_lifecycle_and_authentication_is_separate_from_sync(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut machine = AuthMachine::new();
+        assert_eq!(machine.state(), Disconnected);
+
+        assert!(machine.step(AuthInput::StartConnecting)?.is_empty());
+        assert_eq!(machine.state(), Connecting);
+        machine.step(AuthInput::SocketOpened {
+            has_existing_key: false,
+        })?;
+        assert_eq!(machine.state(), Authenticating);
+        machine.step(AuthInput::AuthRequestSent)?;
+        assert_eq!(machine.state(), AwaitingApproval);
+
+        let effects = machine.step(AuthInput::AuthSucceeded {
+            new_api_key: Some("new-key".into()),
+        })?;
+        assert_eq!(machine.state(), Authenticated);
+        assert_eq!(effects, vec![AuthEffect::SaveApiKey("new-key".into())]);
+        assert!(matches!(
+            machine.step(AuthInput::SyncReady),
+            Err(AuthTransitionError)
+        ));
+        assert_eq!(machine.state(), Authenticated);
+
+        machine.step(AuthInput::BeginSynchronizing)?;
+        assert_eq!(machine.state(), Synchronizing);
+        machine.step(AuthInput::SyncReady)?;
+        assert_eq!(machine.state(), Ready);
+        assert!(machine.status().last_error.is_none());
+
+        // Existing key takes the silent path: Authenticating stays until success.
+        let mut existing = AuthMachine::new();
+        existing.step(AuthInput::StartConnecting)?;
+        existing.step(AuthInput::SocketOpened {
+            has_existing_key: true,
+        })?;
+        existing.step(AuthInput::AuthRequestSent)?;
+        assert_eq!(existing.state(), Authenticating);
+        let effects = existing.step(AuthInput::AuthSucceeded { new_api_key: None })?;
+        assert_eq!(existing.state(), Authenticated);
+        assert!(
+            effects.is_empty(),
+            "missing new key must not overwrite old key"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn awaiting_approval_close_and_timeout_enter_rejected_without_retry(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for input in [
+            AuthInput::ConnectionClosed {
+                code: Some(1006),
+                reason: None,
+            },
+            AuthInput::ConnectionClosed {
+                code: None,
+                reason: Some("连接被对端异常中断".into()),
+            },
+            AuthInput::TransportFailed {
+                reason: "连接断开".into(),
+            },
+            AuthInput::AuthTimeout,
+        ] {
+            let mut machine = AuthMachine::new();
+            machine.step(AuthInput::StartConnecting)?;
+            machine.step(AuthInput::SocketOpened {
+                has_existing_key: false,
+            })?;
+            machine.step(AuthInput::AuthRequestSent)?;
+            assert_eq!(machine.state(), AwaitingApproval);
+            let effects = machine.step(input)?;
+            assert_eq!(machine.state(), Rejected);
+            assert!(retry_attempt(&effects).is_none());
+            assert!(machine.status().last_error.is_some());
+            assert!(machine.step(AuthInput::StartConnecting).is_err());
+            assert_eq!(machine.state(), Rejected);
+            let repair = machine.step(AuthInput::Repair)?;
+            assert_eq!(machine.state(), Disconnected);
+            assert!(repair.contains(&AuthEffect::ClearApiKey));
+            assert!(repair.contains(&AuthEffect::ConnectNow));
+            machine.step(AuthInput::StartConnecting)?;
+            assert_eq!(machine.state(), Connecting);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejection_incompatible_and_repair_effects_are_explicit(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let reach_authenticating =
+            |has_existing_key: bool| -> Result<AuthMachine, AuthTransitionError> {
+                let mut machine = AuthMachine::new();
+                machine.step(AuthInput::StartConnecting)?;
+                machine.step(AuthInput::SocketOpened { has_existing_key })?;
+                machine.step(AuthInput::AuthRequestSent)?;
+                Ok(machine)
+            };
+
+        let mut rejected = reach_authenticating(true)?;
+        let effects = rejected.step(AuthInput::AuthFailed {
+            kind: AuthFailureKind::Rejected,
+            message: Some("key revoked".into()),
+        })?;
+        assert!(effects.is_empty());
+        assert_eq!(rejected.state(), Rejected);
+        assert!(rejected
+            .status()
+            .last_error
+            .unwrap_or_default()
+            .contains("key revoked"));
+        assert!(rejected.step(AuthInput::StartConnecting).is_err());
+
+        let mut incompatible = reach_authenticating(true)?;
+        incompatible.step(AuthInput::AuthMalformed {
+            reason: "unexpected frame".into(),
+        })?;
+        assert_eq!(incompatible.state(), Incompatible);
+        assert!(incompatible.step(AuthInput::StartConnecting).is_err());
+        incompatible.step(AuthInput::Repair)?;
+        assert_eq!(incompatible.state(), Disconnected);
+
+        let mut incompatible_status = AuthMachine::new();
+        incompatible_status.step(AuthInput::StartConnecting)?;
+        incompatible_status.step(AuthInput::SocketOpened {
+            has_existing_key: true,
+        })?;
+        incompatible_status.step(AuthInput::AuthRequestSent)?;
+        incompatible_status.step(AuthInput::AuthFailed {
+            kind: AuthFailureKind::Incompatible,
+            message: Some("unsupported protocol version".into()),
+        })?;
+        assert_eq!(incompatible_status.state(), Incompatible);
+        Ok(())
+    }
+
+    #[test]
+    fn timeout_and_reconnect_attempt_sequence_and_success_reset(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut machine = AuthMachine::new();
+        machine.step(AuthInput::StartConnecting)?;
+        machine.step(AuthInput::SocketOpened {
+            has_existing_key: true,
+        })?;
+        machine.step(AuthInput::AuthRequestSent)?;
+        for expected_attempt in 0..5 {
+            if expected_attempt > 0 {
+                machine.step(AuthInput::StartConnecting)?;
+                machine.step(AuthInput::SocketOpened {
+                    has_existing_key: true,
+                })?;
+                machine.step(AuthInput::AuthRequestSent)?;
+            }
+            let effects = machine.step(AuthInput::AuthTimeout)?;
+            assert_eq!(machine.state(), Disconnected);
+            assert_eq!(retry_attempt(&effects), Some(expected_attempt));
+        }
+        // A successful auth resets the attempt counter; a later close starts at 1s again.
+        machine.step(AuthInput::StartConnecting)?;
+        machine.step(AuthInput::SocketOpened {
+            has_existing_key: true,
+        })?;
+        machine.step(AuthInput::AuthRequestSent)?;
+        machine.step(AuthInput::AuthSucceeded { new_api_key: None })?;
+        assert_eq!(machine.state(), Authenticated);
+        assert_eq!(machine.retry_attempt(), 0);
+        let effects = machine.step(AuthInput::ConnectionClosed {
+            code: Some(1000),
+            reason: None,
+        })?;
+        assert_eq!(machine.state(), Disconnected);
+        assert_eq!(retry_attempt(&effects), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn backoff_schedule_jitter_and_injection_are_deterministic() {
+        let policy = BackoffPolicy::default();
+        assert_eq!(policy.delay_ms(0, 0.0), 1_000);
+        assert_eq!(policy.delay_ms(1, 0.0), 2_000);
+        assert_eq!(policy.delay_ms(2, 0.0), 4_000);
+        assert_eq!(policy.delay_ms(3, 0.0), 8_000);
+        assert_eq!(policy.delay_ms(4, 0.0), 8_000);
+        assert_eq!(policy.delay_ms(30, 0.0), 8_000);
+
+        assert_eq!(policy.delay_ms(0, 1.0), 1_200);
+        assert_eq!(policy.delay_ms(0, -1.0), 800);
+        assert_eq!(policy.delay_ms(1, 1.0), 2_400);
+        assert_eq!(policy.delay_ms(1, -1.0), 1_600);
+        assert_eq!(policy.delay_ms(3, 1.0), 9_600);
+        assert_eq!(policy.delay_ms(3, -1.0), 6_400);
+        assert_eq!(policy.delay_ms(0, 8.0), 1_200);
+        assert_eq!(policy.delay_ms(0, f64::NAN), 1_000);
+
+        let jitter = FixedJitter(-0.5);
+        assert_eq!(jitter.sample(), -0.5);
+        let system = SystemJitter;
+        for _ in 0..64 {
+            let sample = system.sample();
+            assert!((-1.0..=1.0).contains(&sample));
+        }
+    }
+
+    #[test]
+    fn parse_auth_response_keeps_or_updates_key_and_classifies_failures(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let with_key = parse_auth_response(
+            r#"{"type":"auth","status":{"code":0},"payload":{"apiKey":"fresh-key","connections":[]}}"#,
+        )?;
+        assert_eq!(
+            with_key,
+            AuthResponse::Success {
+                api_key: Some("fresh-key".into())
+            }
+        );
+        let without_key = parse_auth_response(
+            r#"{"type":"auth","status":{"code":0,"message":"ok"},"payload":{"connections":[],"currentConnectionId":0}}"#,
+        )?;
+        assert_eq!(without_key, AuthResponse::Success { api_key: None });
+        let empty_key =
+            parse_auth_response(r#"{"type":"auth","status":{"code":0},"payload":{"apiKey":""}}"#)?;
+        assert_eq!(empty_key, AuthResponse::Success { api_key: None });
+        let no_payload = parse_auth_response(r#"{"type":"auth","status":{"code":0}}"#)?;
+        assert_eq!(no_payload, AuthResponse::Success { api_key: None });
+        let sanitized = strip_api_key_from_auth_frame(
+            r#"{"type":"auth","status":{"code":0},"payload":{"apiKey":"secret","connections":[{"id":"1"}]}}"#,
+        )
+        .ok_or("sanitize failed")?;
+        assert!(!sanitized.contains("secret"));
+        assert!(sanitized.contains("\"connections\""));
+
+        let rejected = parse_auth_response(
+            r#"{"type":"auth","status":{"code":7,"message":"authorization revoked"}}"#,
+        )?;
+        assert_eq!(
+            rejected,
+            AuthResponse::Failure {
+                kind: AuthFailureKind::Rejected,
+                message: Some("authorization revoked".into())
+            }
+        );
+        let incompatible = parse_auth_response(
+            r#"{"type":"auth","status":{"code":9,"message":"unsupported protocol version"}}"#,
+        )?;
+        assert_eq!(
+            incompatible,
+            AuthResponse::Failure {
+                kind: AuthFailureKind::Incompatible,
+                message: Some("unsupported protocol version".into())
+            }
+        );
+        assert!(matches!(
+            parse_auth_response("not json"),
+            Err(AuthParseError::InvalidJson)
+        ));
+        assert!(matches!(
+            parse_auth_response(r#"{"type":"talkStatusChanged","payload":{}}"#),
+            Err(AuthParseError::UnexpectedFrame)
+        ));
+        assert!(matches!(
+            parse_auth_response(r#"{"type":"auth","payload":{}}"#),
+            Err(AuthParseError::MissingStatus)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn config_validation_rejects_invalid_values() {
+        assert!(matches!(
+            Ts6AuthConfig {
+                port: 0,
+                ..Default::default()
+            }
+            .validate(),
+            Err(AuthError::InvalidPort)
+        ));
+        assert!(matches!(
+            Ts6AuthConfig {
+                connect_timeout: Duration::ZERO,
+                ..Default::default()
+            }
+            .validate(),
+            Err(AuthError::InvalidTimeout)
+        ));
+        assert!(matches!(
+            Ts6AuthConfig {
+                backoff: BackoffPolicy {
+                    base_ms: 0,
+                    ..BackoffPolicy::default()
+                },
+                ..Default::default()
+            }
+            .validate(),
+            Err(AuthError::InvalidBackoff)
+        ));
+    }
+
+    static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> io::Result<Self> {
+            loop {
+                let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+                let path = env::temp_dir().join(format!(
+                    "teamspeak-overlay-auth-test-{}-{sequence}",
+                    std::process::id()
+                ));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Ok(Self(path)),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    type ServerFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+    type ServerHandler =
+        Arc<dyn Fn(WebSocketStream<TcpStream>, usize) -> ServerFuture + Send + Sync>;
+
+    struct ServerGuard {
+        port: u16,
+        accepts: Arc<AtomicUsize>,
+        task: JoinHandle<()>,
+    }
+
+    impl Drop for ServerGuard {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn spawn_server(handler: ServerHandler) -> io::Result<ServerGuard> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepts);
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let index = counter.fetch_add(1, Ordering::SeqCst);
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    if let Ok(socket) = accept_async(stream).await {
+                        handler(socket, index).await;
+                    }
+                });
+            }
+        });
+        Ok(ServerGuard {
+            port,
+            accepts,
+            task,
+        })
+    }
+
+    fn test_config(port: u16) -> Ts6AuthConfig {
+        Ts6AuthConfig {
+            port,
+            connect_timeout: Duration::from_secs(2),
+            auth_timeout: Duration::from_secs(2),
+            backoff: BackoffPolicy {
+                base_ms: 80,
+                max_ms: 320,
+                jitter_ratio: 0.20,
+            },
+            jitter: Arc::new(FixedJitter(0.0)),
+        }
+    }
+
+    async fn read_json(socket: &mut WebSocketStream<TcpStream>) -> Option<Value> {
+        for _ in 0..5 {
+            match socket.next().await {
+                Some(Ok(Message::Text(text))) => return serde_json::from_str(&text).ok(),
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
+                Some(Ok(_)) => continue,
+            }
+        }
+        None
+    }
+
+    async fn drain_until_close(socket: &mut WebSocketStream<TcpStream>) {
+        while let Some(frame) = socket.next().await {
+            match frame {
+                Ok(Message::Close(_)) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    async fn wait_for_state(
+        receiver: &mut watch::Receiver<AuthStatus>,
+        target: Ts6AuthState,
+        timeout: Duration,
+    ) -> AuthStatus {
+        let deadline = StdInstant::now() + timeout;
+        loop {
+            let current = receiver.borrow_and_update().clone();
+            if current.state == target {
+                return current;
+            }
+            let remaining = deadline.saturating_duration_since(StdInstant::now());
+            if remaining.is_zero() {
+                panic!(
+                    "等待状态 {target:?} 超时，当前状态 {:?}，错误 {:?}",
+                    current.state, current.last_error
+                );
+            }
+            match tokio::time::timeout(remaining, receiver.changed()).await {
+                Ok(Ok(())) => {}
+                _ => panic!(
+                    "等待状态 {target:?} 超时，当前状态 {:?}，错误 {:?}",
+                    current.state, current.last_error
+                ),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn auth_success_preserves_old_key_and_sync_states_are_separate(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TestDirectory::new()?;
+        let store = Ts6ApiKeyStore::in_directory(directory.path());
+        store.save("old-key")?;
+        let (request_tx, mut request_rx) = test_mpsc::unbounded_channel::<Value>();
+
+        let handler: ServerHandler = {
+            let request_tx = request_tx.clone();
+            Arc::new(move |mut socket, _index| {
+                let request_tx = request_tx.clone();
+                Box::pin(async move {
+                    if let Some(request) = read_json(&mut socket).await {
+                        let _ = request_tx.send(request);
+                    }
+                    let response = r#"{"type":"auth","status":{"code":0,"message":"ok"},"payload":{"connections":[],"currentConnectionId":0}}"#;
+                    let _ = socket.send(Message::Text(response.into())).await;
+                    drain_until_close(&mut socket).await;
+                })
+            })
+        };
+        let server = spawn_server(handler).await?;
+
+        let mut client = Ts6AuthClient::spawn(test_config(server.port), store.clone())?;
+        let mut status_rx = client.subscribe_status();
+
+        let request = tokio::time::timeout(Duration::from_secs(2), request_rx.recv())
+            .await
+            .map_err(|_| "request timeout")?
+            .ok_or("request channel closed")?;
+        assert_eq!(request["type"], "auth");
+        assert_eq!(request["payload"]["identifier"], TS6_APP_IDENTIFIER);
+        assert_eq!(request["payload"]["content"]["apiKey"], "old-key");
+
+        wait_for_state(&mut status_rx, Authenticated, Duration::from_secs(2)).await;
+        assert!(client.status().last_error.is_none());
+        assert_eq!(store.load()?, Some("old-key".into()));
+
+        let forwarded = tokio::time::timeout(Duration::from_secs(2), client.frames().recv())
+            .await
+            .map_err(|_| "frame timeout")?
+            .ok_or("frame channel closed")?;
+        assert!(forwarded.contains("\"connections\""));
+        assert!(request_rx.try_recv().is_err());
+
+        client.begin_synchronizing()?;
+        wait_for_state(&mut status_rx, Synchronizing, Duration::from_secs(2)).await;
+        client.mark_sync_ready()?;
+        wait_for_state(&mut status_rx, Ready, Duration::from_secs(2)).await;
+
+        tokio::time::timeout(Duration::from_secs(2), client.shutdown())
+            .await
+            .map_err(|_| "shutdown timeout")?;
+        assert_eq!(status_rx.borrow().state, Disconnected);
+        assert_eq!(server.accepts.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn awaiting_approval_abnormal_close_rejects_without_retry_and_repair_pairs_again(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TestDirectory::new()?;
+        let store = Ts6ApiKeyStore::in_directory(directory.path());
+        let (request_tx, mut request_rx) = test_mpsc::unbounded_channel::<Value>();
+        let drop_notify = Arc::new(Notify::new());
+
+        let handler: ServerHandler = {
+            let request_tx = request_tx.clone();
+            let drop_notify = Arc::clone(&drop_notify);
+            Arc::new(move |mut socket, index| {
+                let request_tx = request_tx.clone();
+                let drop_notify = Arc::clone(&drop_notify);
+                Box::pin(async move {
+                    if let Some(request) = read_json(&mut socket).await {
+                        let _ = request_tx.send(request);
+                    }
+                    if index == 0 {
+                        drop_notify.notified().await;
+                        // Drop without a WebSocket close frame: client observes abnormal close.
+                        drop(socket);
+                    } else {
+                        let response = r#"{"type":"auth","status":{"code":0},"payload":{"apiKey":"paired-key","connections":[],"currentConnectionId":0}}"#;
+                        let _ = socket.send(Message::Text(response.into())).await;
+                        drain_until_close(&mut socket).await;
+                    }
+                })
+            })
+        };
+        let server = spawn_server(handler).await?;
+
+        let client = Ts6AuthClient::spawn(test_config(server.port), store.clone())?;
+        let mut status_rx = client.subscribe_status();
+
+        let first_request = tokio::time::timeout(Duration::from_secs(2), request_rx.recv())
+            .await
+            .map_err(|_| "first request timeout")?
+            .ok_or("request channel closed")?;
+        assert_eq!(first_request["payload"]["content"]["apiKey"], "");
+        wait_for_state(&mut status_rx, AwaitingApproval, Duration::from_secs(2)).await;
+
+        drop_notify.notify_one();
+        wait_for_state(&mut status_rx, Rejected, Duration::from_secs(2)).await;
+        assert!(status_rx.borrow().last_error.is_some());
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(server.accepts.load(Ordering::SeqCst), 1);
+        assert!(request_rx.try_recv().is_err(), "must not re-request auth");
+
+        client.repair()?;
+        let second_request = tokio::time::timeout(Duration::from_secs(2), request_rx.recv())
+            .await
+            .map_err(|_| "second request timeout")?
+            .ok_or("request channel closed")?;
+        assert_eq!(second_request["payload"]["content"]["apiKey"], "");
+        wait_for_state(&mut status_rx, Authenticated, Duration::from_secs(2)).await;
+        assert_eq!(store.load()?, Some("paired-key".into()));
+        assert_eq!(server.accepts.load(Ordering::SeqCst), 2);
+
+        tokio::time::timeout(Duration::from_secs(2), client.shutdown())
+            .await
+            .map_err(|_| "shutdown timeout")?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn clean_close_reconnects_with_backoff_and_keeps_saved_key_then_shutdown_joins(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TestDirectory::new()?;
+        let store = Ts6ApiKeyStore::in_directory(directory.path());
+        let (request_tx, mut request_rx) = test_mpsc::unbounded_channel::<Value>();
+        let close_notify = Arc::new(Notify::new());
+
+        let handler: ServerHandler = {
+            let request_tx = request_tx.clone();
+            let close_notify = Arc::clone(&close_notify);
+            Arc::new(move |mut socket, index| {
+                let request_tx = request_tx.clone();
+                let close_notify = Arc::clone(&close_notify);
+                Box::pin(async move {
+                    if let Some(request) = read_json(&mut socket).await {
+                        let _ = request_tx.send(request);
+                    }
+                    if index == 0 {
+                        let response = r#"{"type":"auth","status":{"code":0},"payload":{"apiKey":"session-key","connections":[],"currentConnectionId":0}}"#;
+                        let _ = socket.send(Message::Text(response.into())).await;
+                        close_notify.notified().await;
+                        let _ = socket
+                            .send(Message::Close(Some(CloseFrame {
+                                code: CloseCode::Normal,
+                                reason: "".into(),
+                            })))
+                            .await;
+                        drain_until_close(&mut socket).await;
+                    } else {
+                        let response = r#"{"type":"auth","status":{"code":0},"payload":{"connections":[],"currentConnectionId":0}}"#;
+                        let _ = socket.send(Message::Text(response.into())).await;
+                        drain_until_close(&mut socket).await;
+                    }
+                })
+            })
+        };
+        let server = spawn_server(handler).await?;
+
+        let client = Ts6AuthClient::spawn(test_config(server.port), store.clone())?;
+        let mut status_rx = client.subscribe_status();
+
+        let first_request = tokio::time::timeout(Duration::from_secs(2), request_rx.recv())
+            .await
+            .map_err(|_| "first request timeout")?
+            .ok_or("request channel closed")?;
+        assert_eq!(first_request["payload"]["content"]["apiKey"], "");
+        wait_for_state(&mut status_rx, Authenticated, Duration::from_secs(2)).await;
+        assert_eq!(store.load()?, Some("session-key".into()));
+
+        let close_started = StdInstant::now();
+        close_notify.notify_one();
+        let second_request = tokio::time::timeout(Duration::from_secs(2), request_rx.recv())
+            .await
+            .map_err(|_| "second request timeout")?
+            .ok_or("request channel closed")?;
+        let reconnect_delay = close_started.elapsed();
+        assert!(
+            reconnect_delay >= Duration::from_millis(50),
+            "reconnect should wait for backoff, elapsed {reconnect_delay:?}"
+        );
+        assert_eq!(
+            second_request["payload"]["content"]["apiKey"],
+            "session-key"
+        );
+        wait_for_state(&mut status_rx, Authenticated, Duration::from_secs(2)).await;
+        assert_eq!(store.load()?, Some("session-key".into()));
+        assert_eq!(server.accepts.load(Ordering::SeqCst), 2);
+
+        let shutdown_started = StdInstant::now();
+        tokio::time::timeout(Duration::from_secs(1), client.shutdown())
+            .await
+            .map_err(|_| "shutdown timeout")?;
+        assert!(shutdown_started.elapsed() < Duration::from_secs(1));
+        assert_eq!(status_rx.borrow().state, Disconnected);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn explicit_rejection_stops_retries_without_reopening_requests(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TestDirectory::new()?;
+        let store = Ts6ApiKeyStore::in_directory(directory.path());
+        let (request_tx, mut request_rx) = test_mpsc::unbounded_channel::<Value>();
+
+        let handler: ServerHandler = {
+            let request_tx = request_tx.clone();
+            Arc::new(move |mut socket, _index| {
+                let request_tx = request_tx.clone();
+                Box::pin(async move {
+                    if let Some(request) = read_json(&mut socket).await {
+                        let _ = request_tx.send(request);
+                    }
+                    let response =
+                        r#"{"type":"auth","status":{"code":7,"message":"authorization revoked"}}"#;
+                    let _ = socket.send(Message::Text(response.into())).await;
+                    drain_until_close(&mut socket).await;
+                })
+            })
+        };
+        let server = spawn_server(handler).await?;
+
+        let client = Ts6AuthClient::spawn(test_config(server.port), store.clone())?;
+        let mut status_rx = client.subscribe_status();
+        let _request = tokio::time::timeout(Duration::from_secs(2), request_rx.recv())
+            .await
+            .map_err(|_| "request timeout")?
+            .ok_or("request channel closed")?;
+        wait_for_state(&mut status_rx, Rejected, Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(server.accepts.load(Ordering::SeqCst), 1);
+        tokio::time::timeout(Duration::from_secs(2), client.shutdown())
+            .await
+            .map_err(|_| "shutdown timeout")?;
+        Ok(())
+    }
+}

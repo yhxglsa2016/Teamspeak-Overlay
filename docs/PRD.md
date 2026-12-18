@@ -241,6 +241,7 @@ export interface ChannelActivityEvent {
   - `Incompatible`（协议版本/关键结构不兼容）：保留脱敏诊断信息并在设置页提示。
   - **密钥保留**：认证成功但响应未下发新 `apiKey` 时，保留本地已保存的有效密钥。
   - **重连退避**：指数退避（1s → 2s → 4s → 上限 8s）并加入 ±20% 随机抖动。
+  - **M2-T1 实现约定**：`apiKey` 仅由 Rust 保存于 `%APPDATA%\TeamSpeakOverlay\ts6_apikey.dpapi`（Windows CurrentUser DPAPI 加密 + 临时文件同步 + Windows 原子替换，文件损坏时认证层清理后按首次配对恢复，密钥不落 `config.json`、不下发前端且全级别日志不输出明文）；认证成功响应中的 `apiKey` 在向下游协议解析转发前移除。`Authenticated` 仅表示授权成功，频道同步由 M2-T2/M2-T4 显式推进 `Synchronizing` → `Ready`。`Repair`（重新配对）清除旧密钥并以空 `apiKey` 立即重连；`AwaitingApproval` 期间任何异常断连或等待超时、以及显式拒绝/撤销错误均进入 `Rejected` 并停止自动重试。本地 WebSocket 仅允许 `ws://127.0.0.1:<port>`，默认连接超时 5s、认证响应超时 180s（可注入配置），退避抖动源可注入以便确定性测试。
 - **双初始化路径兼容**：
   - **路径 A（TS6 已在服务器，后启动 Overlay）**：从 `auth` 响应中的 `connections`（每项含 `id`、`clientId`、`channelInfos`、`clientInfos`、`properties`、`status`；实测已连接状态为 `status === 4`，其中 `clientInfos` 元素字段为 `id`、`channelId`、`properties`）与 `currentConnectionId` 构建初始状态。**M0 TS6 6.0.0 实测注意**：当用户停留在 TS6 设置页时，即使 `connections` 已有 `status === 4` 的活跃服务器连接，`currentConnectionId` 仍可能为 `0`；此时须回退选择 `connections` 中首个 `status === 4` 的活跃连接。
   - **路径 B（先启动 Overlay，TS6 后进入服务器）**：`auth` 返回空 `connections`，后续通过 `connectStatusChanged`（实测 `status`: `1` 连接中 → `2` 已连接并携带 `info.clientId` 作为 `selfClientId` → `3` 建立中 → `4` 已就绪，`0` 断开）、`serverPropertiesUpdated`、`channels`、`clientMoved`、`channelsSubscribed`、`clientPropertiesUpdated` 分阶段完成同步后进入 `Ready`。**M0 TS6 6.0.0 实测注意**：初始成员的 `clientMoved` 事件早于 `channelsSubscribed` 到达（真实顺序为 `channels → clientMoved → channelsSubscribed`，双服务器实测均一致），M2 适配器在 `Synchronizing` 阶段必须缓存并应用先到达的 `clientMoved`，严禁丢弃；多服务器并发连接时各事件均显式携带 `connectionId`，须按 `connectionId` 严格隔离状态。
@@ -516,3 +517,4 @@ export interface ChannelActivityEvent {
 | 2026-12-18 | G1 批次 4 同步：§6.1 补充 `AppConfigPatch` / `ConfigStore::apply_patch` / `patch_config` 字段级原子合并、严格字段白名单与显式错误回传；§6.2 补充 `S03` 按当前 `N`（3..=20）动态跨阈值与 22 人命名池、固定 12 人动作校验完整标准成员集并原子复位、53 位安全随机种子、`mock://state` 自然结束通知及设置页补丁防抖合并。 |
 | 2026-12-18 | G1 实机 UI 修复同步：§4.2 与 §5.3 统一编辑态顶部拖拽条（`30px`）与向上展开动态条的运行态 `topOffsetLogical` 锚点偏移语义，消除锁/解锁跳变与拖拽底边误钳位，并支持未锁定编辑态实时渲染动态条；修正 §6.1 笔误（“最新媒体/显隐状态”→“最新位置/显隐状态”）。 |
 | 2026-12-18 | G1 实机零跳动升级：§4.2 与 §5.3 将向上展开动态条升级为固定 `76px` 透明槽位（底对齐堆叠、按最大 3 条高度稳定判向、编辑态位于虚线框外且 Win32 命中区同步偏移），增减成员与动态条进出时 HWND 顶部坐标零变化，彻底消除跨进程异步重绘导致的成员列表上下抖动。 |
+| 2026-12-18 | M2-T1 同步：§3.3 补充 TS6 DPAPI 密钥文件路径与原子替换、认证响应 `apiKey` 转发前移除、`Authenticated` 与 `Synchronizing → Ready` 分离、`Repair` 清钥重新配对、异常断连/超时进入 `Rejected`、连接/认证超时默认值及可注入抖动约定。 |

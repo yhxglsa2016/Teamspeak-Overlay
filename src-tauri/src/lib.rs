@@ -2,6 +2,7 @@ pub mod domain;
 pub mod logging;
 pub mod overlay;
 pub mod platform;
+pub mod security;
 pub mod sources;
 pub mod tray;
 pub mod voice;
