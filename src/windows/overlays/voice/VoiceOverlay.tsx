@@ -1,28 +1,80 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { WebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { OverlayAlign } from "../../../types/config";
 import {
   OVERLAY_STATE_EVENT,
   type OverlayStateSnapshot,
   type VoiceOverlayRuntimeState,
 } from "../../../types/overlay";
 import { EDIT_PLACEHOLDER_MEMBERS, shouldShowEditPlaceholders } from "./editPlaceholders";
+import { ActivityFeed } from "./components/ActivityFeed";
+import { OverflowBadge } from "./components/OverflowBadge";
 import { VoiceCapsule } from "./components/VoiceCapsule";
+import { tauriVoiceTransport } from "./voiceTransport";
+import {
+  DEFAULT_VOICE_OVERLAY_SETTINGS,
+  VoiceOverlayController,
+  type VoiceOverlaySettings,
+  type VoiceOverlayViewState,
+} from "./voiceOverlayController";
+import "./activityFeed.css";
+
+const CONTENT_SIZE_DEBOUNCE_MS = 60;
+const EDIT_HEADER_WIDTH_PX = 200;
+const EDIT_BUTTON_WIDTH_PX = 68;
+
+function settingsFromRuntime(state: VoiceOverlayRuntimeState): VoiceOverlaySettings {
+  return {
+    locked: state.locked,
+    actuallyVisible: state.actuallyVisible,
+    hasValidData: state.hasValidData,
+    logicalY: state.logicalY,
+    maxVisibleUsers: state.maxVisibleUsers,
+    activityFeedEnabled: state.activityFeedEnabled,
+    activityFeedDurationSec: state.activityFeedDurationSec,
+    accentColor: state.accentColor,
+    align: state.align,
+    bgOpacity: state.bgOpacity,
+    scale: state.scale,
+  };
+}
+
+function clampScale(value: number): number {
+  if (!Number.isFinite(value)) return 1;
+  return Math.min(1.5, Math.max(0.75, value));
+}
 
 export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) {
   const [voiceState, setVoiceState] = useState<VoiceOverlayRuntimeState | null>(null);
+  const [viewState, setViewState] = useState<VoiceOverlayViewState | null>(null);
+  const controllerRef = useRef<VoiceOverlayController | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const lastSizeRef = useRef<{ width: number; height: number } | null>(null);
+  const sizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
 
+    const controller = new VoiceOverlayController({
+      transport: tauriVoiceTransport,
+      settings: { ...DEFAULT_VOICE_OVERLAY_SETTINGS, actuallyVisible: false },
+      onState: (state) => {
+        if (!disposed) setViewState(state);
+      },
+      onError: () => console.error("语音状态事件订阅失败"),
+    });
+    controllerRef.current = controller;
+    void controller.start().catch(() => console.error("语音状态初始化失败"));
+
     async function bootstrap() {
       unlisten = await windowHandle.listen<OverlayStateSnapshot>(
         OVERLAY_STATE_EVENT,
         ({ payload }) => {
-          if (!disposed) {
-            setVoiceState(payload.voice);
-          }
+          if (disposed) return;
+          setVoiceState(payload.voice);
+          controller.setOverlayState(settingsFromRuntime(payload.voice));
         },
       );
       if (disposed) {
@@ -40,6 +92,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
       const snapshot = await invoke<OverlayStateSnapshot>("overlay_ready");
       if (!disposed) {
         setVoiceState(snapshot.voice);
+        controller.setOverlayState(settingsFromRuntime(snapshot.voice));
       }
     }
 
@@ -47,6 +100,8 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
     return () => {
       disposed = true;
       unlisten?.();
+      controller.dispose();
+      controllerRef.current = null;
     };
   }, [windowHandle]);
 
@@ -55,18 +110,91 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
   const accent = voiceState?.accentColor ?? "#22C55E";
   const bgOpacity = voiceState?.bgOpacity ?? 0.58;
   const alignRight = voiceState?.align === "right";
-  const showPlaceholders = shouldShowEditPlaceholders(locked, hasValidData);
+  const align: OverlayAlign = alignRight ? "right" : "left";
+  const scale = clampScale(voiceState?.scale ?? 1);
+  const paused = voiceState ? !voiceState.actuallyVisible : true;
+
+  const slots = viewState?.slots ?? [];
+  const hasLiveMembers = slots.length > 0;
+  const showPlaceholders = shouldShowEditPlaceholders(locked, hasValidData || hasLiveMembers);
+  const showMembers = !showPlaceholders && hasLiveMembers;
+  const hiddenCount = viewState?.hiddenCount ?? 0;
+  const hiddenTalkingCount = viewState?.hiddenTalkingCount ?? 0;
+  const activityItems = viewState?.activityItems ?? [];
+  const activityDirection = viewState?.activityDirection ?? "above";
+
+  const scheduleContentSizeSync = useCallback(() => {
+    if (sizeTimerRef.current) clearTimeout(sizeTimerRef.current);
+    sizeTimerRef.current = setTimeout(() => {
+      sizeTimerRef.current = null;
+      const element = contentRef.current;
+      if (!element) return;
+      const width = Math.ceil(element.offsetWidth);
+      const height = Math.ceil(element.offsetHeight);
+      if (width <= 0 || height <= 0) return;
+      const last = lastSizeRef.current;
+      if (last && last.width === width && last.height === height) return;
+      lastSizeRef.current = { width, height };
+      void invoke("set_voice_overlay_content_size", {
+        logicalWidth: width,
+        logicalHeight: height,
+      }).catch(() => {
+        lastSizeRef.current = null;
+        console.error("同步语音悬浮窗内容尺寸失败");
+      });
+    }, CONTENT_SIZE_DEBOUNCE_MS);
+  }, []);
+
+  useEffect(() => {
+    if (!locked || showMembers || activityItems.length > 0) {
+      scheduleContentSizeSync();
+    }
+  }, [
+    locked,
+    alignRight,
+    showMembers,
+    showPlaceholders,
+    activityItems.length,
+    activityDirection,
+    slots.length,
+    hiddenCount,
+    viewState,
+    scheduleContentSizeSync,
+  ]);
+
+  useEffect(() => {
+    const element = contentRef.current;
+    if (!element || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => scheduleContentSizeSync());
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [scheduleContentSizeSync]);
+
+  useEffect(
+    () => () => {
+      if (sizeTimerRef.current) clearTimeout(sizeTimerRef.current);
+    },
+    [],
+  );
 
   function handleQuickLock() {
     void invoke<OverlayStateSnapshot>("lock_voice_overlay").then(
-      (snapshot) => setVoiceState(snapshot.voice),
+      (snapshot) => {
+        setVoiceState(snapshot.voice);
+        controllerRef.current?.setOverlayState(settingsFromRuntime(snapshot.voice));
+      },
       () => console.error("快捷锁定语音悬浮窗失败"),
     );
   }
 
+  const memberListClassName = `flex flex-col gap-[2px] ${alignRight ? "items-end" : "items-start"}`;
+  const memberListStyle = { width: "max-content" } as const;
+
   return (
     <main
-      className="box-border h-screen w-screen select-none overflow-hidden p-2"
+      className="voice-overlay-surface box-border h-screen w-screen select-none overflow-hidden"
+      data-locked={locked}
+      data-paused={paused}
       style={
         !locked
           ? {
@@ -78,35 +206,111 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
           : undefined
       }
     >
-      {!locked && (
-        <header className="mb-1.5 flex h-6 items-center justify-between gap-1.5 rounded-full bg-black/75 px-2 text-[10.5px] text-white/90">
-          <span className="truncate font-medium">语音悬浮窗 · 按住拖动位置</span>
-          <button
-            type="button"
-            onClick={handleQuickLock}
-            className="shrink-0 rounded-full bg-white/15 px-2 py-0.5 text-[10px] font-medium text-white hover:bg-white/25"
+      <div
+        ref={contentRef}
+        style={{
+          position: "absolute",
+          top: 0,
+          left: 0,
+          boxSizing: "content-box",
+          width: "max-content",
+          padding: 8,
+          display: "flex",
+          flexDirection: "column",
+          alignItems: alignRight ? "flex-end" : "flex-start",
+          transform: `scale(${scale})`,
+          transformOrigin: "top left",
+        }}
+      >
+        {!locked && (
+          <header
+            className="mb-1.5 flex h-6 shrink-0 items-center justify-between gap-1.5 rounded-full bg-black/75 text-[10.5px] text-white/90"
+            style={{
+              width: EDIT_HEADER_WIDTH_PX,
+              paddingLeft: 8,
+              paddingRight: 0,
+            }}
           >
-            锁定穿透
-          </button>
-        </header>
-      )}
+            <span className="truncate font-medium">语音悬浮窗 · 按住拖动位置</span>
+            <button
+              type="button"
+              onClick={handleQuickLock}
+              style={{
+                width: EDIT_BUTTON_WIDTH_PX,
+                height: 20,
+              }}
+              className="flex shrink-0 items-center justify-center rounded-full bg-white/15 text-[10px] font-medium text-white hover:bg-white/25"
+            >
+              锁定穿透
+            </button>
+          </header>
+        )}
 
-      {showPlaceholders && (
-        <ul
-          className={`flex flex-col gap-[2px] ${alignRight ? "items-end" : "items-start"}`}
-          aria-label="编辑态占位成员"
-        >
-          {EDIT_PLACEHOLDER_MEMBERS.map((member) => (
-            <VoiceCapsule
-              key={member.id}
-              member={member}
-              align={alignRight ? "right" : "left"}
-              accentColor={accent}
-              bgOpacity={bgOpacity}
-            />
-          ))}
-        </ul>
-      )}
+        {locked && activityItems.length > 0 && activityDirection === "above" && (
+          <ActivityFeed
+            items={activityItems}
+            direction="above"
+            align={align}
+            paused={paused}
+          />
+        )}
+
+        {showPlaceholders && (
+          <ul
+            className={memberListClassName}
+            style={memberListStyle}
+            aria-label="编辑态占位成员"
+          >
+            {EDIT_PLACEHOLDER_MEMBERS.map((member) => (
+              <VoiceCapsule
+                key={member.id}
+                member={member}
+                align={align}
+                accentColor={accent}
+                bgOpacity={bgOpacity}
+              />
+            ))}
+          </ul>
+        )}
+
+        {showMembers && (
+          <ul
+            className={memberListClassName}
+            style={memberListStyle}
+            aria-label="频道成员"
+          >
+            {slots.map((seat) => (
+              <VoiceCapsule
+                key={seat.member.id}
+                member={seat.member}
+                talkStatus={seat.visualTalkStatus}
+                align={align}
+                accentColor={accent}
+                bgOpacity={bgOpacity}
+              />
+            ))}
+          </ul>
+        )}
+
+        {showMembers && hiddenCount > 0 && (
+          <OverflowBadge
+            hiddenCount={hiddenCount}
+            hiddenTalkingCount={hiddenTalkingCount}
+            align={align}
+            accentColor={accent}
+            bgOpacity={bgOpacity}
+          />
+        )}
+
+        {locked && activityItems.length > 0 && activityDirection === "below" && (
+          <ActivityFeed
+            items={activityItems}
+            direction="below"
+            align={align}
+            paused={paused}
+          />
+        )}
+      </div>
     </main>
   );
 }

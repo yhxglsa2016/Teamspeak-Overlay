@@ -1,0 +1,103 @@
+.voice-activity-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-height: 0;
+  pointer-events: none;
+}
+
+.voice-activity-feed[data-direction="above"] {
+  margin-bottom: 4px;
+}
+
+.voice-activity-feed[data-direction="below"] {
+  margin-top: 4px;
+}
+
+.voice-activity-feed[data-align="left"] {
+  align-items: flex-start;
+}
+
+.voice-activity-feed[data-align="right"] {
+  align-items: flex-end;
+}
+
+.voice-activity-item {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  height: 22px;
+  border-radius: 5px;
+  font-size: 11px;
+  line-height: 1.35;
+  background: rgba(10, 12, 16, 0.72);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  color: rgba(255, 255, 255, 0.85);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+  max-width: 172px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  animation: voice-activity-in 160ms ease-out;
+}
+
+.voice-activity-item[data-leaving="true"] {
+  animation: voice-activity-out 160ms ease-in forwards;
+}
+
+.voice-activity-sign {
+  flex-shrink: 0;
+  font-weight: 700;
+}
+
+.voice-activity-item[data-kind="join"] .voice-activity-sign {
+  color: var(--success, #34d399);
+}
+
+.voice-activity-item[data-kind="leave"] .voice-activity-sign {
+  color: var(--danger, #f87171);
+}
+
+.voice-activity-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.voice-activity-feed[data-paused="true"] .voice-activity-item {
+  animation: none !important;
+}
+
+@keyframes voice-activity-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes voice-activity-out {
+  from {
+    opacity: 1;
+  }
+
+  to {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .voice-activity-item,
+  .voice-activity-item[data-leaving="true"] {
+    animation: none !important;
+  }
+}

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createOverflowBadgeModel } from "./overflowBadge";
+import { createOverflowBadgeModel } from "./overflowBadgeModel";
 import {
   MAX_STATUS_ICONS,
   resolveStatusIcons,
