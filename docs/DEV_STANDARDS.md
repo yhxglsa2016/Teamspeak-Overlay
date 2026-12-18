@@ -2,7 +2,7 @@
 
 > **文档版本**：v1.0 Final
 > **适用范围**：本项目全仓库（Tauri v2 Rust 后端、React 19 + TS 前端、C++17 TS3 插件及构建脚本）
-> **配套文档**：[PRD.md](./PRD.md) · [UI_SPEC.md](./UI_SPEC.md) · [ICON_ASSETS_SPEC.md](./ICON_ASSETS_SPEC.md)
+> **配套文档**：[PRD.md](./PRD.md) · [UI_SPEC.md](./UI_SPEC.md) · 视觉原稿：`assets/icons/raw/`
 
 ---
 
@@ -52,7 +52,7 @@
 - **纯函数可测性**：超过 `N` 人的动态席位分配与行位稳定算法（`src/windows/overlays/voice/seatAllocator.ts`）必须写成**无副作用纯函数**，当前时间戳作为参数 `nowMs` 传入，禁止内部直接调用 `Date.now()`，以便 Vitest 确定性覆盖所有时间边界（250ms / 1500ms / 15s）。
 - **防竞态与断序恢复**：悬浮窗挂载时必须先完成 Tauri 事件监听注册并暂存增量，再调用 `invoke` 拉取当前快照；按 `sessionId`、`revision` 与 `sequence` 顺序合入，一旦检测到 `sequence` 断层立即触发重拉最新快照。
 - **安全渲染**：所有成员昵称与频道名按纯文本渲染，禁止 `dangerouslySetInnerHTML`；渲染前剥离不可见异常控制字符（`U+0000`~`U+001F`, `U+202A`~`U+202E` 双向文本欺骗字符等）。
-- **图标规范**：12px 状态图标与设置页图标统一封装为 `viewBox="0 0 24 24"` 的轻量 SVG 组件（遵循 `ICON_ASSETS_SPEC.md` 重绘或 `lucide-react` 2px 线性风格），禁止用 Emoji 替代功能图标。
+- **图标规范**：12px 状态图标按 `assets/icons/raw/status-icons-sheet.jpg` 风格重绘为 `viewBox="0 0 24 24"` 的轻量 SVG 组件，设置页图标使用 `lucide-react` 2px 线性风格，禁止用 Emoji 替代功能图标。
 
 ### 3.3 C++17 TS3 插件红线
 - **C ABI 绝对安全**：所有导出给 TS3 的回调必须使用 `extern "C"` 且外层包裹 `try { ... } catch (...) {}`，**严禁任何 C++ 异常跨越 DLL/C ABI 边界**。

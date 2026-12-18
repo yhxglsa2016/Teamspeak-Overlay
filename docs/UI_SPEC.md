@@ -126,5 +126,5 @@
 ## 5. 给 Codex 的前端实现红线
 1. **严格 1:1 遵循上述尺寸与 Token**，尤其是语音悬浮窗的 `26px` 行高、`18px` 头像槽位、`max-width: 168px` 与右侧最多 2 图标规则。
 2. **禁止在说话状态切换时改变 `font-weight` 或增减边框宽度**，确保零布局抖动。
-3. **图标来源规范**：设置界面统一使用 `lucide-react`（线性 2px 描边）；语音悬浮窗 4 个状态图标优先采用按 [ICON_ASSETS_SPEC.md](./ICON_ASSETS_SPEC.md) 统一风格代码重绘的 `24×24` `currentColor` 轻量 SVG 组件（在用户提供最终图标前暂用 `lucide-react` 占位），禁止混用 Emoji 作为功能图标。
+3. **图标来源规范**：设置界面统一使用 `lucide-react`（线性 2px 描边）；软件主图标与托盘图标使用 `assets/icons/raw/app-icon.jpg` 与 `tray-icon.jpg`（去底转透明 PNG/ICO）；语音悬浮窗 4 个状态图标（含 AFK 离开电脑小人）按 `assets/icons/raw/status-icons-sheet.jpg` 风格代码重绘为 `24×24` `currentColor` 轻量 SVG 组件，禁止混用 Emoji 作为功能图标。
 4. **所有昵称按纯文本渲染**，严禁 `dangerouslySetInnerHTML`。
