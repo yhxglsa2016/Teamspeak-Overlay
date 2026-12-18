@@ -92,6 +92,16 @@
 
 ## 6. Git 提交与文档同步规范
 
-- **提交格式**：采用 Conventional Commits：`<type>(<scope>): <subject>`（如 `feat(overlay): implement stable seat allocator for >N users`、`fix(ts3-plugin): join worker thread safely on shutdown`）。
+- **提交格式**：采用 Conventional Commits：`<type>(<scope>): <subject>`，`type` 与 `scope` 使用英文，`subject` 使用简洁中文描述，括号、冒号及冒号后的空格须使用英文半角符号（如 `feat(overlay): 实现超额人数稳定席位分配算法`、`fix(ts3-plugin): 卸载时安全等待后台线程退出`）。
+- **分支与 Worktree**：基于 `dev` 新建语义化子分支（`feat/`、`fix/`、`chore/`、`refactor/`）开发，禁止直改 `main` 或强推保护分支；使用 `git worktree` 时操作破坏性命令前须核对工作树目录与分支名。
 - **按阶段推进**：严格遵循 `PRD.md` 的 **M0 → M1 → M2 → M3 → M4** 顺序推进，禁止跳过 M0 技术验证直接写全量业务代码。
-- **文档即代码**：开发过程中如因 M0 实机抓包发现 TS6 字段差异或平台限制需要微调契约，必须先同步更新 `docs/PRD.md` 再提交对应实现代码。
+- **文档即代码**：严格遵循 [AGENTS.md](../AGENTS.md) §4 文档与代码同步协议，开发过程中如因 M0 实机抓包发现 TS6 字段差异或平台限制需要微调契约，必须先同步更新 `docs/PRD.md` 再提交对应实现代码。
+
+---
+
+## 变更记录 (Changelog)
+
+| 日期 | 变更简述 |
+| :--- | :--- |
+| 2026-12-18 | 初始化工程开发规范，并合入 Codex 终审 P0/P1 修订（DPAPI 契约、累积式里程碑门禁、Command 窗口鉴权）。 |
+| 2026-12-18 | 同步 §6 Git 提交规范（中文 subject、英文半角格式）与语义化子分支 / Worktree 纪律，与 `AGENTS.md` 保持一致。 |
