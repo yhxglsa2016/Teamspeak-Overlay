@@ -45,7 +45,9 @@ impl ConfigSyncCoordinator {
 }
 
 fn available(store: &ConfigState) -> Result<&ConfigStore, String> {
-    store.as_ref().map_err(ToString::to_string)
+    store
+        .as_ref()
+        .map_err(|error| crate::errors::report_error("读取配置存储失败", error))
 }
 
 fn require_full_config_access(label: &str) -> Result<(), WindowAccessDenied> {
@@ -75,7 +77,9 @@ pub fn get_config(
     store: State<'_, ConfigState>,
 ) -> Result<AppConfig, String> {
     require_full_config_access(window.label())?;
-    available(&store)?.get().map_err(|error| error.to_string())
+    available(&store)?
+        .get()
+        .map_err(|error| crate::errors::report_error("读取配置失败", error))
 }
 
 fn preferred_from_config(preferred: ConfigPreferred) -> PreferredSource {
@@ -169,10 +173,11 @@ pub async fn update_config(
     config: Value,
 ) -> Result<(), String> {
     require_full_config_access(window.label())?;
-    let config = AppConfig::from_wire(config).map_err(|error| error.to_string())?;
+    let config = AppConfig::from_wire(config)
+        .map_err(|error| crate::errors::report_error("配置字段无效", error))?;
     let (committed, revision) = available(&store)?
         .update(config)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| crate::errors::report_error("保存配置失败", error))?;
     apply_runtime_sync(
         &sync_guard,
         revision,
@@ -195,10 +200,11 @@ pub async fn patch_config(
     patch: Value,
 ) -> Result<AppConfig, String> {
     require_full_config_access(window.label())?;
-    let patch = AppConfigPatch::from_wire(patch).map_err(|error| error.to_string())?;
+    let patch = AppConfigPatch::from_wire(patch)
+        .map_err(|error| crate::errors::report_error("配置补丁无效", error))?;
     let (merged, revision) = available(&store)?
         .apply_patch(patch)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| crate::errors::report_error("保存配置失败", error))?;
     apply_runtime_sync(
         &sync_guard,
         revision,
@@ -217,7 +223,7 @@ pub fn submit_exit_config(window: WebviewWindow, patch: Option<Value>) -> Result
     let patch = patch
         .map(AppConfigPatch::from_wire)
         .transpose()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| crate::errors::report_error("退出配置无效", error))?;
     crate::accept_exit_config(window.app_handle(), patch)
 }
 
@@ -235,7 +241,7 @@ pub fn save_voice_overlay_position(
         serde_json::from_value(position).map_err(|_| ConfigError::InvalidStructure.to_string())?;
     available(&store)?
         .save_voice_position(position)
-        .map_err(|error| error.to_string())
+        .map_err(|error| crate::errors::report_error("保存悬浮窗位置失败", error))
 }
 
 #[cfg(test)]

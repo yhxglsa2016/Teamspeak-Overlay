@@ -29,6 +29,8 @@ fn main() -> tauri_build::Result<()> {
             "repair_ts6_pairing",
             "set_ts3_bridge_port",
             "open_ts3_plugin_directory",
+            "open_logs_directory",
+            "get_diagnostics_info",
         ]),
     ))
 }

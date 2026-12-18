@@ -4,6 +4,12 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { SettingRow, SettingsCard, ToggleSwitch } from "./SettingsControls";
 import {
+  describeLogRotation,
+  getDiagnosticsInfo,
+  openLogsDirectory,
+  type DiagnosticsInfo,
+} from "./diagnosticsActions";
+import {
   type BindingSetting,
   describeSystemError,
   HOTKEY_RECORDING_EVENT,
@@ -39,6 +45,18 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
   const [recording, setRecording] = useState<Recording | null>(null);
   const currentRecording = useRef<Recording | null>(null);
   const [error, setError] = useState("");
+  const [diagnostics, setDiagnostics] = useState<DiagnosticsInfo | null>(null);
+  const [diagnosticsError, setDiagnosticsError] = useState("");
+  const [openingLogs, setOpeningLogs] = useState(false);
+
+  async function handleOpenLogsDirectory() {
+    if (openingLogs) return;
+    setOpeningLogs(true);
+    setDiagnosticsError("");
+    const failure = await openLogsDirectory();
+    if (failure) setDiagnosticsError(failure);
+    setOpeningLogs(false);
+  }
 
   async function changeSetting(change: SystemChange) {
     if (!status || pending.current) return;
@@ -115,6 +133,8 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
         unlisteners.push(unlistenStatus);
         const initial = await invoke<SystemStatus>("get_system_status");
         if (!disposed && !receivedStatus) setStatus(initial);
+        const diagnosticsInfo = await getDiagnosticsInfo();
+        if (!disposed && diagnosticsInfo) setDiagnostics(diagnosticsInfo);
       } catch (cause) {
         if (!disposed) setError(describeSystemError(cause));
       }
@@ -233,6 +253,55 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
               );
             })}
             {recording && <p className="settings-row-desc" role="status">请按下组合键，按 Esc 取消。</p>}
+          </SettingsCard>
+          <SettingsCard>
+            <div className="settings-card-head">
+              <span className="settings-card-title">诊断日志</span>
+            </div>
+            <dl className="settings-mock-meta">
+              <div>
+                <dt>日志目录</dt>
+                <dd>{diagnostics?.logDirectory ?? "%APPDATA%\\TeamSpeakOverlay\\logs"}</dd>
+              </div>
+              <div>
+                <dt>日志级别</dt>
+                <dd>{diagnostics?.logLevel ?? "INFO"}</dd>
+              </div>
+              <div>
+                <dt>轮转策略</dt>
+                <dd>{diagnostics ? describeLogRotation(diagnostics) : "单文件上限 5 MB，最多保留 5 个文件"}</dd>
+              </div>
+              <div>
+                <dt>脱敏保护</dt>
+                <dd>所有日志级别自动过滤敏感凭据</dd>
+              </div>
+            </dl>
+            <div className="settings-status-guide" role="status">
+              <p className="settings-row-desc">
+                结构化分级日志默认输出 INFO 级别，单文件达到 5 MB 后自动轮转并最多保留 5 个文件。写入磁盘前会强制脱敏
+                apiKey、token、tokenDpapi、clientProof、serverProof、authorization、secret 等凭据；INFO
+                默认仅记录昵称、服务器地址与 UID 的长度摘要。
+              </p>
+            </div>
+            <div className="settings-row">
+              <div className="settings-row-text">
+                <div className="settings-row-title">打开日志目录</div>
+                <div className="settings-row-desc">在资源管理器中定位诊断日志文件，便于反馈问题。</div>
+              </div>
+              <div className="settings-control-cluster">
+                <button
+                  type="button"
+                  className="settings-btn"
+                  disabled={openingLogs}
+                  onClick={() => void handleOpenLogsDirectory()}
+                >
+                  {openingLogs ? "正在打开…" : "打开日志目录"}
+                </button>
+              </div>
+            </div>
+            {diagnosticsError && (
+              <div className="settings-banner settings-banner--error" role="alert">{diagnosticsError}</div>
+            )}
           </SettingsCard>
         </>
       )}

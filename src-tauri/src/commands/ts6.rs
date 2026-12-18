@@ -27,7 +27,10 @@ pub async fn repair_ts6_pairing(
         .as_ref()
         .cloned()
         .ok_or_else(|| "TS6 适配器尚未启动".to_string())?;
-    runtime.repair().await.map_err(|error| error.to_string())
+    runtime
+        .repair()
+        .await
+        .map_err(|error| crate::errors::report_error("TS6 重新配对失败", error))
 }
 
 #[cfg(test)]

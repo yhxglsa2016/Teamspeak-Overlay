@@ -468,6 +468,7 @@ export interface ChannelActivityEvent {
   - Tauri v2 Capabilities 与自定义 Command 均显式按窗口鉴权（校验 `window.label()`）：`overlay-voice` 仅允许只读拉取状态、保存自身拖拽坐标与触发自身锁定；配置修改/配对/托盘控制仅限 `main` 窗口调用。
   - 配置 IPC 中，`main` 可调用 `get_config`、`update_config({ config })` 读取及完整替换配置，或调用 `patch_config({ patch })` 仅提交字段级补丁并获取合并后的最新完整配置（`patch_config` 同样仅限 `main`）。两窗口均可调用 `save_voice_overlay_position({ position: { x, y, monitorId } })`，此命令只保存语音窗逻辑坐标与显示器标识。完整配置、补丁与位置对象均拒绝未知字段，补丁额外拒绝 `locked`、密钥与运行态坐标/显隐字段。
   - 仅 `main` 可调用 `get_system_status`、`set_system_setting({ change: { setting, value } })` 与 `set_hotkey_recording({ session, active })`。系统设置通过专用命令逐字段提交，提交后通过 `system://status` 定向刷新设置页。通用全量更新须保留当前 `system`，通用补丁拒绝 `system`。开机自启以配置为准，在应用启动时同步当前用户的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `TeamSpeakOverlay` 值。启动项使用双引号包住当前可执行文件绝对路径，附固定的 `--autostart` 参数。自启或快捷键变更在系统操作成功后原子写盘，系统操作失败保留原配置；写盘失败恢复原启动项或快捷键。启动同步失败在设置页显示中文错误。
+  - 仅 `main` 可调用 `open_logs_directory` 与 `get_diagnostics_info`。日志固定输出至 `%APPDATA%\TeamSpeakOverlay\logs\teamspeak-overlay.log`，基于 `tracing` + `tracing-appender` 非阻塞写入并实现精确字节轮转：单文件上限 `5 MiB`（`5,242,880` 字节），最多保留 `5` 个文件（当前文件与 `.1`～`.4` 历史文件，超出自动删除最旧文件），应用退出前冲刷剩余日志。所有日志级别（含 `DEBUG` / `TRACE`）写入磁盘前逐行强制脱敏 `apiKey`、`token`、`tokenDpapi`、`clientProof`、`serverProof`、`authorization`、`secret` 等凭据与认证证明，且 `INFO` 及以上不写入完整昵称、服务器地址或唯一 UID（默认仅使用长度摘要 helper）；命令边界错误统一经 `src-tauri/src/errors.rs` 转换为脱敏后的可读简体中文提示。
 
 > M1-T4 起由 `OverlayManager` 与 `OverlayRegistry` 统一管理窗口生命周期：仅创建 `main` 与 `overlay-voice`（`overlay-lyrics` 仅作预留登记，不创建窗口）。语音悬浮窗隐藏创建并默认锁定，前端确认文档透明后调用 `overlay_ready`；锁定且无有效数据时自动隐藏，解锁编辑态显示 4 条静态占位成员并支持无激活拖拽与快捷锁定。其余模块按里程碑接入。
 >
@@ -480,6 +481,7 @@ export interface ChannelActivityEvent {
 - **启动与退出**：Windows 登录自启时在托盘启动，手动启动时打开设置页。默认关闭设置窗口会隐藏该窗口，语音悬浮窗、TS3 Bridge、TS6 与 Mock 继续运行。关闭到托盘设置关闭后，关闭主窗口与托盘「退出程序」走同一退出流程。只执行一次清理，先释放热键，再向 `main` 发送 `system://prepare-exit`，最多等待 1.2 秒接收 `submit_exit_config({ patch })` 交接的未发防抖补丁。主窗口先排空已提交的补丁队列。随后停止 TS3 Bridge 监听、仲裁到期计时器、TS6 与 Mock，冲刷待保存拖拽坐标，将交接的配置补丁原子写盘后退出进程。
 - **M2-T4 设置页接线**：「连接与数据源」页实时展示当前活动数据源、TS6 九态认证徽章、在服/同步就绪状态、脱敏 `lastError`（如有）与逐态中文引导：未连接/连接中提示在 TS6 `Settings → Remote Apps` 启用本地连接；`AwaitingApproval` 提示前往 TS6 客户端弹窗点击允许并禁用「重新配对」按钮（附等待授权确认提示，防止重复弹窗）；`Rejected` 醒目提示授权被拒绝或密钥已撤销且已停止自动重试，提供「重新配对」按钮并附 TS6 端 `Settings → Remote Apps` 撤销旧授权指引；`Incompatible` 展示协议不兼容与脱敏诊断信息；`Ready` 且 `ts6.ready === true` 时结合 `activeSource` 区分文案（`ts6` 提示已实时驱动语音悬浮窗、`mock` 提示已就绪当前由 Mock 模拟预览接管、其余提示后台已就绪当前未作为活动数据源）；重新配对成功提示“已清除本地密钥并重新发起连接，请在 TS6 客户端确认授权”，失败展示后端真实中文错误。
 - **M3-T7 设置页接线**：TS3 状态卡区分监听等待、已连接鉴权中、已认证等待入服、频道同步中、就绪和监听异常，显示当前监听端口、鉴权成功的插件版本及中文提示。TS6 与 TS3 分别保存端口。TS3 保存失败后恢复当前端口，并展示后端中文错误。「打开插件目录」调用仅限 `main` 的 `open_ts3_plugin_directory`，命令仅打开包含安装包的固定资源或开发目录，设置卡提供 `package_inst.exe` 手动安装指引。
+- **M4-T2 设置页接线**：「通用与系统」页新增诊断日志卡片，展示实际日志目录、当前日志级别、单文件 `5 MB` 最多保留 `5` 个文件的轮转策略与全级别自动脱敏说明，并说明默认 `INFO` 仅记录昵称、服务器地址与 UID 的长度摘要。「打开日志目录」按钮调用仅限 `main` 的 `open_logs_directory`（目录不存在时自动创建），失败时在卡片内展示后端真实中文错误；诊断信息通过仅限 `main` 的 `get_diagnostics_info` 读取，不可用时回退展示默认规范值。
 
 ---
 
@@ -597,3 +599,4 @@ export interface ChannelActivityEvent {
 | 2026-12-19 | G3 一轮终审同步。§3.2 记录同会话发言恢复与 TS3 换频道、Tab 时的仲裁顺序。§3.4.2～§3.4.3 记录 SDK 自愈、耳语映射、分片独立期限、重复键拒绝、规范 Base64 和密钥及认证证明保护。§6.1 明确端口的专用写入入口。 |
 | 2026-12-19 | G3 二轮复审同步。§3.4.2 补充本人耳语在普通发言回调与同频道重拍中的保留条件。§3.4.3 明确旁路握手隔离、分片重试的独立期限及旧语音会话帧的忽略顺序。 |
 | 2026-12-19 | M4-T1 同步。§4.2、§6.1～§6.2 补充当前用户自启、关闭到托盘、热键录制与失败回滚、兼容配置及有序退出。 |
+| 2026-12-19 | M4-T2 同步。§6.1～§6.2 补充结构化分级轮转日志（5 MiB×5）、全级别写入前脱敏、退出冲刷、公共错误中文转换及仅 `main` 可用的 `open_logs_directory` / `get_diagnostics_info` 与设置页诊断卡片。 |

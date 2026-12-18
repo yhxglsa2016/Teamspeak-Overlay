@@ -30,7 +30,9 @@ pub async fn set_ts3_bridge_port(
 ) -> Result<u16, String> {
     require_main_window(window.label())?;
     let store_state: &ConfigState = &store;
-    let store = store_state.as_ref().map_err(ToString::to_string)?;
+    let store = store_state
+        .as_ref()
+        .map_err(|error| crate::errors::report_error("读取配置存储失败", error))?;
     let runtime_state: &BridgeRuntimeState = &runtime;
     let runtime = runtime_state
         .as_ref()
@@ -38,7 +40,7 @@ pub async fn set_ts3_bridge_port(
     runtime
         .switch_port(store, port)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| crate::errors::report_error("切换 TS3 Bridge 端口失败", error))?;
     Ok(port)
 }
 
@@ -59,10 +61,11 @@ pub fn open_ts3_plugin_directory(window: WebviewWindow) -> Result<(), String> {
     let directory = plugin_directory(resources.as_deref(), development.as_deref())
         .ok_or("找不到插件安装包 ts_overlay_bridge.ts3_plugin，请确认已完成插件打包")?;
     open_directory(&directory)
+        .map_err(|error| crate::errors::report_error("打开插件目录失败", error))
 }
 
 #[cfg(windows)]
-fn open_directory(directory: &Path) -> Result<(), String> {
+pub(crate) fn open_directory(directory: &Path) -> Result<(), String> {
     use std::{os::windows::ffi::OsStrExt, ptr};
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 
@@ -87,7 +90,7 @@ fn open_directory(directory: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn open_directory(_directory: &Path) -> Result<(), String> {
+pub(crate) fn open_directory(_directory: &Path) -> Result<(), String> {
     Err("打开插件目录仅支持 Windows".into())
 }
 

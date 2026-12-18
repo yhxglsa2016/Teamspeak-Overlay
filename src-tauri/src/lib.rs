@@ -1,4 +1,5 @@
 pub mod domain;
+pub mod errors;
 pub mod logging;
 pub mod overlay;
 pub mod platform;
@@ -148,6 +149,7 @@ pub(crate) fn shutdown_app(app: &AppHandle) {
                     tracing::warn!(%error, "退出前保存设置失败");
                 }
             }
+            logging::shutdown();
             handle.exit(0);
         }) {
             tracing::warn!(%error, "调度退出操作失败");
@@ -195,6 +197,8 @@ pub fn run() -> Result<(), StartupError> {
         commands::ts6::repair_ts6_pairing,
         commands::bridge::set_ts3_bridge_port,
         commands::bridge::open_ts3_plugin_directory,
+        commands::logging::open_logs_directory,
+        commands::logging::get_diagnostics_info,
     ];
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -512,7 +516,9 @@ mod tests {
                 "allow-stop-mock",
                 "allow-repair-ts6-pairing",
                 "allow-set-ts3-bridge-port",
-                "allow-open-ts3-plugin-directory"
+                "allow-open-ts3-plugin-directory",
+                "allow-open-logs-directory",
+                "allow-get-diagnostics-info"
             ])
         );
         assert_eq!(
