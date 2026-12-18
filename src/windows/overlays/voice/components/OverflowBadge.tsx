@@ -1,6 +1,6 @@
 import type { CSSProperties } from "react";
 import type { OverlayAlign } from "../../../../types/config";
-import { createOverflowBadgeModel } from "./overflowBadge";
+import { createOverflowBadgeModel } from "./overflowBadgeModel";
 import {
   DEFAULT_ACCENT_COLOR,
   DEFAULT_BG_OPACITY,
