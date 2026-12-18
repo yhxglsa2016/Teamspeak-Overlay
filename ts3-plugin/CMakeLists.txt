@@ -1,0 +1,70 @@
+cmake_minimum_required(VERSION 3.25)
+project(ts_overlay_bridge VERSION 1.0.0 LANGUAGES CXX)
+
+if(NOT CMAKE_GENERATOR MATCHES "^Visual Studio " OR NOT WIN32
+   OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" OR NOT MSVC_CXX_ARCHITECTURE_ID STREQUAL "x64")
+    message(FATAL_ERROR "Build with the Visual Studio MSVC generator and -A x64.")
+endif()
+set(CMAKE_CONFIGURATION_TYPES Release CACHE STRING "Supported plugin build configuration" FORCE)
+
+# Official TeamSpeak 3 Client Plugin SDK release tag 26.
+set(ts3_sdk_commit b2f4b8e574d13c584ba8cae0c5ab6e1a0c3048e6)
+set(ts3_sdk_archive_sha256 b1a2885207aa1f4768956ca7965a66ea86f0af1878f31dfddefb5fa274bb5dc4)
+set(TS3_SDK_DIR "" CACHE PATH "Offline root directory of the pinned TeamSpeak 3 Plugin SDK")
+
+if(TS3_SDK_DIR)
+    set(ts3_sdk_root "${TS3_SDK_DIR}")
+else()
+    include(FetchContent)
+    FetchContent_Declare(ts3_sdk
+        URL "https://codeload.github.com/teamspeak/ts3client-pluginsdk/tar.gz/${ts3_sdk_commit}"
+        URL_HASH "SHA256=${ts3_sdk_archive_sha256}"
+        TLS_VERIFY ON
+        DOWNLOAD_EXTRACT_TIMESTAMP FALSE
+    )
+    FetchContent_MakeAvailable(ts3_sdk)
+    set(ts3_sdk_root "${ts3_sdk_SOURCE_DIR}")
+endif()
+
+# Check the headers even for offline overrides and cached extractions.
+# Hash each LF-normalized header, then hash the concatenated hex digests in the order below.
+set(ts3_sdk_header_digests "")
+foreach(header IN ITEMS
+    plugin_definitions.h
+    teamlog/logtypes.h
+    teamspeak/public_definitions.h
+    teamspeak/public_errors.h
+    teamspeak/public_errors_rare.h
+    teamspeak/public_rare_definitions.h
+    ts3_functions.h
+)
+    set(header_path "${ts3_sdk_root}/include/${header}")
+    if(NOT EXISTS "${header_path}")
+        message(FATAL_ERROR "Pinned TeamSpeak SDK header missing: ${header_path}")
+    endif()
+    file(READ "${header_path}" header_contents)
+    string(REPLACE "\r\n" "\n" header_contents "${header_contents}")
+    string(SHA256 header_digest "${header_contents}")
+    string(APPEND ts3_sdk_header_digests "${header_digest}")
+endforeach()
+string(SHA256 ts3_sdk_headers_sha256 "${ts3_sdk_header_digests}")
+if(NOT ts3_sdk_headers_sha256 STREQUAL "9b20c293120a037ef882d469628a9419c1c14d8808c2ccfab31d836eb783d165")
+    message(FATAL_ERROR "SDK headers must match TeamSpeak API 26 commit ${ts3_sdk_commit}: ${ts3_sdk_root}")
+endif()
+message(STATUS "TeamSpeak SDK API 26 headers verified at ${ts3_sdk_root}")
+
+add_library(ts_overlay_bridge SHARED src/plugin.cpp)
+set_target_properties(ts_overlay_bridge PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED YES
+    CXX_EXTENSIONS NO
+    MSVC_RUNTIME_LIBRARY MultiThreaded
+    OUTPUT_NAME ts_overlay_bridge_win64
+)
+target_compile_options(ts_overlay_bridge PRIVATE /W4 /EHsc)
+target_compile_definitions(ts_overlay_bridge PRIVATE WIN32_LEAN_AND_MEAN)
+target_include_directories(ts_overlay_bridge SYSTEM PRIVATE "${ts3_sdk_root}/include")
+
+# The packer inspects the DLL with DUMPBIN from this build's MSVC toolchain.
+get_filename_component(msvc_bin_dir "${CMAKE_LINKER}" DIRECTORY)
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/dumpbin-path.txt" "${msvc_bin_dir}/dumpbin.exe\n")
