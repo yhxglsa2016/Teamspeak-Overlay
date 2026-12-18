@@ -182,11 +182,13 @@ export interface VoiceDeltaEvent {
   sequence: number;
   kind: "talk_changed" | "member_updated" | "member_joined" | "member_left";
   memberId: string;
-  /** 根据 kind 携带最小必要变更载荷；字段缺失保持原值，显式 null 清空可空时间戳 */
-  patch?: Partial<ChannelMember>;
+  /** 字段缺失保持原值，显式 false 覆盖，显式 null 清空可空时间戳或头像字段 */
+  patch?: VoiceMemberPatch;
   member?: ChannelMember;
   timestampMs: number;
 }
+
+export type VoiceMemberPatch = Partial<Omit<ChannelMember, "id">>;
 
 export type ActivityKind = "join" | "leave";
 
@@ -202,6 +204,9 @@ export interface ChannelActivityEvent {
 }
 ```
 
+- Store 按提交顺序将 `voice://snapshot`、`voice://delta` 和 `voice://activity` 定向发送给 `overlay-voice`，将 `source://status` 定向发送给 `main`。
+- `main` 与 `overlay-voice` 可调用只读的 `get_voice_snapshot`。调用方可传入 `sequenceChannel`，获取与快照在同一次加锁读取中取得的 `sequence`。推送的完整快照对应 `sequence = 0`。`get_source_status` 仅允许 `main` 调用。
+
 ### 3.2 会话重置与多源仲裁策略（Source Arbiter）
 
 #### 会话强制重置规则
@@ -212,6 +217,8 @@ export interface ChannelActivityEvent {
 4. WebSocket 或 TCP 断线重连
 5. 客户端断开服务器
 6. Mock 模拟模式开启或关闭
+
+前端先完成监听注册并缓冲语音增量，再读取当前快照和序号。初始化及断序恢复按 `sessionId`、`revision` 和 `sequence` 回放尚未纳入快照的连续增量。恢复期间暂停接收动态条，旧会话或非就绪快照清空已有动态条。
 
 #### 仲裁优先级（仅 `ready === true` 即已完成当前频道成员同步的数据源参与仲裁）
 1. **Mock 临时接管**：开启 Mock 时强制覆盖真实源（含手动模式），关闭后立即恢复原模式并触发真实源快照重同步。
@@ -490,3 +497,4 @@ export interface ChannelActivityEvent {
 | 2026-12-18 | G0 终审修正：更正 §3.3 路径 B 实测事件顺序为 `channels → clientMoved → channelsSubscribed`，明确成员事件早于订阅完成且不可丢弃。 |
 | 2026-12-18 | G0 补采同步：补充 §3.3 `connectStatusChanged` 完整状态枚举（`0/1/2/3/4`）与 `info.clientId` 自身 ID 来源、`connections[].status === 4` 及双服务器并发 `connectionId` 隔离规则。 |
 | 2026-12-18 | §6.1 记录 M1-T1 的初始窗口、透明握手与最小工程概览。 |
+| 2026-12-18 | §3.1、§3.2 记录 M1-T3 的增量三态、定向事件、只读查询及断序恢复。 |

@@ -4,6 +4,8 @@
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
-    "allow-overlay-status"
+    "allow-overlay-status",
+    "allow-get-voice-snapshot",
+    "allow-get-source-status"
   ]
 }
