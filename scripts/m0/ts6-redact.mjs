@@ -71,6 +71,16 @@ export function createRedactor({ fixtureIds } = {}) {
     if (scope === 'request' && field === 'identifier' && value === APP_ID) return value;
     if (scope === 'frame' && field === 'type') return frameTypes.has(value) ? value : REDACTED;
     if (value === null) return null;
+    if (scope === 'payload' && field === 'status' && Number.isInteger(value) && value >= -1 && value <= 16) {
+      return value;
+    }
+    if (scope === 'payload' && field === 'flag' && typeof value === 'string' && states.has(value)) {
+      return value;
+    }
+    if (scope === 'payload' && (field === 'newValue' || field === 'oldValue')) {
+      if (typeof value === 'boolean' || (Number.isInteger(value) && value >= -1 && value <= 16)) return value;
+      return REDACTED;
+    }
     if (ids.has(field)) return aliasId(value);
     if (states.has(field)) {
       if (typeof value === 'boolean' || (Number.isInteger(value) && value >= -1 && value <= 16)
@@ -100,6 +110,7 @@ export function createRedactor({ fixtureIds } = {}) {
         containers.has(key) || ids.has(key) || states.has(key) || privateFields.has(key)
         || key === 'subChannels' || (scope === 'frame' && key === 'type')
         || (scope === 'request' && key === 'identifier') || (scope === 'status' && key === 'code')
+        || (scope === 'payload' && (key === 'flag' || key === 'newValue' || key === 'oldValue'))
       );
       if (!known) return [`unknownField${++unknownCount}`, sanitize(item, 'unknown', 'unknown')];
       return [key, sanitize(item, key, scope)];
