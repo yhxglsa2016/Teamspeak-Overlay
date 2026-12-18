@@ -239,7 +239,10 @@ impl BridgeSession {
             return false;
         }
         self.last_accepted_seq = header.seq;
-        true
+        // 旧语音帧仍占用传输序号，但不能改变当前快照或打断分片重组。
+        self.voice_session_id
+            .max(self.reassembler.pending_voice_session_id())
+            .is_none_or(|current| header.voice_session_id >= current)
     }
 
     fn send_resync(&mut self, reason: ResyncReason, outcome: &mut SessionOutcome) {
@@ -273,17 +276,7 @@ impl BridgeSession {
         if !self.validate_data_header(&frame.header, outcome) {
             return;
         }
-        let interrupted = self.reassembler.is_pending();
         self.discard_chunks();
-        if self
-            .voice_session_id
-            .is_some_and(|current| frame.header.voice_session_id < current)
-        {
-            if interrupted {
-                self.send_resync(ResyncReason::ServerRequest, outcome);
-            }
-            return;
-        }
         self.publish_snapshot(
             frame.header.bridge_session_id,
             frame.header.voice_session_id,
@@ -296,15 +289,9 @@ impl BridgeSession {
         if !self.validate_data_header(&chunk.header, outcome) {
             return;
         }
-        if self
-            .voice_session_id
-            .is_some_and(|current| chunk.header.voice_session_id < current)
-        {
-            if self.reassembler.is_pending() {
-                self.discard_chunks();
-                self.send_resync(ResyncReason::ServerRequest, outcome);
-            }
-            return;
+        if chunk.chunk_index == 0 && !self.reassembler.is_pending() {
+            self.server_resync_requested = false;
+            self.chunk_deadline = Some(Instant::now() + self.chunk_timeout);
         }
         match self.reassembler.push(&chunk) {
             Ok(Some(assembled)) => {
@@ -316,11 +303,7 @@ impl BridgeSession {
                     outcome,
                 );
             }
-            Ok(None) => {
-                self.chunk_deadline
-                    .get_or_insert_with(|| Instant::now() + self.chunk_timeout);
-                self.begin_snapshot(outcome);
-            }
+            Ok(None) => self.begin_snapshot(outcome),
             Err(error) => {
                 self.discard_chunks();
                 tracing::warn!(
@@ -362,10 +345,9 @@ impl BridgeSession {
             None => {
                 self.send_resync(ResyncReason::ServerRequest, outcome);
             }
-            Some(current) if current != frame.header.voice_session_id => {
-                // 延迟到达的旧语音会话增量直接丢弃，不污染当前会话。
-            }
-            Some(_) if !self.awaiting_snapshot => {
+            Some(current)
+                if current == frame.header.voice_session_id && !self.awaiting_snapshot =>
+            {
                 let Some(bridge_session_id) = self.bridge_session_id.clone() else {
                     outcome.close = true;
                     return;

@@ -1,6 +1,6 @@
 # M3-T7 TS3 自动化验证记录
 
-G3 一轮终审修复的回归执行日期为 2026-12-19。测试环境为 Windows x64、MSVC Release 与本机回环网络。
+G3 二轮复审修复的回归执行日期为 2026-12-19。测试环境为 Windows x64、MSVC Release 与本机回环网络。
 
 ## G3 自动化门禁
 
@@ -11,16 +11,16 @@ G3 一轮终审修复的回归执行日期为 2026-12-19。测试环境为 Windo
 | `pnpm build` | 通过。Vite 输出两条关于 `lucide-react` 的 `use client` 指令警告 |
 | `cargo fmt --check` | 通过 |
 | `cargo clippy --all-targets -- -D warnings` | 通过 |
-| `cargo test` | 通过，243 个测试 |
+| `cargo test` | 通过，246 个测试，含新增 3 个 TCP 回归 |
 | `cmake -S ts3-plugin -B ts3-plugin/build -A x64` | 通过，官方 SDK API 26 头文件校验成功 |
 | `cmake --build ts3-plugin/build --config Release` | 通过，生成 x64 Release DLL |
-| `ctest --test-dir ts3-plugin/build -C Release --output-on-failure` | 通过，4/4 |
+| `ctest --test-dir ts3-plugin/build -C Release --output-on-failure` | 通过，4/4。SDK 回调测试程序内 15/15 |
 | `.\ts3-plugin\scripts\pack-plugin.ps1` | 通过，清单和 DLL 版本为 1.0.0，26 个 C ABI 导出齐全，仅依赖 4 个白名单系统 DLL，未检测到动态 CRT，ZIP 含预期的两个条目 |
 | `pnpm exec tauri build --no-bundle` | 通过，生成桌面可执行文件 |
 | `pnpm exec tauri build --no-bundle --config src-tauri/tauri.ts3.conf.json` | 通过，发行资源目录中的插件包与打包输出 SHA-256 一致 |
 | `node scripts/m0/verify-ts6-fixtures.mjs` | 通过，脱敏自测与 5 份脱敏样本 |
 
-正式插件包位于 `ts3-plugin/ts_overlay_bridge.ts3_plugin`，本次产物 SHA-256 为 `903947ACA844350A31BE7B7E83CE3276AD9C3054EF9DF70455FB145ECC3AF17D`。
+正式插件包位于 `ts3-plugin/ts_overlay_bridge.ts3_plugin`，本次产物 SHA-256 为 `F7C3D9AC159C9741CB4BCE674D51D52C896F89AB481552B9D37E5E3E97FD23C8`。
 
 ## 自动化覆盖
 
@@ -45,6 +45,17 @@ G3 一轮终审修复的回归执行日期为 2026-12-19。测试环境为 Windo
 | P2-05 | Rust 验证通用补丁拒绝携带原值和新值的 `ts3BridgePort`，完整配置保留同值更新并拒绝变值。前端白名单过滤历史调用对象中的端口字段。 |
 | P2-06 | Rust 与 C++ 共用顶层重复键、嵌套成员转义等价键、未知扩展中的重复键及跨分片的成员重复键拒绝夹具。 |
 
+### G3 二轮复审回归
+
+| 项目 | 自动化证据 |
+| :--- | :--- |
+| P1-02 | 已认证连接正在分片同步时，旁路握手收到 `busy`。主连接的认证与同步状态保留，同一轮发言的快照补齐后仍在原 30 秒窗口到期时回到 TS6。 |
+| P1-04 | 首轮分片缺末片触发 `server_request`。下一轮分片分别因缺末片超时和被增量打断触发第二次请求。等待期间的连续增量合并去重，完整快照恢复就绪并接收后续增量。 |
+| P2 旧语音会话帧 | TCP 测试在新语音会话首尾分片之间发送序号连续的旧会话增量、首片及完整快照，只接收新会话重组完成的快照和其后续增量，无额外重同步请求。 |
+| P2-01 | SDK 耳语查询返回 `false` 或错误时，普通发言回调和同频道重拍均保留本人耳语及原发言开始时间。停止和禁用发言均恢复静默，自身切频道按新会话采集。 |
+
+新增的 3 个 TCP 回归和 SDK 回调测试套件均连续复跑 5 轮通过。
+
 ## 人工实机待测
 
 - [ ] 在 TeamSpeak 3.6.x x64 内完成安装、启用、禁用、重载、卸载和 `package_inst.exe` 手动安装。
@@ -58,3 +69,4 @@ G3 一轮终审修复的回归执行日期为 2026-12-19。测试环境为 Windo
 | :--- | :--- |
 | 2026-12-18 | 记录已执行的 G3 自动化门禁及 TeamSpeak 宿主待测项。 |
 | 2026-12-19 | 记录 G3 一轮终审 4 项 P1、6 项 P2 的自动化回归与重新执行的累积门禁。 |
+| 2026-12-19 | 记录 G3 二轮复审 4 项尾项的自动化回归、最新门禁统计与插件包 SHA-256。 |

@@ -122,6 +122,7 @@ public:
     bool failChannelClientList = false;
     bool failChannelName = false;
     bool failServerName = false;
+    bool failWhisperQueries = false;
     std::set<std::size_t> failClientIntFlags;
     std::set<std::size_t> failClientStringFlags;
     bool allocateOnClientStringError = false;
@@ -387,7 +388,7 @@ private:
 
     static unsigned int stubIsWhispering(uint64 handler, anyID clientId, int* result) {
         FakeSdk* fake = g_fake;
-        if (fake == nullptr || result == nullptr) {
+        if (fake == nullptr || result == nullptr || fake->failWhisperQueries) {
             return ERROR_parameter_invalid;
         }
         const auto handlerIt = fake->handlers.find(handler);
@@ -404,7 +405,7 @@ private:
 
     static unsigned int stubIsReceivingWhisper(uint64 handler, anyID clientId, int* result) {
         FakeSdk* fake = g_fake;
-        if (fake == nullptr || result == nullptr) {
+        if (fake == nullptr || result == nullptr || fake->failWhisperQueries) {
             return ERROR_parameter_invalid;
         }
         const auto handlerIt = fake->handlers.find(handler);
@@ -1225,6 +1226,61 @@ void testSelfWhisperCallbackOrder() {
     }
 }
 
+void testSelfWhisperSurvivesUnavailableSdkQueries() {
+    for (const bool queryFails : {false, true}) {
+        for (const int stopStatus : {STATUS_NOT_TALKING, STATUS_TALKING_WHILE_DISABLED}) {
+            Harness harness;
+            configureStandardHandler(harness.fake);
+            harness.state.initialize();
+            auto& self = harness.fake.handlers[7].clients[5];
+            self.talking = 1;
+            self.whispering = 1;
+            harness.state.onTalkStatusChange(7, STATUS_TALKING, 0, 5);
+            const auto started = harness.now;
+            const auto session = harness.state.voiceSessionId();
+            check(memberById(harness.state.snapshot(), 5).talkStatus ==
+                      protocol::TalkStatus::Whispering,
+                  "SDK 已确认本人开始耳语");
+
+            self.whispering = 0;
+            harness.fake.failWhisperQueries = queryFails;
+            ++harness.now;
+            harness.clearEvents();
+            harness.state.onTalkStatusChange(7, STATUS_TALKING, 0, 5);
+            check(harness.deltaEvents().empty(), "普通发言回调不应降级已确认的本人耳语");
+            harness.state.onChannelSubscribeFinished(7);
+            const auto snapshot = harness.state.snapshot();
+            const auto& member = memberById(snapshot, 5);
+            check(harness.state.voiceSessionId() == session &&
+                      member.talkStatus == protocol::TalkStatus::Whispering &&
+                      member.talkStartedAtMs == started,
+                  "同频道重拍应保留本人耳语及原开始时间");
+
+            self.talking = 0;
+            ++harness.now;
+            harness.state.onTalkStatusChange(7, stopStatus, 0, 5);
+            const auto stopped = harness.state.snapshot();
+            const auto& silent = memberById(stopped, 5);
+            check(silent.talkStatus == protocol::TalkStatus::Silent &&
+                      !silent.talkStartedAtMs && silent.lastTalkEndedAtMs == harness.now,
+                  "停止或禁用发言应清除耳语状态并记录结束时间");
+            self.talking = 1;
+            harness.state.onTalkStatusChange(7, STATUS_TALKING, 0, 5);
+            check(memberById(harness.state.snapshot(), 5).talkStatus ==
+                      protocol::TalkStatus::Talking,
+                  "后续普通发言不应继承已结束的耳语状态");
+
+            harness.state.onTalkStatusChange(7, STATUS_TALKING, 1, 5);
+            harness.fake.handlers[7].clientChannels[5] = 200;
+            harness.state.onClientMove(7, 5, 100, 200, RETAIN_VISIBILITY, nullptr);
+            check(harness.state.voiceSessionId() == session + 1 &&
+                      memberById(harness.state.snapshot(), 5).talkStatus ==
+                          protocol::TalkStatus::Talking,
+                  "切换频道后应按新会话的 SDK 状态建快照");
+        }
+    }
+}
+
 void testQueueOverflowAndRequestedResync() {
     Harness harness(2);
     configureStandardHandler(harness.fake);
@@ -1482,6 +1538,7 @@ int main() {
         &testSdkFailureToleranceAndBoundaries,
         &testRequiredQueryRecovery,
         &testSelfWhisperCallbackOrder,
+        &testSelfWhisperSurvivesUnavailableSdkQueries,
         &testQueueOverflowAndRequestedResync,
         &testQueueSnapshotIsolation,
         &testExportedCallbacksAndExceptionGuard,

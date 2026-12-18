@@ -240,6 +240,76 @@ fn ts3_repeated_snapshots_keep_original_talk_deadline_even_after_sync() {
     assert_eq!(coordinator.snapshot().unwrap().source, DataSourceKind::Ts6);
 }
 
+#[tokio::test]
+async fn ts3_busy_handshake_during_chunk_sync_preserves_original_talk_deadline() {
+    use crate::sources::ts3::BridgeEvent;
+
+    let directory = TestDirectory::new().unwrap();
+    let port = free_port_excluding(&[5899]).unwrap();
+    let (coordinator, clock) = timed_dual_source();
+    let driver = Mutex::new(Ts3Runtime::new(Arc::clone(&coordinator)));
+    let finished = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&finished);
+    let bridge = BridgeRuntime::initialize_in(
+        directory.path(),
+        &config_with_bridge_port(port),
+        move |event| {
+            let handshake_finished = event == BridgeEvent::HandshakeFinished;
+            driver.lock().unwrap().consume(event);
+            if handshake_finished {
+                observed.fetch_add(1, Ordering::Release);
+            }
+        },
+    )
+    .unwrap();
+    let mut plugin = PluginPeer::authenticate(connect_port(port).await, &bridge).await;
+    let mut payload = sample_snapshot(1);
+    payload.members[0].talk_status = wire::TalkStatus::Talking;
+    payload.members[0].talk_started_at_ms = Some(1_000);
+    clock.store(1_000, Ordering::Relaxed);
+    plugin.send_snapshot(1, payload.clone()).await;
+    plugin.flush().await;
+    assert_eq!(coordinator.snapshot().unwrap().source, DataSourceKind::Ts3);
+    assert_eq!(coordinator.next_arbitration_deadline_ms().unwrap(), Some(31_001));
+
+    clock.store(15_000, Ordering::Relaxed);
+    payload.revision += 1;
+    let encoded = wire::encode_snapshot_payload(&payload);
+    let (first, last) = encoded.split_at(1);
+    plugin.chunk(1, 0, first).await;
+    plugin.flush().await;
+    let syncing = coordinator.source_status().unwrap().ts3;
+    assert!(syncing.plugin_authenticated && syncing.syncing && !syncing.ready);
+
+    let mut bypass = connect_port(port).await;
+    write_message(
+        &mut bypass,
+        &Message::Hello(Hello {
+            plugin_version: "2.0.0".into(),
+            ts3_api_version: 26,
+            client_nonce: CLIENT_NONCE.into(),
+            ts_ms: 1,
+        }),
+    )
+    .await;
+    assert!(matches!(
+        read_message(&mut bypass).await,
+        Message::AuthErr(error) if error.code == wire::AuthErrorCode::Busy
+    ));
+    until(|| finished.load(Ordering::Acquire) == 2).await;
+    assert_eq!(coordinator.source_status().unwrap().ts3, syncing);
+
+    plugin.chunk(1, 1, last).await;
+    plugin.flush().await;
+    assert!(coordinator.source_status().unwrap().ts3.ready);
+    assert_eq!(coordinator.snapshot().unwrap().source, DataSourceKind::Ts3);
+    assert_eq!(coordinator.next_arbitration_deadline_ms().unwrap(), Some(31_001));
+    clock.store(31_001, Ordering::Relaxed);
+    coordinator.arbitrate_if_due(31_001).unwrap();
+    assert_eq!(coordinator.snapshot().unwrap().source, DataSourceKind::Ts6);
+    bridge.shutdown().await;
+}
+
 #[test]
 fn ts3_silent_channel_or_tab_reset_rearbitrates_after_hold() {
     use crate::sources::ts3::BridgeEvent;

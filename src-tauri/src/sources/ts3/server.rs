@@ -1149,18 +1149,22 @@ mod tests {
             .await
             .unwrap();
         client
-            .send_message(&Message::SnapshotChunk(SnapshotChunk {
-                header: DataFrameHeader {
-                    bridge_session_id: bridge_id.into(),
-                    voice_session_id: 7,
-                    seq: 2,
-                },
-                chunk_index: 0,
-                total_chunks: 2,
-                data: "{".into(),
-            }))
+            .send_message(&snapshot_chunk(bridge_id, 7, 2, 0, "{"))
             .await
             .unwrap();
+    }
+
+    fn snapshot_chunk(bridge_id: &str, voice_id: u64, seq: u64, index: u32, data: &str) -> Message {
+        Message::SnapshotChunk(SnapshotChunk {
+            header: DataFrameHeader {
+                bridge_session_id: bridge_id.into(),
+                voice_session_id: voice_id,
+                seq,
+            },
+            chunk_index: index,
+            total_chunks: 2,
+            data: data.into(),
+        })
     }
 
     fn assert_server_resync(message: Message, bridge_id: &str) {
@@ -1293,6 +1297,97 @@ mod tests {
             Message::Pong(Pong { ts_ms: 19 })
         );
         assert_snapshot_recovery(&mut client, &events, bridge_id, 6).await;
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn failed_snapshot_chunk_retry_requests_resync_again() {
+        for interrupted in [false, true] {
+            let mut config = test_config();
+            config.snapshot_chunk_timeout = Duration::from_millis(220);
+            let (server, addr, events) = spawn_server_with(config);
+            let mut client = TestClient::connect(addr).await;
+            let auth = client.authenticate(&TEST_TOKEN, "1.0.0").await;
+            let bridge_id = &auth.bridge_session_id;
+            start_incomplete_snapshot(&mut client, bridge_id).await;
+            let wait = Duration::from_secs(2);
+            assert_server_resync(client.expect_message(wait).await, bridge_id);
+
+            client
+                .send_message(&snapshot_chunk(bridge_id, 7, 3, 0, "{"))
+                .await
+                .unwrap();
+            let mut next_seq = 4;
+            if interrupted {
+                client
+                    .send_message(&delta_message(bridge_id, 7, next_seq, 1001))
+                    .await
+                    .unwrap();
+                next_seq += 1;
+            }
+            assert_server_resync(client.expect_message(wait).await, bridge_id);
+
+            for seq in next_seq..next_seq + 2 {
+                client
+                    .send_message(&delta_message(bridge_id, 7, seq, 1001))
+                    .await
+                    .unwrap();
+            }
+            client
+                .send_message(&Message::Ping(Ping { ts_ms: 23 }))
+                .await
+                .unwrap();
+            assert_eq!(
+                client.expect_message(wait).await,
+                Message::Pong(Pong { ts_ms: 23 })
+            );
+            assert_snapshot_recovery(&mut client, &events, bridge_id, next_seq + 2).await;
+            server.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_voice_frames_do_not_interrupt_newer_snapshot_chunks() {
+        let (server, addr, events) = spawn_default_server();
+        let mut client = TestClient::connect(addr).await;
+        let auth = client.authenticate(&TEST_TOKEN, "1.0.0").await;
+        let bridge_id = &auth.bridge_session_id;
+        let payload = sample_payload("new voice session");
+        let encoded = encode_snapshot_payload(&payload);
+        let (first, last) = encoded.split_at(1);
+
+        for message in [
+            snapshot_message(bridge_id, 7, 1, "old voice session"),
+            snapshot_chunk(bridge_id, 8, 2, 0, first),
+            delta_message(bridge_id, 7, 3, 1001),
+            snapshot_chunk(bridge_id, 7, 4, 0, "{"),
+            snapshot_message(bridge_id, 7, 5, "stale snapshot"),
+            snapshot_chunk(bridge_id, 8, 6, 1, last),
+            delta_message(bridge_id, 8, 7, 1001),
+            Message::Ping(Ping { ts_ms: 24 }),
+        ] {
+            client.send_message(&message).await.unwrap();
+        }
+        assert_eq!(
+            client.expect_message(Duration::from_secs(1)).await,
+            Message::Pong(Pong { ts_ms: 24 })
+        );
+
+        let data_events: Vec<_> = events_snapshot(&events)
+            .into_iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    BridgeEvent::Snapshot { .. } | BridgeEvent::Delta { .. }
+                )
+            })
+            .collect();
+        assert!(matches!(
+            &data_events[..],
+            [BridgeEvent::Snapshot { voice_session_id: 7, .. },
+             BridgeEvent::Snapshot { voice_session_id: 8, payload: rebuilt, .. },
+             BridgeEvent::Delta { voice_session_id: 8, .. }] if *rebuilt == payload
+        ));
         server.shutdown().await;
     }
 

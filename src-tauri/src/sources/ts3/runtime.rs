@@ -56,8 +56,17 @@ impl Ts3Runtime {
                 self.voice_session = None;
                 self.status = Ts3Status::default();
             }
-            BridgeEvent::HandshakeStarted => self.handshakes += 1,
-            BridgeEvent::HandshakeFinished => self.handshakes = self.handshakes.saturating_sub(1),
+            BridgeEvent::HandshakeStarted | BridgeEvent::HandshakeFinished => {
+                if event == BridgeEvent::HandshakeStarted {
+                    self.handshakes += 1;
+                } else {
+                    self.handshakes = self.handshakes.saturating_sub(1);
+                }
+                // 旁路握手只更新待认证计数。活跃连接的分片同步保留原仲裁缓存。
+                if self.bridge_session.is_some() {
+                    return Ok(());
+                }
+            }
             BridgeEvent::Authenticated {
                 bridge_session_id,
                 plugin_version,

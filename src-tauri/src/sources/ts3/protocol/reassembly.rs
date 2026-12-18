@@ -30,6 +30,10 @@ impl SnapshotReassembler {
         self.state.is_some()
     }
 
+    pub(crate) fn pending_voice_session_id(&self) -> Option<u64> {
+        self.state.as_ref().map(|state| state.voice_session_id)
+    }
+
     pub fn reset(&mut self) {
         self.state = None;
     }

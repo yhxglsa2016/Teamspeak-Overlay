@@ -374,6 +374,10 @@ protocol::SnapshotPayload PluginState::captureSnapshot(bool preserveExisting) {
                     return candidate.clientId == member.clientId;
                 });
             if (old != previousMembers.end()) {
+                if (member.isSelf && old->isSelf && attributes.talking.value_or(true) &&
+                    old->talkStatus == protocol::TalkStatus::Whispering) {
+                    member.talkStatus = protocol::TalkStatus::Whispering;
+                }
                 const bool newActive = member.talkStatus != protocol::TalkStatus::Silent;
                 const bool oldActive = old->talkStatus != protocol::TalkStatus::Silent;
                 if (newActive) {
@@ -452,7 +456,8 @@ void PluginState::onTalkStatusChange(std::uint64_t handler, int status, int isRe
     }
     const bool whispering = isReceivedWhisper != 0 ||
                             (member->isSelf && status == STATUS_TALKING &&
-                             sdk_.clientWhispering(handler, clientId).value_or(false));
+                             (member->talkStatus == protocol::TalkStatus::Whispering ||
+                              sdk_.clientWhispering(handler, clientId).value_or(false)));
     const protocol::TalkStatus newStatus = mapTalkStatus(status, whispering);
     if (newStatus == member->talkStatus) {
         return;
