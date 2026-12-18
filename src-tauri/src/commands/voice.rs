@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use tauri::{ipc::JavaScriptChannelId, State, WebviewWindow};
 
 use crate::{
@@ -9,7 +11,7 @@ use crate::{
 #[tauri::command]
 pub(crate) fn get_voice_snapshot(
     window: WebviewWindow,
-    store: State<'_, VoiceStateStore>,
+    store: State<'_, Arc<VoiceStateStore>>,
     sequence_channel: Option<JavaScriptChannelId>,
 ) -> Result<VoiceSnapshot, String> {
     // Construct the reply channel up front so Tauri also closes it on errors.
@@ -29,7 +31,7 @@ pub(crate) fn get_voice_snapshot(
 #[tauri::command]
 pub(crate) fn get_source_status(
     window: WebviewWindow,
-    store: State<'_, VoiceStateStore>,
+    store: State<'_, Arc<VoiceStateStore>>,
 ) -> Result<SourceStatus, String> {
     WindowRole::Main.require(window.label())?;
     store.source_status().map_err(|error| error.to_string())

@@ -15,6 +15,12 @@ fn main() -> tauri_build::Result<()> {
             "save_voice_overlay_position",
             "get_voice_snapshot",
             "get_source_status",
+            "get_mock_state",
+            "start_mock_preset",
+            "run_mock_script",
+            "start_mock_random",
+            "trigger_mock_action",
+            "stop_mock",
         ]),
     ))
 }
