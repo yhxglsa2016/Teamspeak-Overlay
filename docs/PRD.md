@@ -283,6 +283,7 @@ export interface ChannelActivityEvent {
 - **枚举细节**：
   - `STATUS_TALKING_WHILE_DISABLED = 2`（闭麦状态下说话）映射为 `"silent"`，不触发高亮也不抢占席位。
   - 注意 `HARDWAREINPUT_DISABLED = 0`（0 表示禁用，1 表示启用），正确转换为布尔字段 `inputHardwareDisabled`。
+- **M3-T4 实现约定**：`ts3-plugin/src/sdk/` 提供 `SdkClient` 与 RAII `SdkOwnedMemory`，所有 SDK 分配返回的字符串/数组内存统一在离开作用域时调用 `freeMemory` 释放并深拷贝为 `std::string`/`std::vector`；任一必需查询（连接状态、自身 ID、自身频道、频道成员列表）失败时快照降级为 `syncState = "invalidated"`，可选属性与名称查询失败时回落默认值或 `null`。`ts3-plugin/src/state/` 的 `PluginState` 在 `ts3plugin_init` 时主动调用 `getCurrentServerConnectionHandlerID` 并采集当前频道完整 `SnapshotPayload`（成员按 `clientId` 升序）；`voiceSessionId` 初始为 `1`，在插件重新初始化、当前 Handler 切换、自身切频道、连接离开/重新进入 `STATUS_CONNECTION_ESTABLISHED`、服务器停止时递增；`revision` 在每次快照重建时递增。除上述 15 个回调外，同时导出 `ts3plugin_onChannelSubscribeEvent`、`ts3plugin_onChannelUnsubscribeEvent`、`ts3plugin_onUpdateChannelEvent`：频道订阅、订阅可见性变化与频道信息更新只做静默完整快照重建，不生成虚假进出增量；真实成员进出、发言与属性变化通过 `StateEvent(Snapshot/Delta)` 暴露给后续有界队列；`talk` 增量同时携带 `talkStartedAtMs`/`lastTalkEndedAtMs` 成员的 `properties` 补丁；移动/超时/踢出/封禁的 `member_left` 增量 `reason` 固定为 `moved|timeout|kick_channel|kick_server|ban`。所有回调入口均包裹 `try { ... } catch (...) {}`，严禁异常跨越 C ABI。
 - **线程分工与安全卸载（`ts3plugin_shutdown`）**：
   - 回调线程仅查询必要 SDK 数据、深拷贝为纯值对象入队、更新内部状态缓存，**绝不持锁执行网络 I/O**；发送线程不调用未经确认线程安全的 SDK 函数，不保存任何 SDK 裸指针。
   - `shutdown` 严格执行 6 步：① 置位停止标志拒绝新任务 → ② 唤醒条件变量通知后台线程退出 → ③ 关闭/取消阻塞中的 Socket（`shutdown` + `closesocket`）→ ④ `thread.join()` 等待工作线程完全退出 → ⑤ 清理队列与 `WSACleanup()` → ⑥ 返回允许 DLL 卸载。
@@ -576,3 +577,4 @@ export interface ChannelActivityEvent {
 | 2026-12-18 | M3-T1 同步：§3.4.3 冻结 v1 Bridge 线协议——补齐 `auth_err`、`ping`/`pong`、`resync_req` 完整结构，明确 `snapshot`/`snapshot_chunk`/`delta` 数据帧字段顺序、`bridgeSessionId`/`voiceSessionId`/`seq` 职责边界、64 KiB/512 KiB 与分片顺序校验规则，以及 `docs/fixtures/bridge/` 跨语言合成夹具清单。 |
 | 2026-12-18 | M3-T2 同步：§3.4.3 补充 Rust Bridge Server 监听安全、默认/可注入超时、双向鉴权与单会话 busy 互斥、未认证拦截、`seq` 断层与分片异常重同步、旧语音会话隔离、`BridgeEvent` 输出及有界停机释放端口约定。 |
 | 2026-12-18 | M3-T3 同步：§3.4.3 冻结 `ts3_bridge.ini` 派生格式（UTF-8 无 BOM、CRLF、`[bridge]` 节仅含 `port` 与 `tokenDpapi`、受限 DACL）及启动自愈规则；§6.1 补充主窗口命令 `set_ts3_bridge_port` 的原子切换、密钥轮换与失败回滚语义。 |
+| 2026-12-18 | M3-T4 同步：§3.4.2 补充 SDK 与 M3-T4 实现约定（SDK RAII `freeMemory`、当前 Handler 主动采集与 T301 快照、`voiceSessionId`/`revision` 递增规则、订阅/频道更新静默重建、额外订阅回调、增量补丁与 `reason` 取值、C ABI 异常保护）。 |

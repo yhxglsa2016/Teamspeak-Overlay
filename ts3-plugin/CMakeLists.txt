@@ -53,18 +53,6 @@ if(NOT ts3_sdk_headers_sha256 STREQUAL "9b20c293120a037ef882d469628a9419c1c14d88
 endif()
 message(STATUS "TeamSpeak SDK API 26 headers verified at ${ts3_sdk_root}")
 
-add_library(ts_overlay_bridge SHARED src/plugin.cpp)
-set_target_properties(ts_overlay_bridge PROPERTIES
-    CXX_STANDARD 17
-    CXX_STANDARD_REQUIRED YES
-    CXX_EXTENSIONS NO
-    MSVC_RUNTIME_LIBRARY MultiThreaded
-    OUTPUT_NAME ts_overlay_bridge_win64
-)
-target_compile_options(ts_overlay_bridge PRIVATE /W4 /EHsc /utf-8)
-target_compile_definitions(ts_overlay_bridge PRIVATE WIN32_LEAN_AND_MEAN)
-target_include_directories(ts_overlay_bridge SYSTEM PRIVATE "${ts3_sdk_root}/include")
-
 enable_testing()
 
 add_library(ts_overlay_bridge_protocol STATIC
@@ -82,6 +70,36 @@ set_target_properties(ts_overlay_bridge_protocol PROPERTIES
 target_compile_options(ts_overlay_bridge_protocol PRIVATE /W4 /EHsc /utf-8)
 target_include_directories(ts_overlay_bridge_protocol PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
+add_library(ts_overlay_bridge_core STATIC
+    src/sdk/ts3_sdk.cpp
+    src/state/plugin_state.cpp
+    src/plugin/plugin_runtime.cpp
+)
+set_target_properties(ts_overlay_bridge_core PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED YES
+    CXX_EXTENSIONS NO
+    MSVC_RUNTIME_LIBRARY MultiThreaded
+)
+target_compile_options(ts_overlay_bridge_core PRIVATE /W4 /EHsc /utf-8)
+target_compile_definitions(ts_overlay_bridge_core PRIVATE WIN32_LEAN_AND_MEAN)
+target_include_directories(ts_overlay_bridge_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(ts_overlay_bridge_core SYSTEM PUBLIC "${ts3_sdk_root}/include")
+target_link_libraries(ts_overlay_bridge_core PUBLIC ts_overlay_bridge_protocol)
+
+add_library(ts_overlay_bridge SHARED src/plugin.cpp)
+set_target_properties(ts_overlay_bridge PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED YES
+    CXX_EXTENSIONS NO
+    MSVC_RUNTIME_LIBRARY MultiThreaded
+    OUTPUT_NAME ts_overlay_bridge_win64
+)
+target_compile_options(ts_overlay_bridge PRIVATE /W4 /EHsc /utf-8)
+target_compile_definitions(ts_overlay_bridge PRIVATE WIN32_LEAN_AND_MEAN)
+target_include_directories(ts_overlay_bridge SYSTEM PRIVATE "${ts3_sdk_root}/include")
+target_link_libraries(ts_overlay_bridge PRIVATE ts_overlay_bridge_core)
+
 add_executable(ts_overlay_bridge_protocol_tests tests/protocol_tests.cpp)
 set_target_properties(ts_overlay_bridge_protocol_tests PROPERTIES
     CXX_STANDARD 17
@@ -98,6 +116,21 @@ target_compile_definitions(ts_overlay_bridge_protocol_tests PRIVATE
     TS_OVERLAY_BRIDGE_FIXTURE_DIR="${bridge_fixture_dir}"
 )
 add_test(NAME bridge_protocol COMMAND ts_overlay_bridge_protocol_tests)
+
+add_executable(ts_overlay_bridge_plugin_tests
+    tests/plugin_tests.cpp
+    src/plugin.cpp
+)
+set_target_properties(ts_overlay_bridge_plugin_tests PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED YES
+    CXX_EXTENSIONS NO
+    MSVC_RUNTIME_LIBRARY MultiThreaded
+)
+target_compile_options(ts_overlay_bridge_plugin_tests PRIVATE /W4 /EHsc /utf-8)
+target_compile_definitions(ts_overlay_bridge_plugin_tests PRIVATE WIN32_LEAN_AND_MEAN)
+target_link_libraries(ts_overlay_bridge_plugin_tests PRIVATE ts_overlay_bridge_core)
+add_test(NAME ts3_plugin_sdk COMMAND ts_overlay_bridge_plugin_tests)
 
 # The packer inspects the DLL with DUMPBIN from this build's MSVC toolchain.
 get_filename_component(msvc_bin_dir "${CMAKE_LINKER}" DIRECTORY)
