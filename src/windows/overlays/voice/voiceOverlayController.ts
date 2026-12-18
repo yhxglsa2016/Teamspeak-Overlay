@@ -6,6 +6,7 @@ import type {
 } from "../../../types/voice";
 import {
   DEFAULT_ACTIVITY_TOP_THRESHOLD_PX,
+  MAX_ACTIVITY_ITEMS,
   applyActivityEvent,
   getNextActivityExpiryAtMs,
   initialActivityFeedState,
@@ -356,33 +357,10 @@ export class VoiceOverlayController {
     const feed = this.activityFeed;
     const activityItems = feed.items;
     const nextActivityExpiryAtMs = getNextActivityExpiryAtMs(feed);
-    const scale = sanitizeScale(this.settings.scale);
-    const scaledRequiredHeight =
-      requiredActivityHeightPx(activityItems.length) * scale;
-    const scaledMemberHeight =
-      requiredMemberHeightPx(slots.length, hiddenCount > 0) * scale;
-    const editHeaderReservePx = this.settings.locked
-      ? 0
-      : EDIT_HEADER_TOTAL_HEIGHT_PX * scale;
-    const availableTopPx = Math.max(
-      0,
-      this.settings.logicalY - editHeaderReservePx,
+    const activityDirection = this.computeActivityDirection(
+      slots.length,
+      hiddenCount > 0,
     );
-    const availableBottomPx = Math.max(
-      0,
-      this.settings.workAreaLogicalHeight -
-        (this.settings.logicalY + scaledMemberHeight),
-    );
-    const activityDirection: ActivityFeedDirection =
-      activityItems.length === 0
-        ? "above"
-        : resolveActivityFeedDirection({
-            logicalY: this.settings.logicalY,
-            availableTopPx,
-            availableBottomPx,
-            requiredHeightPx: scaledRequiredHeight,
-            topThresholdPx: DEFAULT_ACTIVITY_TOP_THRESHOLD_PX * scale,
-          });
 
     const nextTimerAtMs = minNullable(nextRecomputeAtMs, nextActivityExpiryAtMs);
     const view: VoiceOverlayViewState = {
@@ -429,6 +407,36 @@ export class VoiceOverlayController {
     this.clearTimeoutFn(handle);
   }
 
+  private computeActivityDirection(
+    slotCount: number,
+    hasOverflow: boolean,
+  ): ActivityFeedDirection {
+    const scale = sanitizeScale(this.settings.scale);
+    const maxScaledActivityHeight =
+      requiredActivityHeightPx(MAX_ACTIVITY_ITEMS) * scale;
+    const scaledMemberHeight =
+      requiredMemberHeightPx(slotCount, hasOverflow) * scale;
+    const editHeaderReservePx = this.settings.locked
+      ? 0
+      : EDIT_HEADER_TOTAL_HEIGHT_PX * scale;
+    const availableTopPx = Math.max(
+      0,
+      this.settings.logicalY - editHeaderReservePx,
+    );
+    const availableBottomPx = Math.max(
+      0,
+      this.settings.workAreaLogicalHeight -
+        (this.settings.logicalY + scaledMemberHeight),
+    );
+    return resolveActivityFeedDirection({
+      logicalY: this.settings.logicalY,
+      availableTopPx,
+      availableBottomPx,
+      requiredHeightPx: maxScaledActivityHeight,
+      topThresholdPx: DEFAULT_ACTIVITY_TOP_THRESHOLD_PX * scale,
+    });
+  }
+
   private createEmptyViewState(nowMs: number, paused: boolean): VoiceOverlayViewState {
     return {
       nowMs,
@@ -442,7 +450,7 @@ export class VoiceOverlayController {
       hiddenCount: 0,
       hiddenTalkingCount: 0,
       activityItems: [],
-      activityDirection: "above",
+      activityDirection: this.computeActivityDirection(0, false),
       nextRecomputeAtMs: null,
       nextActivityExpiryAtMs: null,
       nextTimerAtMs: null,

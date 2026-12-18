@@ -359,7 +359,7 @@ export interface ChannelActivityEvent {
   - 合法支持多显示器负坐标（如副屏在主屏左侧/上方）。
   - 保存所属显示器标识（Windows `MONITORINFOEXW.szDevice`）+ 相对工作区的逻辑坐标；窗口尺寸、系统 DPI（100%/125%/150%/200%）与用户缩放比例分别管理。
   - 启动、显示器拓扑变更、内容尺寸变化、缩放调整或拖拽提交时均**校验完整窗口矩形**是否可见（非仅检查左上角）：局部越过当前所属显示器边缘时优先钳位贴回该显示器工作区内并持久化，目标显示器拔出/不可用或无法容纳时自动回退至主屏安全位置 `(24, 24)` 并持久化；跨不同 DPI 显示器拖动时依据 `(baseLogicalSize, userScale, newDpi)` 重新计算物理尺寸，消除累乘漂移。
-  - 运行态事件 `overlay://state` 定向推送至 `main` 与 `overlay-voice`（其中 `VoiceOverlayRuntimeState` 包含当前所属显示器工作区逻辑高度 `workAreaLogicalHeight` 供动态条方向判定使用）；前端严格按 §4.1 串行完成透明样式校验、`overlay://state` 注册与语音初始快照恢复（失败受控退避重试）后再调用 `overlay_ready`。悬浮窗控制命令中 `set_voice_overlay_locked`、`set_voice_overlay_visible`、`reset_voice_overlay_position`、`recover_voice_overlay_topmost` 仅限 `main` 调用，`overlay_ready` 与 `set_voice_overlay_content_size` 仅限 `overlay-voice` 调用，`get_overlay_state` 与只允许锁定的 `lock_voice_overlay` 允许两窗口调用。`set_voice_overlay_content_size` 支持可选参数 `topOffsetLogical`（默认 `0`，仅运行态临时偏移，严禁写入 `config.json`）：用于承接成员列表上方临时元素的高度（未锁定编辑态含 `30px` 顶部拖拽条高度，启用动态条且向上展开时累加动态条占用高度），成员锚点仍以保存的 `logicalY` 为准，实际物理 HWND 顶部临时上移 `logicalToPhysical(topOffsetLogical × userScale, dpi)` 并受当前显示器工作区保护；锁定与解锁切换、编辑态弹出动态条以及动态条自然消失全过程中，成员列表屏幕 Y 坐标保持稳定不跳变。拖拽提交时先对完整窗口矩形执行工作区钳位保护，再扣除临时顶部偏移反算成员逻辑锚点保存，配置同步与重置位置均基于逻辑锚点维护坐标，不持久化临时偏移。
+  - 运行态事件 `overlay://state` 定向推送至 `main` 与 `overlay-voice`（其中 `VoiceOverlayRuntimeState` 包含当前所属显示器工作区逻辑高度 `workAreaLogicalHeight` 供动态条方向判定使用）；前端严格按 §4.1 串行完成透明样式校验、`overlay://state` 注册与语音初始快照恢复（失败受控退避重试）后再调用 `overlay_ready`。悬浮窗控制命令中 `set_voice_overlay_locked`、`set_voice_overlay_visible`、`reset_voice_overlay_position`、`recover_voice_overlay_topmost` 仅限 `main` 调用，`overlay_ready` 与 `set_voice_overlay_content_size` 仅限 `overlay-voice` 调用，`get_overlay_state` 与只允许锁定的 `lock_voice_overlay` 允许两窗口调用。`set_voice_overlay_content_size` 支持可选参数 `topOffsetLogical`（默认 `0`，仅运行态临时偏移，严禁写入 `config.json`）：用于承接成员列表上方固定元素的高度（未锁定编辑态含 `30px` 顶部拖拽条高度，启用动态条且向上展开时固定预留 `76px` 透明动态条槽位，与当前 0~3 条动态条数量无关），成员锚点仍以保存的 `logicalY` 为准，实际物理 HWND 顶部上移 `logicalToPhysical(topOffsetLogical × userScale, dpi)` 并受当前显示器工作区保护；Win32 顶层命中区按 `headerYOffset = max(0, topOffsetLogical - 30)` 精确对齐编辑框与快捷锁定按钮，上方透明槽位不触发拖拽；增减成员、动态条出现/消失以及锁定/解锁切换全过程中，成员列表屏幕 Y 坐标保持零跳变。拖拽提交时先对完整窗口矩形执行工作区钳位保护，再扣除临时顶部偏移反算成员逻辑锚点保存，配置同步与重置位置均基于逻辑锚点维护坐标，不持久化临时偏移。
 
 ### 4.3 二期「语音机器人歌词悬浮窗」预留规范（v2.0）
 - v1.0 在 `OverlayRegistry` 与 `AppConfig.overlays` 中预留 `lyrics` 节点（位置、显隐、外观等基础结构），但 **v1.0 不创建 `overlay-lyrics` 窗口、不监听任何歌词端口**。
@@ -408,7 +408,7 @@ export interface ChannelActivityEvent {
      - 颜色/透明度动画：`120 ~ 180 ms`
 
 ### 5.3 进出频道临时动态条（Activity Feed）
-- **展开方向**：默认位于成员列表上方；当悬浮窗位于屏幕边缘导致上方空间不足时，**自动向屏幕剩余空间更充足的一侧展开**（上方不足则向下展开，下方不足则向上展开）。方向判定基于当前显示器工作区逻辑高度、成员区与动态条的缩放后实际高度及真实上下剩余空间（未锁定编辑态额外预留顶部拖拽条高度），并按用户缩放换算高度与顶部阈值；未锁定编辑态下同样实时展示进出频道动态条（向上展开时位于顶部拖拽条与成员列表之间，不改变快捷锁定按钮命中区，避免锁定时突兀补弹），向上展开通过 §4.2 的临时 `topOffsetLogical` 锚点偏移实现，成员列表屏幕坐标全程稳定不被推挤。
+- **展开方向**：默认位于成员列表上方；当悬浮窗位于屏幕边缘导致上方空间不足时，**自动向屏幕剩余空间更充足的一侧展开**（上方不足则向下展开，下方不足则向上展开）。方向判定始终按最大 3 条高度（`76px`）结合当前显示器工作区逻辑高度、成员区缩放高度与真实上下剩余空间（未锁定编辑态额外预留 `30px` 顶部拖拽条高度）稳定计算，避免 0~3 条变化中途翻向；向上展开时通过 §4.2 的固定 `76px` 透明槽位（底对齐向上堆叠，编辑态位于虚线框上方且不触发拖拽）与恒定 `topOffsetLogical` 实现，增减成员及动态条进出时无需移动 HWND 顶部坐标，彻底消除成员列表跨进程重绘跳动。
 - **内容与限流**：`+ {nickname} 进入频道` / `- {nickname} 离开频道`；默认停留 `4 秒`（可配 `2 ~ 10s` 或关闭），最多同时显示 `3 条`，超额淘汰最早一条（被淘汰旧条立即移除，任意时刻含 160ms 退场条目在内总渲染数严格 `<= 3`）；最后一条自然到期时完整播放退场动画后卸载；重同步/自己切频道或会话切换/暂停时立即清空退场状态且静默不触发。动态条关闭期间仍需消费当前就绪会话的事件 ID，重新启用后不得重播缓存中的历史事件。
 
 ---
@@ -515,3 +515,4 @@ export interface ChannelActivityEvent {
 | 2026-12-18 | G1 批次 3 同步：§4.2 补充 `set_voice_overlay_content_size` 可选 `topOffsetLogical` 临时锚点偏移（不持久化）语义；§5.3 补充缩放后上下空间方向判定、动态条严格 `<= 3` 渲染与退场规则及关闭期间消费事件防历史重播；§5.2 第 6 级沉默补位严格按 `nickname asc, id asc` 与连续状态到期重算一致。 |
 | 2026-12-18 | G1 批次 4 同步：§6.1 补充 `AppConfigPatch` / `ConfigStore::apply_patch` / `patch_config` 字段级原子合并、严格字段白名单与显式错误回传；§6.2 补充 `S03` 按当前 `N`（3..=20）动态跨阈值与 22 人命名池、固定 12 人动作校验完整标准成员集并原子复位、53 位安全随机种子、`mock://state` 自然结束通知及设置页补丁防抖合并。 |
 | 2026-12-18 | G1 实机 UI 修复同步：§4.2 与 §5.3 统一编辑态顶部拖拽条（`30px`）与向上展开动态条的运行态 `topOffsetLogical` 锚点偏移语义，消除锁/解锁跳变与拖拽底边误钳位，并支持未锁定编辑态实时渲染动态条；修正 §6.1 笔误（“最新媒体/显隐状态”→“最新位置/显隐状态”）。 |
+| 2026-12-18 | G1 实机零跳动升级：§4.2 与 §5.3 将向上展开动态条升级为固定 `76px` 透明槽位（底对齐堆叠、按最大 3 条高度稳定判向、编辑态位于虚线框外且 Win32 命中区同步偏移），增减成员与动态条进出时 HWND 顶部坐标零变化，彻底消除跨进程异步重绘导致的成员列表上下抖动。 |

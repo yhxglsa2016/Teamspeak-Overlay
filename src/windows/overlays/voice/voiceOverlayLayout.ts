@@ -11,6 +11,11 @@ export const EDIT_HEADER_WIDTH_PX = 200;
 export const EDIT_HEADER_HEIGHT_PX = 24;
 export const EDIT_HEADER_GAP_PX = 6;
 export const EDIT_HEADER_TOTAL_HEIGHT_PX = EDIT_HEADER_HEIGHT_PX + EDIT_HEADER_GAP_PX;
+/**
+ * 向上展开动态条固定预留槽位高度：3 条(22px) + 2 处间距(3px) + 底部间距(4px) = 76px。
+ * 固定槽位使 0~3 条动态条增删或退场时 HWND 顶部与成员列表屏幕 Y 零变化，彻底消除跨进程重绘抖动。
+ */
+export const ABOVE_ACTIVITY_SLOT_HEIGHT_PX = 76;
 export const EDIT_BUTTON_WIDTH_PX = 68;
 export const EDIT_BUTTON_HEIGHT_PX = 20;
 export const EDIT_WINDOW_MIN_LOGICAL_WIDTH_PX =
@@ -38,24 +43,20 @@ export const EDIT_QUICK_LOCK_BUTTON_RECT: LogicalRect = {
 /**
  * 计算成员列表上方的临时逻辑偏移量：
  * - 未锁定编辑态包含顶部拖拽条（24px）及其下间距（6px），共 30px；
- * - 启用动态条且向上展开时累加当前可见动态条占用高度。
- * 该偏移仅作用于运行态 HWND 顶部上移，使成员列表在解锁、弹出动态条与锁定时保持屏幕 Y 锚点不变。
+ * - 启用动态条且向上展开时包含固定 76px 透明动态条槽位高度（与当前 0~3 条动态条数量无关）。
+ * 槽位高度恒定确保增减成员与动态条出现/消失时 HWND 顶部坐标不变化，成员列表屏幕 Y 零跳动。
  */
 export function computeVoiceTopOffsetLogical(params: {
   readonly locked: boolean;
   readonly activityFeedEnabled: boolean;
   readonly feedDirection: ActivityFeedDirection;
-  readonly visibleAboveActivityCount: number;
-  readonly requiredAboveActivityHeightPx: number;
 }): number {
   const editHeaderOffset = params.locked ? 0 : EDIT_HEADER_TOTAL_HEIGHT_PX;
-  const activityOffset =
-    params.activityFeedEnabled &&
-    params.feedDirection === "above" &&
-    params.visibleAboveActivityCount > 0
-      ? Math.max(0, params.requiredAboveActivityHeightPx)
+  const aboveSlotOffset =
+    params.activityFeedEnabled && params.feedDirection === "above"
+      ? ABOVE_ACTIVITY_SLOT_HEIGHT_PX
       : 0;
-  return editHeaderOffset + activityOffset;
+  return editHeaderOffset + aboveSlotOffset;
 }
 
 /**

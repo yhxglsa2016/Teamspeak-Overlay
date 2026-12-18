@@ -8,7 +8,10 @@ import {
   type VoiceOverlayRuntimeState,
 } from "../../../types/overlay";
 import { EDIT_PLACEHOLDER_MEMBERS, shouldShowEditPlaceholders } from "./editPlaceholders";
-import type { ActivityFeedDirection } from "./activityFeed";
+import {
+  DEFAULT_ACTIVITY_TOP_THRESHOLD_PX,
+  type ActivityFeedDirection,
+} from "./activityFeed";
 import { ActivityFeed } from "./components/ActivityFeed";
 import { OverflowBadge } from "./components/OverflowBadge";
 import { VoiceCapsule } from "./components/VoiceCapsule";
@@ -16,12 +19,12 @@ import { tauriVoiceTransport } from "./voiceTransport";
 import {
   DEFAULT_VOICE_OVERLAY_SETTINGS,
   VoiceOverlayController,
-  requiredActivityHeightPx,
   type VoiceOverlaySettings,
   type VoiceOverlayViewState,
 } from "./voiceOverlayController";
 import { bootstrapVoiceOverlay } from "./voiceBootstrap";
 import {
+  ABOVE_ACTIVITY_SLOT_HEIGHT_PX,
   EDIT_BUTTON_HEIGHT_PX,
   EDIT_BUTTON_WIDTH_PX,
   EDIT_HEADER_GAP_PX,
@@ -34,7 +37,7 @@ import {
 } from "./voiceOverlayLayout";
 import "./activityFeed.css";
 
-const CONTENT_SIZE_DEBOUNCE_MS = 60;
+const CONTENT_SIZE_DEBOUNCE_MS = 16;
 
 function settingsFromRuntime(state: VoiceOverlayRuntimeState): VoiceOverlaySettings {
   return {
@@ -71,20 +74,9 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
   const sizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const topOffsetRef = useRef(0);
   const scaleRef = useRef(1);
-  const lastActivityDirectionRef = useRef<ActivityFeedDirection>("above");
-  const [feedRenderedCount, setFeedRenderedCount] = useState({
-    above: 0,
-    below: 0,
-  });
-  const handleAboveFeedRendered = useCallback((count: number) => {
-    setFeedRenderedCount((previous) =>
-      previous.above === count ? previous : { ...previous, above: count },
-    );
-  }, []);
+  const [belowFeedRenderedCount, setBelowFeedRenderedCount] = useState(0);
   const handleBelowFeedRendered = useCallback((count: number) => {
-    setFeedRenderedCount((previous) =>
-      previous.below === count ? previous : { ...previous, below: count },
-    );
+    setBelowFeedRenderedCount((previous) => (previous === count ? previous : count));
   }, []);
 
   useEffect(() => {
@@ -149,25 +141,18 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
   const hiddenCount = viewState?.hiddenCount ?? 0;
   const hiddenTalkingCount = viewState?.hiddenTalkingCount ?? 0;
   const activityItems = viewState?.activityItems ?? [];
-  const activityDirection = viewState?.activityDirection ?? "above";
-  const activityFeedEnabled = voiceState?.activityFeedEnabled ?? true;
-  if (activityItems.length > 0) {
-    lastActivityDirectionRef.current = activityDirection;
-  }
+  const fallbackDirection: ActivityFeedDirection =
+    (voiceState?.logicalY ?? 0) >= DEFAULT_ACTIVITY_TOP_THRESHOLD_PX * scale
+      ? "above"
+      : "below";
   const feedDirection: ActivityFeedDirection =
-    activityItems.length > 0
-      ? activityDirection
-      : lastActivityDirectionRef.current;
-  const visibleAboveActivityCount =
-    feedDirection === "above"
-      ? Math.max(activityItems.length, feedRenderedCount.above)
-      : 0;
+    viewState?.activityDirection ?? fallbackDirection;
+  const activityFeedEnabled = voiceState?.activityFeedEnabled ?? true;
+  const hasAboveActivitySlot = activityFeedEnabled && feedDirection === "above";
   const topOffsetLogical = computeVoiceTopOffsetLogical({
     locked,
     activityFeedEnabled,
     feedDirection,
-    visibleAboveActivityCount,
-    requiredAboveActivityHeightPx: requiredActivityHeightPx(visibleAboveActivityCount),
   });
   topOffsetRef.current = topOffsetLogical;
   scaleRef.current = scale;
@@ -203,13 +188,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
   }, []);
 
   useEffect(() => {
-    if (
-      !locked ||
-      showMembers ||
-      activityItems.length > 0 ||
-      feedRenderedCount.above > 0 ||
-      feedRenderedCount.below > 0
-    ) {
+    if (!locked || showMembers || activityItems.length > 0 || belowFeedRenderedCount > 0) {
       scheduleContentSizeSync();
     }
   }, [
@@ -218,11 +197,11 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
     showMembers,
     showPlaceholders,
     activityItems.length,
-    activityDirection,
+    feedDirection,
     activityFeedEnabled,
     topOffsetLogical,
     scale,
-    feedRenderedCount,
+    belowFeedRenderedCount,
     slots.length,
     hiddenCount,
     viewState,
@@ -262,7 +241,6 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
       className="voice-overlay-surface relative box-border h-screen w-screen select-none overflow-hidden"
       data-locked={locked}
       data-paused={paused}
-      style={!locked ? resolveEditSurfaceStyle(accent) : undefined}
     >
       <div
         ref={contentRef}
@@ -272,7 +250,6 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
           left: 0,
           boxSizing: "content-box",
           width: "max-content",
-          padding: EDIT_SURFACE_PADDING_PX,
           display: "flex",
           flexDirection: "column",
           alignItems: alignRight ? "flex-end" : "flex-start",
@@ -280,103 +257,128 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
           transformOrigin: "top left",
         }}
       >
-        {!locked && (
-          <header
-            className="flex shrink-0 items-center justify-between gap-1.5 rounded-full bg-black/75 text-[10.5px] text-white/90"
+        {hasAboveActivitySlot && (
+          <div
+            data-testid="voice-activity-above-slot"
             style={{
               boxSizing: "border-box",
-              width: EDIT_HEADER_WIDTH_PX,
-              height: EDIT_HEADER_HEIGHT_PX,
-              marginBottom: EDIT_HEADER_GAP_PX,
-              paddingLeft: 8,
-              paddingRight: 0,
+              height: ABOVE_ACTIVITY_SLOT_HEIGHT_PX,
+              paddingLeft: EDIT_SURFACE_PADDING_PX,
+              paddingRight: EDIT_SURFACE_PADDING_PX,
+              display: "flex",
+              flexDirection: "column",
+              justifyContent: "flex-end",
+              alignItems: alignRight ? "flex-end" : "flex-start",
             }}
           >
-            <span className="truncate font-medium">语音悬浮窗 · 拖动</span>
-            <button
-              type="button"
-              onClick={handleQuickLock}
+            <ActivityFeed
+              items={activityItems}
+              direction="above"
+              align={align}
+              paused={paused}
+              enabled={activityFeedEnabled}
+              sessionId={viewState?.sessionId ?? null}
+            />
+          </div>
+        )}
+
+        <div
+          style={{
+            boxSizing: "content-box",
+            width: "max-content",
+            padding: EDIT_SURFACE_PADDING_PX,
+            display: "flex",
+            flexDirection: "column",
+            alignItems: alignRight ? "flex-end" : "flex-start",
+            ...(!locked ? resolveEditSurfaceStyle(accent) : undefined),
+          }}
+        >
+          {!locked && (
+            <header
+              className="flex shrink-0 items-center justify-between gap-1.5 rounded-full bg-black/75 text-[10.5px] text-white/90"
               style={{
-                width: EDIT_BUTTON_WIDTH_PX,
-                height: EDIT_BUTTON_HEIGHT_PX,
+                boxSizing: "border-box",
+                width: EDIT_HEADER_WIDTH_PX,
+                height: EDIT_HEADER_HEIGHT_PX,
+                marginBottom: EDIT_HEADER_GAP_PX,
+                paddingLeft: 8,
+                paddingRight: 0,
               }}
-              className="flex shrink-0 items-center justify-center rounded-full bg-white/15 text-[10px] font-medium text-white hover:bg-white/25"
             >
-              锁定穿透
-            </button>
-          </header>
-        )}
+              <span className="truncate font-medium">语音悬浮窗 · 拖动</span>
+              <button
+                type="button"
+                onClick={handleQuickLock}
+                style={{
+                  width: EDIT_BUTTON_WIDTH_PX,
+                  height: EDIT_BUTTON_HEIGHT_PX,
+                }}
+                className="flex shrink-0 items-center justify-center rounded-full bg-white/15 text-[10px] font-medium text-white hover:bg-white/25"
+              >
+                锁定穿透
+              </button>
+            </header>
+          )}
 
-        {activityFeedEnabled && feedDirection === "above" && (
-          <ActivityFeed
-            items={activityItems}
-            direction="above"
-            align={align}
-            paused={paused}
-            enabled={activityFeedEnabled}
-            sessionId={viewState?.sessionId ?? null}
-            onRenderedCountChange={handleAboveFeedRendered}
-          />
-        )}
+          {showPlaceholders && (
+            <ul
+              className={memberListClassName}
+              style={memberListStyle}
+              aria-label="编辑态占位成员"
+            >
+              {EDIT_PLACEHOLDER_MEMBERS.map((member) => (
+                <VoiceCapsule
+                  key={member.id}
+                  member={member}
+                  align={align}
+                  accentColor={accent}
+                  bgOpacity={bgOpacity}
+                />
+              ))}
+            </ul>
+          )}
 
-        {showPlaceholders && (
-          <ul
-            className={memberListClassName}
-            style={memberListStyle}
-            aria-label="编辑态占位成员"
-          >
-            {EDIT_PLACEHOLDER_MEMBERS.map((member) => (
-              <VoiceCapsule
-                key={member.id}
-                member={member}
-                align={align}
-                accentColor={accent}
-                bgOpacity={bgOpacity}
-              />
-            ))}
-          </ul>
-        )}
+          {showMembers && (
+            <ul
+              className={memberListClassName}
+              style={memberListStyle}
+              aria-label="频道成员"
+            >
+              {slots.map((seat) => (
+                <VoiceCapsule
+                  key={seat.member.id}
+                  member={seat.member}
+                  talkStatus={seat.visualTalkStatus}
+                  align={align}
+                  accentColor={accent}
+                  bgOpacity={bgOpacity}
+                />
+              ))}
+            </ul>
+          )}
 
-        {showMembers && (
-          <ul
-            className={memberListClassName}
-            style={memberListStyle}
-            aria-label="频道成员"
-          >
-            {slots.map((seat) => (
-              <VoiceCapsule
-                key={seat.member.id}
-                member={seat.member}
-                talkStatus={seat.visualTalkStatus}
-                align={align}
-                accentColor={accent}
-                bgOpacity={bgOpacity}
-              />
-            ))}
-          </ul>
-        )}
+          {showMembers && hiddenCount > 0 && (
+            <OverflowBadge
+              hiddenCount={hiddenCount}
+              hiddenTalkingCount={hiddenTalkingCount}
+              align={align}
+              accentColor={accent}
+              bgOpacity={bgOpacity}
+            />
+          )}
 
-        {showMembers && hiddenCount > 0 && (
-          <OverflowBadge
-            hiddenCount={hiddenCount}
-            hiddenTalkingCount={hiddenTalkingCount}
-            align={align}
-            accentColor={accent}
-            bgOpacity={bgOpacity}
-          />
-        )}
-
-        {activityFeedEnabled && feedDirection === "below" && (
-          <ActivityFeed
-            items={activityItems}
-            direction="below"
-            align={align}
-            paused={paused}
-            enabled={activityFeedEnabled}
-            sessionId={viewState?.sessionId ?? null}
-            onRenderedCountChange={handleBelowFeedRendered}
-          />
-        )}
+          {activityFeedEnabled && feedDirection === "below" && (
+            <ActivityFeed
+              items={activityItems}
+              direction="below"
+              align={align}
+              paused={paused}
+              enabled={activityFeedEnabled}
+              sessionId={viewState?.sessionId ?? null}
+              onRenderedCountChange={handleBelowFeedRendered}
+            />
+          )}
+        </div>
       </div>
     </main>
   );

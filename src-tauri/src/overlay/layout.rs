@@ -10,6 +10,7 @@ pub const EDIT_HEADER_HEIGHT_LOGICAL: f64 = 24.0;
 pub const EDIT_HEADER_GAP_LOGICAL: f64 = 6.0;
 pub const EDIT_HEADER_TOTAL_HEIGHT_LOGICAL: f64 =
     EDIT_HEADER_HEIGHT_LOGICAL + EDIT_HEADER_GAP_LOGICAL;
+pub const ABOVE_ACTIVITY_SLOT_HEIGHT_LOGICAL: f64 = 76.0;
 pub const EDIT_BUTTON_WIDTH_LOGICAL: f64 = 68.0;
 pub const EDIT_BUTTON_HEIGHT_LOGICAL: f64 = 20.0;
 pub const EDIT_WINDOW_MIN_LOGICAL_WIDTH: f64 =
@@ -606,6 +607,17 @@ pub fn ensure_rect_within_monitors(
 
     // 3. Target monitor unavailable (e.g. unplugged) or cannot fit the window: fallback to primary.
     primary_safe_placement(primary, base_logical, user_scale, true)
+}
+
+/// 计算编辑态顶部拖拽栏相对 HWND 顶部的逻辑纵向偏移：
+/// - 锁定态恒为 0；
+/// - 编辑态等于运行态 `top_offset_logical` 扣除拖拽栏自身高度（30px）后的上方透明槽位高度（如 76px 或 0px）。
+pub fn edit_header_y_offset_logical(locked: bool, top_offset_logical: f64) -> f64 {
+    if locked {
+        0.0
+    } else {
+        (normalized_top_offset(top_offset_logical) - EDIT_HEADER_TOTAL_HEIGHT_LOGICAL).max(0.0)
+    }
 }
 
 /// 锁定/解锁切换时同步估算窗口尺寸与顶部临时偏移（编辑态含 30px 顶部拖拽条），

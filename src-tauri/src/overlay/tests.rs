@@ -10,11 +10,12 @@ use crate::config::{AppConfig, ConfigStore, VoiceOverlayPosition};
 use super::{
     apply_lock_transition, apply_visibility_if_changed,
     layout::{
-        capture_position, ensure_rect_within_monitors, is_rect_fully_visible, logical_to_physical,
-        physical_size_for, physical_to_logical, recompute_for_dpi_change,
-        resolve_anchored_placement, resolve_drag_committed_placement, resolve_placement,
-        should_overlay_be_visible, top_offset_physical_px, transition_layout_for_lock, LogicalSize,
-        MonitorInfo, MonitorRect, PhysicalRect, EDIT_HEADER_TOTAL_HEIGHT_LOGICAL,
+        capture_position, edit_header_y_offset_logical, ensure_rect_within_monitors,
+        is_rect_fully_visible, logical_to_physical, physical_size_for, physical_to_logical,
+        recompute_for_dpi_change, resolve_anchored_placement, resolve_drag_committed_placement,
+        resolve_placement, should_overlay_be_visible, top_offset_physical_px,
+        transition_layout_for_lock, LogicalSize, MonitorInfo, MonitorRect, PhysicalRect,
+        ABOVE_ACTIVITY_SLOT_HEIGHT_LOGICAL, EDIT_HEADER_TOTAL_HEIGHT_LOGICAL,
         EDIT_WINDOW_MIN_LOGICAL_WIDTH, SAFE_FALLBACK_LOGICAL_X, SAFE_FALLBACK_LOGICAL_Y,
     },
     registry::{OverlayId, OverlayRegistry, OVERLAY_LYRICS},
@@ -722,4 +723,21 @@ fn drag_commit_in_edit_mode_saves_member_anchor_without_bottom_edge_jump() {
     );
     assert_eq!(top_clamped.physical_rect.y, 0);
     assert_eq!(top_clamped.logical_y, 30);
+
+    // 编辑态顶部拖拽栏偏移：锁定态恒为 0，编辑态扣除 30px 拖拽栏后精确等于上方透明槽位高度
+    assert_eq!(
+        edit_header_y_offset_logical(true, ABOVE_ACTIVITY_SLOT_HEIGHT_LOGICAL),
+        0.0
+    );
+    assert_eq!(
+        edit_header_y_offset_logical(false, EDIT_HEADER_TOTAL_HEIGHT_LOGICAL),
+        0.0
+    );
+    assert_eq!(
+        edit_header_y_offset_logical(
+            false,
+            ABOVE_ACTIVITY_SLOT_HEIGHT_LOGICAL + EDIT_HEADER_TOTAL_HEIGHT_LOGICAL
+        ),
+        ABOVE_ACTIVITY_SLOT_HEIGHT_LOGICAL
+    );
 }

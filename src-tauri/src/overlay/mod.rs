@@ -18,12 +18,12 @@ use crate::{
 
 use self::{
     layout::{
-        ensure_rect_within_monitors, primary_monitor, primary_safe_placement,
-        resolve_anchored_placement, resolve_drag_committed_placement, resolve_placement,
-        should_overlay_be_visible, transition_layout_for_lock, work_area_logical_height_for,
-        LogicalSize, PhysicalRect, ResolvedPlacement, BASE_DPI, DEFAULT_WORK_AREA_LOGICAL_HEIGHT,
-        EDIT_HEADER_TOTAL_HEIGHT_LOGICAL, EDIT_WINDOW_MIN_LOGICAL_WIDTH, SAFE_FALLBACK_LOGICAL_X,
-        SAFE_FALLBACK_LOGICAL_Y,
+        edit_header_y_offset_logical, ensure_rect_within_monitors, primary_monitor,
+        primary_safe_placement, resolve_anchored_placement, resolve_drag_committed_placement,
+        resolve_placement, should_overlay_be_visible, transition_layout_for_lock,
+        work_area_logical_height_for, LogicalSize, PhysicalRect, ResolvedPlacement, BASE_DPI,
+        DEFAULT_WORK_AREA_LOGICAL_HEIGHT, EDIT_HEADER_TOTAL_HEIGHT_LOGICAL,
+        EDIT_WINDOW_MIN_LOGICAL_WIDTH, SAFE_FALLBACK_LOGICAL_X, SAFE_FALLBACK_LOGICAL_Y,
     },
     registry::{OverlayDescriptor, OverlayRegistry},
 };
@@ -293,7 +293,12 @@ impl OverlayManager {
             monitor_id: voice_config.monitor_id.clone(),
         };
         let resolved = resolve_placement(&saved, base_logical, voice_config.scale, &monitors);
-        windows::apply_layout_bounds(base_logical, voice_config.scale, resolved.physical_rect)?;
+        windows::apply_layout_bounds(
+            base_logical,
+            voice_config.scale,
+            0.0,
+            resolved.physical_rect,
+        )?;
 
         let position_adjusted = {
             let mut guard = self.lock()?;
@@ -375,7 +380,7 @@ impl OverlayManager {
         &self,
         next_voice: VoiceOverlayConfig,
     ) -> Result<OverlayStateSnapshot, String> {
-        let (should_show, base_logical, scale_changed, position_changed, top_offset) = {
+        let (should_show, base_logical, scale_changed, position_changed, locked, top_offset) = {
             let mut guard = self.lock()?;
             let scale_changed = (guard.voice_config.scale - next_voice.scale).abs() > f64::EPSILON;
             let position_changed = guard.voice_config.x != next_voice.x
@@ -389,6 +394,7 @@ impl OverlayManager {
                 guard.base_logical,
                 scale_changed,
                 position_changed,
+                guard.locked,
                 guard.top_offset_logical,
             )
         };
@@ -432,7 +438,12 @@ impl OverlayManager {
                     None => resolve_placement(&saved, base_logical, next_voice.scale, &monitors),
                 }
             };
-            windows::apply_layout_bounds(base_logical, next_voice.scale, resolved.physical_rect)?;
+            windows::apply_layout_bounds(
+                base_logical,
+                next_voice.scale,
+                edit_header_y_offset_logical(locked, top_offset),
+                resolved.physical_rect,
+            )?;
             let position_adjusted = {
                 let mut guard = self.lock()?;
                 guard.apply_placement(&resolved)
@@ -454,11 +465,12 @@ impl OverlayManager {
     }
 
     pub fn reset_position(&self) -> Result<OverlayStateSnapshot, String> {
-        let (base_logical, scale, top_offset) = {
+        let (base_logical, scale, locked, top_offset) = {
             let guard = self.lock()?;
             (
                 guard.base_logical,
                 guard.voice_config.scale,
+                guard.locked,
                 guard.top_offset_logical,
             )
         };
@@ -494,7 +506,12 @@ impl OverlayManager {
             base_resolved
         };
 
-        windows::apply_layout_bounds(base_logical, scale, resolved.physical_rect)?;
+        windows::apply_layout_bounds(
+            base_logical,
+            scale,
+            edit_header_y_offset_logical(locked, top_offset),
+            resolved.physical_rect,
+        )?;
         self.persist_position(VoiceOverlayPosition {
             x: resolved.logical_x,
             y: resolved.logical_y,
@@ -660,13 +677,14 @@ impl OverlayManager {
             return;
         };
 
-        let (base_logical, voice_config, top_offset) = {
+        let (base_logical, voice_config, locked, top_offset) = {
             let Ok(guard) = self.state.lock() else {
                 return;
             };
             (
                 guard.base_logical,
                 guard.voice_config.clone(),
+                guard.locked,
                 guard.top_offset_logical,
             )
         };
@@ -699,6 +717,7 @@ impl OverlayManager {
             if let Err(error) = windows::apply_layout_bounds(
                 base_logical,
                 voice_config.scale,
+                edit_header_y_offset_logical(locked, top_offset),
                 resolved.physical_rect,
             ) {
                 tracing::warn!(%error, "显示器拓扑变化后恢复悬浮窗位置失败");
@@ -841,7 +860,7 @@ impl OverlayManager {
         next_size: LogicalSize,
         top_offset_logical: f64,
     ) -> Result<(), String> {
-        let (scale, saved, previous_top_offset) = {
+        let (scale, saved, locked, previous_top_offset) = {
             let mut guard = self.lock()?;
             guard.base_logical = next_size;
             let previous_top_offset = guard.top_offset_logical;
@@ -853,6 +872,7 @@ impl OverlayManager {
                     y: guard.voice_config.y,
                     monitor_id: guard.voice_config.monitor_id.clone(),
                 },
+                guard.locked,
                 previous_top_offset,
             )
         };
@@ -867,7 +887,12 @@ impl OverlayManager {
                 None => resolve_placement(&saved, next_size, scale, &monitors),
             }
         };
-        windows::apply_layout_bounds(next_size, scale, resolved.physical_rect)?;
+        windows::apply_layout_bounds(
+            next_size,
+            scale,
+            edit_header_y_offset_logical(locked, top_offset_logical),
+            resolved.physical_rect,
+        )?;
         let position_adjusted = {
             let mut guard = self.lock()?;
             guard.apply_placement(&resolved)
