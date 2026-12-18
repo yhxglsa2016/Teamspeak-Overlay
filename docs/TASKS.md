@@ -7,8 +7,8 @@
 > **执行总纲**：[AGENTS.md](../AGENTS.md)  
 > **目标平台**：Windows 10 / 11 x64  
 > **执行顺序**：M0 → M1 → M2 → M3 → M4  
-> **任务总数**：28 项 · 已完成 17 项
-> **当前阶段**：**M3（TS3 Native Plugin 与可信 TCP Bridge）**进行中（已完成 `M3-T1`，正在推进 `M3-T2`）
+> **任务总数**：28 项 · 已完成 18 项
+> **当前阶段**：**M3（TS3 Native Plugin 与可信 TCP Bridge）**进行中（已完成 `M3-T1`、`M3-T2`，正在推进 `M3-T3`）
 
 ---
 
@@ -123,9 +123,9 @@
 | M0 | 技术风险验证 | 3 | 3/3 | 窗口、TS6 协议、TS3 插件全部验收通过（G0 PASS） |
 | M1 | 工程骨架、语音悬浮窗与 Mock | 9 | 9/9 | 离线完整体验（G1 PASS） |
 | M2 | TS6 适配器与数据源仲裁 | 4 | 4/4 | 首个真实语音闭环（G2 PASS） |
-| M3 | TS3 插件与可信 TCP Bridge | 7 | 1/7 | 双数据源 MVP Core |
+| M3 | TS3 插件与可信 TCP Bridge | 7 | 2/7 | 双数据源 MVP Core |
 | M4 | 系统集成与发布验收 | 5 | 0/5 | v1.0 发布候选版本 |
-| **合计** | | **28** | **17/28** | |
+| **合计** | | **28** | **18/28** | |
 
 ### 2.4 门禁引用约定
 
@@ -779,7 +779,7 @@ pnpm exec tauri build --no-bundle
   - 覆盖 `B01` 的拆包、粘包、非法 JSON、超长帧及分片重组。
   - 为 `B02` 提供双向鉴权一致性测试输入。
 
-#### - [ ] M3-T2 Rust Bridge Server 与双向鉴权
+#### - [x] M3-T2 Rust Bridge Server 与双向鉴权
 
 - **依赖**：M3-T1。
 - **依据**：PRD §3.4.3；DEV_STANDARDS §3.1、§4。
@@ -1429,14 +1429,14 @@ flowchart TD
 | 应用主图标原稿 | 已就绪 `assets/icons/raw/app-icon.jpg` |
 | 托盘图标原稿 | 已就绪 `assets/icons/raw/tray-icon.jpg` |
 | 状态图标参考合图 | 已就绪 `assets/icons/raw/status-icons-sheet.jpg` |
-| 当前实施阶段 | **M3（TS3 Native Plugin 与可信 TCP Bridge）**进行中（已完成 M3-T1，串行推进 M3-T2～M3-T4） |
-| 已完成原子任务 | 17 / 28（M0-T1～M0-T3、M1-T1～M1-T9、M2-T1～M2-T4、M3-T1） |
+| 当前实施阶段 | **M3（TS3 Native Plugin 与可信 TCP Bridge）**进行中（已完成 M3-T1～M3-T2，串行推进 M3-T3～M3-T4） |
+| 已完成原子任务 | 18 / 28（M0-T1～M0-T3、M1-T1～M1-T9、M2-T1～M2-T4、M3-T1～M3-T2） |
 | 已通过阶段门禁 | 3 / 5（G0 PASS、G1 PASS、G2 PASS） |
 | 最终验收用例 | 0 / 19（M1 阶段 `W01～W04`、`C01`、`S01～S03` 与 M2 阶段 `T601～T604`、`A01` 首次实机验收通过，全量 19 项最终回归于 M4 统一勾销） |
-| 下一批可执行任务 | 串行执行 **M3-T2**（Rust Bridge Server 与双向鉴权）→ M3-T3 → M3-T4 |
+| 下一批可执行任务 | 串行执行 **M3-T3**（Bridge 密钥派生、INI 同步与端口原子切换）→ M3-T4 |
 | 当前跨阶段阻塞 | 无 |
 
-**M3-T1 已完成并通过全量门禁合并至 `dev`（`5b1e868`，198 项 Rust 单测 + C++ `bridge_protocol` ctest + `pack-plugin.ps1` + 132 项前端单测），正在推进 M3-T2。**
+**M3-T2 已完成并通过全量门禁合并至 `dev`（`736bd50`，216 项 Rust 单测 + 132 项前端单测），正在推进 M3-T3。**
 
 ---
 
@@ -1461,3 +1461,4 @@ flowchart TD
 | 2026-12-18 | v1.13 | 同步 PRD §9 后续演进计划：在 §1.3 明确将「TS6 & TS3 多服务器同屏上下展示悬浮窗」归入 v1.1 迭代，保持 v1.0 M0～M4 范围边界清晰。 |
 | 2026-12-18 | v1.14 | 完成 M2-T4 集成、G2 两轮只读终审（16/16 全闭环）与双服实机切换修复（`dev @ 39c9fe4`，132 前端 + 194 Rust 单测 + Release 构建），用户完成 TS6 6.0.0 实机联调并确认 G2 通过；归档 `docs/verification/M2-ts6.md`，勾选 M2-T4 与 G2 放行（16/28，3/5），准备交接进入 M3。 |
 | 2026-12-18 | v1.15 | M3-T1（跨语言 Bridge v1 NDJSON 协议编解码、64 KiB/512 KiB 限长与分片重组、B01/B02 共享合成夹具）合入 `dev`（`5b1e868`），Rust 198 项单测 + C++ `ctest` + `pack-plugin.ps1` + 前端 132 项单测全 PASS，勾选 M3-T1（17/28，M3 1/7）并启动 M3-T2。 |
+| 2026-12-18 | v1.16 | M3-T2（Rust Bridge Server、`127.0.0.1` + `SO_EXCLUSIVEADDRUSE`、双向 HMAC-SHA256 鉴权、5s/15s 超时、单会话 `busy` 互斥、断序重同步与有界停机）合入 `dev`（`736bd50`），Rust 216 项单测 + 前端 132 项单测全 PASS，勾选 M3-T2（18/28，M3 2/7）并启动 M3-T3。 |
