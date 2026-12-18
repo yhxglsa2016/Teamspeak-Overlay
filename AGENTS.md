@@ -13,6 +13,7 @@
 | [docs/PRD.md](./docs/PRD.md) | **产品与技术总书**：系统架构、统一领域模型、TS6 Remote Apps 协议、TS3 插件与可信 TCP Bridge 协议、多悬浮窗框架、动态席位算法、里程碑（M0~M4）与验收用例矩阵。 |
 | [docs/UI_SPEC.md](./docs/UI_SPEC.md) | **UI 设计规范**：Design Tokens、FPS 独立胶囊尺寸红线（`26px` 行高 / `18px` 头像 / 右侧最多 2 图标）、Windows 11 Fluent Dark 设置界面规范。 |
 | [docs/DEV_STANDARDS.md](./docs/DEV_STANDARDS.md) | **工程开发规范**：工具链锁定（`pnpm` / Rust / MSVC x64 `/MT`）、三端编码红线、日志脱敏、累积式里程碑门禁与 Git 规范。 |
+| [docs/TASKS.md](./docs/TASKS.md) | **MVP 里程碑与原子任务清单**：`M0~M4` 共 28 个原子任务、依赖拓扑、单任务 DoD、5 组阶段交接门禁（`G0~G4`）、19 项验收追踪矩阵与当前执行看板。 |
 | [docs/prototype.html](./docs/prototype.html) | **交互视觉参考**：仅作视觉比例、动效与配色对照；**所有业务逻辑、席位算法与状态字段一律以 `docs/PRD.md` 为准**。 |
 | `assets/icons/raw/` | **视觉原稿**：主图标（`app-icon.jpg`）、托盘图标（`tray-icon.jpg`）与 5 个状态图标参考合图（`status-icons-sheet.jpg`）。 |
 
@@ -43,3 +44,12 @@
 1. **双向同步强制要求**：凡是涉及功能增删、交互逻辑变更、接口字段调整、数据模型改动或状态流转修改，严禁只改代码不改文档，必须在同一次任务中同步更新对应设计文档（纯内部重构、测试补充与工程配置调整除外）。
 2. **变更留痕**：更新文档时直接修订现状描述以保持单一事实来源，并在文档底部 `## 变更记录 (Changelog)` 追加日期与简述（若无此章节则于文末新增）。
 3. **交付自检**：汇报“修改完成”前，必须显式列出本次同步更新的文档路径及段落；若未触及需求、接口或交互变更，须明确说明“无文档变更及原因”。
+
+---
+
+## 变更记录 (Changelog)
+
+| 日期 | 变更简述 |
+| :--- | :--- |
+| 2026-12-18 | 初始化 `AGENTS.md` 并加入文档与代码同步协议（Doc-Code Sync Protocol）。 |
+| 2026-12-18 | 在 §1 文档路由表中引入 [docs/TASKS.md](./docs/TASKS.md)（MVP 里程碑与原子任务清单）。 |
