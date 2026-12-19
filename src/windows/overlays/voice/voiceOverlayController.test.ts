@@ -412,16 +412,19 @@ describe("voiceOverlayController 动态条与单次到期计时器", () => {
     harness.controller.dispose();
   });
 
-  it("靠近顶部且已有动态条时，锁定切换不会触发方向翻转", async () => {
+  it.each([
+    { logicalY: 83, direction: "below" },
+    { logicalY: 84, direction: "above" },
+  ])("成员锚点为 $logicalY 时切换锁定保持动态条向 $direction 展开", async ({ logicalY, direction }) => {
     const harness = createHarness(makeSnapshot([makeMember("m1")]), {
       startMs: 1000,
-      settings: { logicalY: 100, workAreaLogicalHeight: 1000, locked: true },
+      settings: { logicalY, workAreaLogicalHeight: 1000, locked: true },
     });
     await harness.controller.start();
     harness.net.emit(voiceEvents.activity, makeActivity("join", "1"));
     for (const locked of [true, false, true]) {
       harness.controller.setOverlayState({ locked });
-      expect(harness.latest().activityDirection).toBe("below");
+      expect(harness.latest().activityDirection).toBe(direction);
       expect(harness.latest().activityItems.map(({ eventId }) => eventId)).toEqual(["join"]);
     }
     harness.controller.dispose();

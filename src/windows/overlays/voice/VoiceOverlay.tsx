@@ -146,7 +146,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
   const activityItems = viewState?.activityItems ?? [];
   const fallbackDirection: ActivityFeedDirection =
     (voiceState?.logicalY ?? 0) >= Math.max(DEFAULT_ACTIVITY_TOP_THRESHOLD_PX,
-      EDIT_HEADER_TOTAL_HEIGHT_PX + ABOVE_ACTIVITY_SLOT_HEIGHT_PX + EDIT_SURFACE_PADDING_PX) * scale
+      ABOVE_ACTIVITY_SLOT_HEIGHT_PX + EDIT_SURFACE_PADDING_PX) * scale
       ? "above"
       : "below";
   const feedDirection: ActivityFeedDirection =
@@ -257,10 +257,40 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
           transformOrigin: "top left",
         }}
       >
+        {hasAboveActivitySlot && (
+          <div
+            data-testid="voice-activity-above-slot"
+            aria-hidden={!locked}
+            style={{
+              position: "absolute",
+              top: EDIT_SURFACE_PADDING_PX,
+              insetInline: EDIT_SURFACE_PADDING_PX,
+              visibility: locked ? "visible" : "hidden",
+              pointerEvents: "none",
+              height: ABOVE_ACTIVITY_SLOT_HEIGHT_PX,
+              display: "flex",
+              flexDirection: "column",
+              justifyContent: "flex-end",
+              alignItems: alignRight ? "flex-end" : "flex-start",
+            }}
+          >
+            <ActivityFeed
+              items={activityItems}
+              direction="above"
+              align={align}
+              paused={paused}
+              enabled={activityFeedEnabled}
+              sessionId={viewState?.sessionId ?? null}
+            />
+          </div>
+        )}
+
         <div
           style={{
             boxSizing: "content-box",
             width: "max-content",
+            // The header and its gap end at the same Y as the above-feed slot.
+            marginTop: topOffsetLogical - EDIT_HEADER_TOTAL_HEIGHT_PX,
             padding: EDIT_SURFACE_PADDING_PX,
             display: "flex",
             flexDirection: "column",
@@ -294,29 +324,6 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
               锁定穿透
             </button>
           </header>
-
-          {hasAboveActivitySlot && (
-            <div
-              data-testid="voice-activity-above-slot"
-              style={{
-                boxSizing: "border-box",
-                height: ABOVE_ACTIVITY_SLOT_HEIGHT_PX,
-                display: "flex",
-                flexDirection: "column",
-                justifyContent: "flex-end",
-                alignItems: alignRight ? "flex-end" : "flex-start",
-              }}
-            >
-              <ActivityFeed
-                items={activityItems}
-                direction="above"
-                align={align}
-                paused={paused}
-                enabled={activityFeedEnabled}
-                sessionId={viewState?.sessionId ?? null}
-              />
-            </div>
-          )}
 
           {reservePlaceholders && (
             <ul

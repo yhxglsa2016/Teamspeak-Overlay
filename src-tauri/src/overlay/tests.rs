@@ -10,12 +10,13 @@ use crate::config::{AppConfig, ConfigStore, VoiceOverlayPosition};
 use super::{
     apply_lock_transition, apply_visibility_if_changed,
     layout::{
-        capture_position, ensure_rect_within_monitors, is_rect_fully_visible, logical_to_physical,
-        physical_size_for, physical_to_logical, recompute_for_dpi_change,
-        resolve_anchored_placement, resolve_drag_committed_placement, resolve_placement,
-        should_overlay_be_visible, top_offset_physical_px, LogicalSize, MonitorInfo, MonitorRect,
-        PhysicalRect, ABOVE_ACTIVITY_SLOT_HEIGHT_LOGICAL, EDIT_HEADER_TOTAL_HEIGHT_LOGICAL,
-        EDIT_WINDOW_MIN_LOGICAL_WIDTH, SAFE_FALLBACK_LOGICAL_X, SAFE_FALLBACK_LOGICAL_Y,
+        capture_position, edit_surface_top_logical, ensure_rect_within_monitors,
+        is_rect_fully_visible, logical_to_physical, physical_size_for, physical_to_logical,
+        recompute_for_dpi_change, resolve_anchored_placement, resolve_drag_committed_placement,
+        resolve_placement, should_overlay_be_visible, top_offset_physical_px, LogicalSize,
+        MonitorInfo, MonitorRect, PhysicalRect, ABOVE_ACTIVITY_SLOT_HEIGHT_LOGICAL,
+        EDIT_HEADER_TOTAL_HEIGHT_LOGICAL, EDIT_WINDOW_MIN_LOGICAL_WIDTH, SAFE_FALLBACK_LOGICAL_X,
+        SAFE_FALLBACK_LOGICAL_Y,
     },
     registry::{OverlayId, OverlayRegistry, OVERLAY_LYRICS},
     LockTransitionOps, ManagerState,
@@ -583,7 +584,10 @@ fn lock_transition_preserves_size_and_member_anchor_on_mixed_dpi_monitors() {
     let monitors = dual_mixed_dpi_monitors();
     for monitor in &monitors {
         for user_scale in [1.0, 1.25, 1.5] {
-            for feed_offset in [0.0, ABOVE_ACTIVITY_SLOT_HEIGHT_LOGICAL] {
+            for offset in [
+                EDIT_HEADER_TOTAL_HEIGHT_LOGICAL,
+                ABOVE_ACTIVITY_SLOT_HEIGHT_LOGICAL,
+            ] {
                 let mut initial = ManagerState::new(AppConfig::default().overlays.voice);
                 initial.ready = true;
                 initial.actually_visible = true;
@@ -595,9 +599,8 @@ fn lock_transition_preserves_size_and_member_anchor_on_mixed_dpi_monitors() {
                 };
                 let size = LogicalSize {
                     width: EDIT_WINDOW_MIN_LOGICAL_WIDTH,
-                    height: 154.0 + EDIT_HEADER_TOTAL_HEIGHT_LOGICAL + feed_offset,
+                    height: 154.0 + offset,
                 };
-                let offset = EDIT_HEADER_TOTAL_HEIGHT_LOGICAL + feed_offset;
                 initial.base_logical = size;
                 initial.top_offset_logical = offset;
                 initial.voice_config.x = saved.x;
@@ -627,6 +630,15 @@ fn lock_transition_preserves_size_and_member_anchor_on_mixed_dpi_monitors() {
                         &monitors,
                     );
                     assert_eq!(actual.physical_rect, expected.physical_rect);
+                    assert_eq!(
+                        actual.physical_rect.y
+                            + top_offset_physical_px(offset, user_scale, actual.dpi),
+                        monitor.work_area.top + logical_to_physical(f64::from(saved.y), actual.dpi)
+                    );
+                    assert_eq!(
+                        edit_surface_top_logical(current.top_offset_logical),
+                        offset - 30.0
+                    );
                 }
                 assert_eq!(ops.lock_calls, [false, true]);
                 assert!(ops.visible_calls.is_empty());

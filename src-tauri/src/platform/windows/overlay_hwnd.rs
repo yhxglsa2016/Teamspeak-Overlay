@@ -20,21 +20,23 @@ use windows_sys::Win32::{
             FindWindowExW, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
             GetWindowThreadProcessId, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW,
             SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, DEVICE_NOTIFY_WINDOW_HANDLE,
-            EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, HTBORDER, HTCAPTION, HTCLIENT, HWND_TOPMOST,
-            IDC_HAND, IDC_SIZEALL, MA_NOACTIVATE, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC,
-            SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP,
-            WM_CANCELMODE, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN,
-            WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST,
-            WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEMOVE,
-            WM_POWERBROADCAST, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WS_EX_APPWINDOW,
-            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+            EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, HTBORDER, HTCAPTION, HTCLIENT, HTTRANSPARENT,
+            HWND_TOPMOST, IDC_HAND, IDC_SIZEALL, MA_NOACTIVATE, OBJID_WINDOW,
+            PBT_APMRESUMEAUTOMATIC, SPI_SETWORKAREA, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+            WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
+            WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+            WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+            WM_NCLBUTTONUP, WM_NCMOUSEMOVE, WM_POWERBROADCAST, WM_SETCURSOR, WM_SETTINGCHANGE,
+            WM_TIMER, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_EX_TRANSPARENT,
         },
     },
 };
 
 use crate::overlay::layout::{
-    normalize_dpi, recompute_for_dpi_change, LogicalSize, PhysicalRect, BASE_DPI,
+    edit_surface_top_logical, normalize_dpi, recompute_for_dpi_change, top_offset_physical_px,
+    LogicalSize, PhysicalRect, BASE_DPI, EDIT_HEADER_TOTAL_HEIGHT_LOGICAL,
     EDIT_QUICK_LOCK_BUTTON_LOGICAL_RECT,
 };
 
@@ -75,18 +77,33 @@ struct QuickLockInteraction {
 }
 
 impl QuickLockInteraction {
-    fn on_lbutton_down(&mut self, rect: RECT, point: POINT, dpi: u32, user_scale: f64) -> bool {
-        let hit = classify_edit_hit(rect, point, dpi, user_scale) == EditHitZone::QuickLockButton;
+    fn on_lbutton_down(
+        &mut self,
+        rect: RECT,
+        point: POINT,
+        dpi: u32,
+        user_scale: f64,
+        top_offset: f64,
+    ) -> bool {
+        let hit = classify_edit_hit(rect, point, dpi, user_scale, top_offset)
+            == EditHitZone::QuickLockButton;
         self.pressed = hit;
         hit
     }
 
-    fn on_lbutton_up(&mut self, rect: RECT, point: POINT, dpi: u32, user_scale: f64) -> bool {
+    fn on_lbutton_up(
+        &mut self,
+        rect: RECT,
+        point: POINT,
+        dpi: u32,
+        user_scale: f64,
+        top_offset: f64,
+    ) -> bool {
         if !self.pressed {
             return false;
         }
         self.pressed = false;
-        classify_edit_hit(rect, point, dpi, user_scale) == EditHitZone::QuickLockButton
+        classify_edit_hit(rect, point, dpi, user_scale, top_offset) == EditHitZone::QuickLockButton
     }
 
     fn cancel(&mut self) {
@@ -146,6 +163,7 @@ struct OverlayState {
     quick_lock: QuickLockInteraction,
     base_logical: LogicalSize,
     user_scale: f64,
+    top_offset_logical: f64,
 }
 
 pub struct WindowCallbacks {
@@ -272,6 +290,7 @@ pub(crate) fn initialize(
             quick_lock: QuickLockInteraction::default(),
             base_logical,
             user_scale,
+            top_offset_logical: EDIT_HEADER_TOTAL_HEIGHT_LOGICAL,
         }));
         CALLBACKS.with(|slot| *slot.borrow_mut() = Some(callbacks));
     }
@@ -319,12 +338,14 @@ pub fn mark_ready(show_now: bool) -> Result<()> {
 pub fn apply_layout_bounds(
     base_logical: LogicalSize,
     user_scale: f64,
+    top_offset_logical: f64,
     bounds: PhysicalRect,
 ) -> Result<()> {
     let _ = probe()?;
     update(|s| {
         s.base_logical = base_logical;
         s.user_scale = user_scale;
+        s.top_offset_logical = top_offset_logical;
     });
     set_bounds(bounds)
 }
@@ -501,10 +522,11 @@ fn client_to_screen(bounds: RECT, lparam: LPARAM) -> POINT {
 enum EditHitZone {
     QuickLockButton,
     DragArea,
+    Transparent,
     Border,
 }
 
-fn quick_lock_button_rect(rect: RECT, dpi: u32, user_scale: f64) -> RECT {
+fn quick_lock_button_rect(rect: RECT, dpi: u32, user_scale: f64, surface_top: f64) -> RECT {
     let scale = if user_scale.is_finite() && user_scale > 0.0 {
         user_scale
     } else {
@@ -525,11 +547,11 @@ fn quick_lock_button_rect(rect: RECT, dpi: u32, user_scale: f64) -> RECT {
         .clamp(left, rect.right);
     let top = rect
         .top
-        .saturating_add(to_px(button.y))
+        .saturating_add(to_px(surface_top + button.y))
         .clamp(rect.top, rect.bottom);
     let bottom = rect
         .top
-        .saturating_add(to_px(button.y + button.height))
+        .saturating_add(to_px(surface_top + button.y + button.height))
         .clamp(top, rect.bottom);
     RECT {
         left,
@@ -539,12 +561,26 @@ fn quick_lock_button_rect(rect: RECT, dpi: u32, user_scale: f64) -> RECT {
     }
 }
 
-fn classify_edit_hit(rect: RECT, point: POINT, dpi: u32, user_scale: f64) -> EditHitZone {
+fn classify_edit_hit(
+    rect: RECT,
+    point: POINT,
+    dpi: u32,
+    user_scale: f64,
+    top_offset: f64,
+) -> EditHitZone {
     if point.x < rect.left || point.x >= rect.right || point.y < rect.top || point.y >= rect.bottom
     {
         return EditHitZone::Border;
     }
-    let button = quick_lock_button_rect(rect, dpi, user_scale);
+    let surface_top = edit_surface_top_logical(top_offset);
+    if point.y
+        < rect
+            .top
+            .saturating_add(top_offset_physical_px(surface_top, user_scale, dpi))
+    {
+        return EditHitZone::Transparent;
+    }
+    let button = quick_lock_button_rect(rect, dpi, user_scale, surface_top);
     if point.x >= button.left
         && point.x < button.right
         && point.y >= button.top
@@ -703,12 +739,14 @@ unsafe extern "system" fn overlay_proc(
                         screen_point(lparam),
                         window_dpi(hwnd),
                         state.user_scale,
+                        state.top_offset_logical,
                     ) {
-                        EditHitZone::QuickLockButton => HTCLIENT,
-                        EditHitZone::DragArea => HTCAPTION,
-                        EditHitZone::Border => HTBORDER,
+                        EditHitZone::QuickLockButton => HTCLIENT as LRESULT,
+                        EditHitZone::DragArea => HTCAPTION as LRESULT,
+                        EditHitZone::Transparent => HTTRANSPARENT as LRESULT,
+                        EditHitZone::Border => HTBORDER as LRESULT,
                     };
-                    return hit as LRESULT;
+                    return hit;
                 }
             }
             WM_SETCURSOR => {
@@ -733,6 +771,7 @@ unsafe extern "system" fn overlay_proc(
                         point,
                         window_dpi(hwnd),
                         state.user_scale,
+                        state.top_offset_logical,
                     );
                     update(|s| s.quick_lock = interaction);
                     if pressed {
@@ -769,7 +808,13 @@ unsafe extern "system" fn overlay_proc(
                     let mut interaction = state.quick_lock;
                     let should_lock = rect(hwnd).is_ok_and(|bounds| {
                         let point = client_to_screen(bounds, lparam);
-                        interaction.on_lbutton_up(bounds, point, window_dpi(hwnd), state.user_scale)
+                        interaction.on_lbutton_up(
+                            bounds,
+                            point,
+                            window_dpi(hwnd),
+                            state.user_scale,
+                            state.top_offset_logical,
+                        )
                     });
                     if !should_lock {
                         interaction.cancel();
@@ -1017,130 +1062,146 @@ mod tests {
         };
         // Button rect is [left+140, left+208) x [top+10, top+30) = [-360, -292) x [-190, -170).
         assert_eq!(
-            classify_edit_hit(rect, POINT { x: -360, y: -190 }, 96, 1.0),
+            classify_edit_hit(rect, POINT { x: -360, y: -190 }, 96, 1.0, 30.0),
             EditHitZone::QuickLockButton
         );
         assert_eq!(
-            classify_edit_hit(rect, POINT { x: -293, y: -171 }, 96, 1.0),
+            classify_edit_hit(rect, POINT { x: -293, y: -171 }, 96, 1.0, 30.0),
             EditHitZone::QuickLockButton
         );
         // Half-open upper bounds are excluded (belong to DragArea).
         assert_eq!(
-            classify_edit_hit(rect, POINT { x: -292, y: -190 }, 96, 1.0),
+            classify_edit_hit(rect, POINT { x: -292, y: -190 }, 96, 1.0, 30.0),
             EditHitZone::DragArea
         );
         assert_eq!(
-            classify_edit_hit(rect, POINT { x: -360, y: -170 }, 96, 1.0),
+            classify_edit_hit(rect, POINT { x: -360, y: -170 }, 96, 1.0, 30.0),
             EditHitZone::DragArea
         );
         // One pixel before left/top of button is DragArea.
         assert_eq!(
-            classify_edit_hit(rect, POINT { x: -361, y: -190 }, 96, 1.0),
+            classify_edit_hit(rect, POINT { x: -361, y: -190 }, 96, 1.0, 30.0),
             EditHitZone::DragArea
         );
         assert_eq!(
-            classify_edit_hit(rect, POINT { x: -360, y: -191 }, 96, 1.0),
+            classify_edit_hit(rect, POINT { x: -360, y: -191 }, 96, 1.0, 30.0),
             EditHitZone::DragArea
         );
         // Outside window rect is Border.
         assert_eq!(
-            classify_edit_hit(rect, POINT { x: -284, y: -180 }, 96, 1.0),
+            classify_edit_hit(rect, POINT { x: -284, y: -180 }, 96, 1.0, 30.0),
             EditHitZone::Border
         );
         assert_eq!(
-            classify_edit_hit(rect, POINT { x: -400, y: -100 }, 96, 1.0),
+            classify_edit_hit(rect, POINT { x: -400, y: -100 }, 96, 1.0, 30.0),
             EditHitZone::DragArea
         );
 
-        // The above-feed slot increases height below the fixed header.
+        // The shared slot adds only 46px above the framed edit surface.
         let rect_with_slot = RECT {
-            bottom: rect.bottom + 76,
+            bottom: rect.bottom + 46,
             ..rect
         };
-        assert_eq!(
-            classify_edit_hit(rect_with_slot, POINT { x: -360, y: -190 }, 96, 1.0),
-            EditHitZone::QuickLockButton
-        );
-        assert_eq!(
-            classify_edit_hit(rect_with_slot, POINT { x: -360, y: -114 }, 96, 1.0),
-            EditHitZone::DragArea
-        );
+        for (y, expected) in [
+            (-190, EditHitZone::Transparent),
+            (-155, EditHitZone::Transparent),
+            (-154, EditHitZone::DragArea),
+            (-145, EditHitZone::DragArea),
+            (-144, EditHitZone::QuickLockButton),
+            (-125, EditHitZone::QuickLockButton),
+            (-124, EditHitZone::DragArea),
+            (-116, EditHitZone::DragArea),
+        ] {
+            assert_eq!(
+                classify_edit_hit(rect_with_slot, POINT { x: -360, y }, 96, 1.0, 76.0),
+                expected,
+                "y={y}"
+            );
+        }
+        let button = POINT { x: -340, y: -134 };
+        let mut interaction = QuickLockInteraction::default();
+        assert!(interaction.on_lbutton_down(rect_with_slot, button, 96, 1.0, 76.0));
+        assert!(interaction.on_lbutton_up(rect_with_slot, button, 96, 1.0, 76.0));
     }
 
     #[test]
     fn edit_hit_scales_accurately_across_dpi_and_user_scale_with_half_open_bounds() {
         for dpi in [96u32, 120, 144, 192] {
             for user_scale in [0.75f64, 1.0, 1.5] {
-                let factor = user_scale * f64::from(dpi) / f64::from(BASE_DPI);
-                let origin_x = -800;
-                let origin_y = -300;
-                let width = (216.0 * factor).round() as i32;
-                let height = (188.0 * factor).round() as i32;
-                let rect = RECT {
-                    left: origin_x,
-                    top: origin_y,
-                    right: origin_x + width,
-                    bottom: origin_y + height,
-                };
-                let expected_left = origin_x + (140.0 * factor).round() as i32;
-                let expected_right = origin_x + (208.0 * factor).round() as i32;
-                let expected_top = origin_y + (10.0 * factor).round() as i32;
-                let expected_bottom = origin_y + (30.0 * factor).round() as i32;
+                for (top_offset, surface_top) in [(30.0, 0.0), (76.0, 46.0)] {
+                    let factor = user_scale * f64::from(dpi) / f64::from(BASE_DPI);
+                    let origin_x = -800;
+                    let origin_y = -300;
+                    let width = (216.0 * factor).round() as i32;
+                    let height = ((188.0 + surface_top) * factor).round() as i32;
+                    let rect = RECT {
+                        left: origin_x,
+                        top: origin_y,
+                        right: origin_x + width,
+                        bottom: origin_y + height,
+                    };
+                    let expected_left = origin_x + (140.0 * factor).round() as i32;
+                    let expected_right = origin_x + (208.0 * factor).round() as i32;
+                    let expected_top = origin_y + ((10.0 + surface_top) * factor).round() as i32;
+                    let expected_bottom = origin_y + ((30.0 + surface_top) * factor).round() as i32;
 
-                // Inclusive lower corner and inner max pixel hit the quick-lock button.
-                assert_eq!(
-                    classify_edit_hit(
-                        rect,
+                    // Inclusive lower corner and inner max pixel hit the quick-lock button.
+                    assert_eq!(
+                        classify_edit_hit(
+                            rect,
+                            POINT {
+                                x: expected_left,
+                                y: expected_top
+                            },
+                            dpi,
+                            user_scale,
+                            top_offset
+                        ),
+                        EditHitZone::QuickLockButton,
+                        "dpi={dpi}, scale={user_scale}"
+                    );
+                    assert_eq!(
+                        classify_edit_hit(
+                            rect,
+                            POINT {
+                                x: expected_right - 1,
+                                y: expected_bottom - 1
+                            },
+                            dpi,
+                            user_scale,
+                            top_offset
+                        ),
+                        EditHitZone::QuickLockButton,
+                        "dpi={dpi}, scale={user_scale}"
+                    );
+
+                    // Exclusive upper bounds and just-before lower bounds fall into DragArea.
+                    for miss in [
+                        POINT {
+                            x: expected_left - 1,
+                            y: expected_top,
+                        },
                         POINT {
                             x: expected_left,
-                            y: expected_top
+                            y: expected_top - 1,
                         },
-                        dpi,
-                        user_scale
-                    ),
-                    EditHitZone::QuickLockButton,
-                    "dpi={dpi}, scale={user_scale}"
-                );
-                assert_eq!(
-                    classify_edit_hit(
-                        rect,
                         POINT {
-                            x: expected_right - 1,
-                            y: expected_bottom - 1
+                            x: expected_right,
+                            y: expected_top,
                         },
-                        dpi,
-                        user_scale
-                    ),
-                    EditHitZone::QuickLockButton,
-                    "dpi={dpi}, scale={user_scale}"
-                );
-
-                // Exclusive upper bounds and just-before lower bounds fall into DragArea.
-                for miss in [
-                    POINT {
-                        x: expected_left - 1,
-                        y: expected_top,
-                    },
-                    POINT {
-                        x: expected_left,
-                        y: expected_top - 1,
-                    },
-                    POINT {
-                        x: expected_right,
-                        y: expected_top,
-                    },
-                    POINT {
-                        x: expected_left,
-                        y: expected_bottom,
-                    },
-                ] {
-                    assert_eq!(
-                        classify_edit_hit(rect, miss, dpi, user_scale),
-                        EditHitZone::DragArea,
-                        "dpi={dpi}, scale={user_scale}, point=({}, {})",
-                        miss.x,
-                        miss.y
-                    );
+                        POINT {
+                            x: expected_left,
+                            y: expected_bottom,
+                        },
+                    ] {
+                        assert_eq!(
+                            classify_edit_hit(rect, miss, dpi, user_scale, top_offset),
+                            EditHitZone::DragArea,
+                            "dpi={dpi}, scale={user_scale}, point=({}, {})",
+                            miss.x,
+                            miss.y
+                        );
+                    }
                 }
             }
         }
@@ -1160,28 +1221,28 @@ mod tests {
 
         // Press inside + release inside -> triggers quick lock.
         let mut interaction = QuickLockInteraction::default();
-        assert!(interaction.on_lbutton_down(rect, inside_btn, 96, 1.0));
-        assert!(interaction.on_lbutton_up(rect, inside_btn, 96, 1.0));
+        assert!(interaction.on_lbutton_down(rect, inside_btn, 96, 1.0, 30.0));
+        assert!(interaction.on_lbutton_up(rect, inside_btn, 96, 1.0, 30.0));
         assert!(!interaction.pressed);
 
         // Press inside + move to drag area + release -> does NOT trigger quick lock.
-        assert!(interaction.on_lbutton_down(rect, inside_btn, 96, 1.0));
-        assert!(!interaction.on_lbutton_up(rect, on_drag_area, 96, 1.0));
+        assert!(interaction.on_lbutton_down(rect, inside_btn, 96, 1.0, 30.0));
+        assert!(!interaction.on_lbutton_up(rect, on_drag_area, 96, 1.0, 30.0));
         assert!(!interaction.pressed);
 
         // Press inside + move outside window + release -> does NOT trigger quick lock.
-        assert!(interaction.on_lbutton_down(rect, inside_btn, 96, 1.0));
-        assert!(!interaction.on_lbutton_up(rect, outside_window, 96, 1.0));
+        assert!(interaction.on_lbutton_down(rect, inside_btn, 96, 1.0, 30.0));
+        assert!(!interaction.on_lbutton_up(rect, outside_window, 96, 1.0, 30.0));
         assert!(!interaction.pressed);
 
         // Press outside button + release inside button -> does NOT trigger quick lock.
-        assert!(!interaction.on_lbutton_down(rect, on_drag_area, 96, 1.0));
-        assert!(!interaction.on_lbutton_up(rect, inside_btn, 96, 1.0));
+        assert!(!interaction.on_lbutton_down(rect, on_drag_area, 96, 1.0, 30.0));
+        assert!(!interaction.on_lbutton_up(rect, inside_btn, 96, 1.0, 30.0));
 
         // Cancel clears pending pressed state.
-        assert!(interaction.on_lbutton_down(rect, inside_btn, 96, 1.0));
+        assert!(interaction.on_lbutton_down(rect, inside_btn, 96, 1.0, 30.0));
         interaction.cancel();
-        assert!(!interaction.on_lbutton_up(rect, inside_btn, 96, 1.0));
+        assert!(!interaction.on_lbutton_up(rect, inside_btn, 96, 1.0, 30.0));
     }
 
     #[test]

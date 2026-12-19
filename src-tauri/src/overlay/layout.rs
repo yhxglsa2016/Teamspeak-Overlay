@@ -27,7 +27,7 @@ pub struct LogicalRect {
     pub height: f64,
 }
 
-/// Deterministic edit-mode quick-lock button rectangle relative to the overlay window top-left
+/// Edit-mode quick-lock button rectangle relative to the framed edit surface
 /// in unscaled logical DIPs (shared 1:1 with `src/windows/overlays/voice/voiceOverlayLayout.ts`).
 pub const EDIT_QUICK_LOCK_BUTTON_LOGICAL_RECT: LogicalRect = LogicalRect {
     x: EDIT_SURFACE_PADDING_LOGICAL + EDIT_HEADER_WIDTH_LOGICAL - EDIT_BUTTON_WIDTH_LOGICAL,
@@ -36,6 +36,11 @@ pub const EDIT_QUICK_LOCK_BUTTON_LOGICAL_RECT: LogicalRect = LogicalRect {
     width: EDIT_BUTTON_WIDTH_LOGICAL,
     height: EDIT_BUTTON_HEIGHT_LOGICAL,
 };
+
+/// Offset of the framed edit surface within the HWND, before scale and DPI conversion.
+pub fn edit_surface_top_logical(top_offset_logical: f64) -> f64 {
+    (top_offset_logical - EDIT_HEADER_TOTAL_HEIGHT_LOGICAL).max(0.0)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MonitorRect {

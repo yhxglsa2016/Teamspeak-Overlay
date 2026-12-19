@@ -7,6 +7,7 @@ import {
   EDIT_HEADER_HEIGHT_PX,
   EDIT_HEADER_TOTAL_HEIGHT_PX,
   EDIT_QUICK_LOCK_BUTTON_RECT,
+  EDIT_SURFACE_PADDING_PX,
   EDIT_WINDOW_MIN_LOGICAL_WIDTH_PX,
   computeVoiceTopOffsetLogical,
   measureUnscaledContentSize,
@@ -27,10 +28,25 @@ describe("voiceOverlayLayout", () => {
     });
   });
 
-  it("在两种显示方向下都预留固定控制栏，向上展开另预留 76px", () => {
-    expect(computeVoiceTopOffsetLogical({ activityFeedEnabled: true, feedDirection: "above" })).toBe(106);
+  it("向上展开共用 76px，向下展开或关闭时只保留 30px", () => {
+    expect(computeVoiceTopOffsetLogical({ activityFeedEnabled: true, feedDirection: "above" })).toBe(76);
     expect(computeVoiceTopOffsetLogical({ activityFeedEnabled: true, feedDirection: "below" })).toBe(30);
     expect(computeVoiceTopOffsetLogical({ activityFeedEnabled: false, feedDirection: "above" })).toBe(30);
+  });
+
+  it("顶部共用槽位时按钮下移 46px，顶栏与成员间距仍为 6px", () => {
+    const topOffset = computeVoiceTopOffsetLogical({
+      activityFeedEnabled: true,
+      feedDirection: "above",
+    });
+    const frameTop = topOffset - EDIT_HEADER_TOTAL_HEIGHT_PX;
+    const headerTop = frameTop + EDIT_SURFACE_PADDING_PX;
+    const firstMemberTop = topOffset + EDIT_SURFACE_PADDING_PX;
+
+    expect(frameTop).toBe(46);
+    expect(frameTop + EDIT_QUICK_LOCK_BUTTON_RECT.y).toBe(56);
+    expect(firstMemberTop - (headerTop + EDIT_HEADER_HEIGHT_PX)).toBe(6);
+    expect(EDIT_SURFACE_PADDING_PX + ABOVE_ACTIVITY_SLOT_HEIGHT_PX).toBe(firstMemberTop);
   });
 
   it("测量内容尺寸时按缩放反算并向上取整，防止亚像素高度触发 WebView 滚动条", () => {

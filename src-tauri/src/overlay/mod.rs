@@ -273,7 +273,12 @@ impl OverlayManager {
             EDIT_HEADER_TOTAL_HEIGHT_LOGICAL,
             &monitors,
         );
-        windows::apply_layout_bounds(base_logical, voice_config.scale, resolved.physical_rect)?;
+        windows::apply_layout_bounds(
+            base_logical,
+            voice_config.scale,
+            EDIT_HEADER_TOTAL_HEIGHT_LOGICAL,
+            resolved.physical_rect,
+        )?;
 
         let position_adjusted = {
             let mut guard = self.lock()?;
@@ -408,7 +413,12 @@ impl OverlayManager {
                     None => resolve_placement(&saved, base_logical, next_voice.scale, &monitors),
                 }
             };
-            windows::apply_layout_bounds(base_logical, next_voice.scale, resolved.physical_rect)?;
+            windows::apply_layout_bounds(
+                base_logical,
+                next_voice.scale,
+                top_offset,
+                resolved.physical_rect,
+            )?;
             let position_adjusted = {
                 let mut guard = self.lock()?;
                 guard.apply_placement(&resolved)
@@ -470,7 +480,7 @@ impl OverlayManager {
             base_resolved
         };
 
-        windows::apply_layout_bounds(base_logical, scale, resolved.physical_rect)?;
+        windows::apply_layout_bounds(base_logical, scale, top_offset, resolved.physical_rect)?;
         self.persist_position(VoiceOverlayPosition {
             x: resolved.logical_x,
             y: resolved.logical_y,
@@ -665,6 +675,7 @@ impl OverlayManager {
             if let Err(error) = windows::apply_layout_bounds(
                 base_logical,
                 voice_config.scale,
+                top_offset,
                 resolved.physical_rect,
             ) {
                 tracing::warn!(%error, "显示器拓扑变化后恢复悬浮窗位置失败");
@@ -820,7 +831,7 @@ impl OverlayManager {
                 None => resolve_placement(&saved, next_size, scale, &monitors),
             }
         };
-        windows::apply_layout_bounds(next_size, scale, resolved.physical_rect)?;
+        windows::apply_layout_bounds(next_size, scale, top_offset_logical, resolved.physical_rect)?;
         let position_adjusted = {
             let mut guard = self.lock()?;
             guard.apply_placement(&resolved)

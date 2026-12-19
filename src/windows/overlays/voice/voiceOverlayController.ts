@@ -24,7 +24,7 @@ import {
   type SeatAllocatorPreviousState,
 } from "./seatAllocator";
 import { requiredActivityHeightPx } from "./activityFeedView";
-import { EDIT_HEADER_TOTAL_HEIGHT_PX, EDIT_SURFACE_PADDING_PX } from "./voiceOverlayLayout";
+import { EDIT_SURFACE_PADDING_PX } from "./voiceOverlayLayout";
 import {
   initialVoiceState,
   subscribeVoice,
@@ -405,10 +405,9 @@ export class VoiceOverlayController {
       requiredActivityHeightPx(MAX_ACTIVITY_ITEMS) * scale;
     const scaledMemberHeight =
       requiredMemberHeightPx(slotCount, hasOverflow) * scale;
-    const editHeaderReservePx = (EDIT_HEADER_TOTAL_HEIGHT_PX + EDIT_SURFACE_PADDING_PX) * scale;
     const availableTopPx = Math.max(
       0,
-      this.settings.logicalY - editHeaderReservePx,
+      this.settings.logicalY - EDIT_SURFACE_PADDING_PX * scale,
     );
     const availableBottomPx = Math.max(
       0,

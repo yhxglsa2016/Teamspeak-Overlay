@@ -41,16 +41,14 @@ export const EDIT_QUICK_LOCK_BUTTON_RECT: LogicalRect = {
   height: EDIT_BUTTON_HEIGHT_PX,
 };
 
-/** 成员上方始终预留控制栏，向上展开时另外预留 76px 动态条槽位。 */
+/** 两态共用顶部空间。向上动态条与编辑栏占用同一个 76px 槽位。 */
 export function computeVoiceTopOffsetLogical(params: {
   readonly activityFeedEnabled: boolean;
   readonly feedDirection: ActivityFeedDirection;
 }): number {
-  const aboveSlotOffset =
-    params.activityFeedEnabled && params.feedDirection === "above"
-      ? ABOVE_ACTIVITY_SLOT_HEIGHT_PX
-      : 0;
-  return EDIT_HEADER_TOTAL_HEIGHT_PX + aboveSlotOffset;
+  return params.activityFeedEnabled && params.feedDirection === "above"
+    ? ABOVE_ACTIVITY_SLOT_HEIGHT_PX
+    : EDIT_HEADER_TOTAL_HEIGHT_PX;
 }
 
 /**
