@@ -14,6 +14,25 @@ import {
 } from "./voiceOverlayLayout";
 
 describe("voiceOverlayLayout", () => {
+  it.each([
+    [96, 140, 208, 46, 56, 76],
+    [120, 175, 260, 58, 70, 95],
+    [144, 210, 312, 69, 84, 114],
+    [192, 280, 416, 92, 112, 152],
+  ])("负坐标下与 Win32 编辑框和按钮的物理边界一致（DPI %i）", (dpi, left, right, frame, top, bottom) => {
+    const frameTop = computeVoiceTopOffsetLogical({
+      activityFeedEnabled: true,
+      feedDirection: "above",
+    }) - EDIT_HEADER_TOTAL_HEIGHT_PX;
+    const button = EDIT_QUICK_LOCK_BUTTON_RECT;
+    const x = (value: number) => -800 + Math.round(value * dpi / 96);
+    const y = (value: number) => -300 + Math.round(value * dpi / 96);
+    expect(y(frameTop)).toBe(-300 + frame);
+    expect([
+      x(button.x), x(button.x + button.width),
+      y(frameTop + button.y), y(frameTop + button.y + button.height),
+    ]).toEqual([-800 + left, -800 + right, -300 + top, -300 + bottom]);
+  });
   it("与 Rust 侧共享一致的编辑态几何常量、固定动态条槽位高度与快捷锁定按钮矩形", () => {
     expect(EDIT_HEADER_HEIGHT_PX).toBe(24);
     expect(EDIT_HEADER_GAP_PX).toBe(6);

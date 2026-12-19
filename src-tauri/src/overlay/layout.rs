@@ -10,7 +10,6 @@ pub const EDIT_HEADER_HEIGHT_LOGICAL: f64 = 24.0;
 pub const EDIT_HEADER_GAP_LOGICAL: f64 = 6.0;
 pub const EDIT_HEADER_TOTAL_HEIGHT_LOGICAL: f64 =
     EDIT_HEADER_HEIGHT_LOGICAL + EDIT_HEADER_GAP_LOGICAL;
-#[cfg(test)]
 pub const ABOVE_ACTIVITY_SLOT_HEIGHT_LOGICAL: f64 = 76.0;
 pub const EDIT_BUTTON_WIDTH_LOGICAL: f64 = 68.0;
 pub const EDIT_BUTTON_HEIGHT_LOGICAL: f64 = 20.0;
@@ -18,6 +17,162 @@ pub const EDIT_WINDOW_MIN_LOGICAL_WIDTH: f64 =
     EDIT_HEADER_WIDTH_LOGICAL + EDIT_SURFACE_PADDING_LOGICAL * 2.0;
 pub const DEFAULT_VOICE_LOGICAL_WIDTH: f64 = EDIT_WINDOW_MIN_LOGICAL_WIDTH;
 pub const DEFAULT_VOICE_LOGICAL_HEIGHT: f64 = 188.0;
+pub const MAX_MULTI_OVERLAY_HEIGHT: f64 = 900.0;
+pub const MIN_MULTI_OVERLAY_SIZE: LogicalSize = LogicalSize {
+    width: EDIT_WINDOW_MIN_LOGICAL_WIDTH,
+    height: 2.0 * EDIT_SURFACE_PADDING_LOGICAL
+        + EDIT_HEADER_TOTAL_HEIGHT_LOGICAL
+        + 18.0
+        + 2.0
+        + 26.0,
+};
+
+/// The monitor and anchor used by both budget layers. The saved position can
+/// still name a disconnected display while this runtime target is on primary.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultiLayoutTarget {
+    pub monitor: MonitorInfo,
+    pub logical_x: i32,
+    pub logical_y: i32,
+    pub scale: f64,
+    pub fell_back_to_primary: bool,
+}
+
+impl MultiLayoutTarget {
+    pub fn anchor_top_physical(&self) -> i32 {
+        logical_to_physical(f64::from(self.logical_y), self.monitor.effective_dpi())
+    }
+
+    /// Full client rectangle or no placement. The old layout can be clamped
+    /// on the same screen while the frontend recomputes the budget.
+    pub fn place(&self, size: LogicalSize, top_offset: f64) -> Option<PhysicalRect> {
+        let work = self.monitor.work_area;
+        let dpi = self.monitor.effective_dpi();
+        let (width, height) = physical_size_for(size, self.scale, dpi);
+        if size.height > MAX_MULTI_OVERLAY_HEIGHT || width > work.width() || height > work.height()
+        {
+            return None;
+        }
+        let anchor_x = logical_to_physical(f64::from(self.logical_x), dpi);
+        let offset = top_offset_physical_px(top_offset, self.scale, dpi);
+        Some(PhysicalRect {
+            x: work.left + anchor_x.clamp(0, work.width() - width),
+            y: work.top
+                + self
+                    .anchor_top_physical()
+                    .saturating_sub(offset)
+                    .clamp(0, work.height() - height),
+            width,
+            height,
+        })
+    }
+}
+
+pub fn resolve_multi_drag_position(
+    rect: PhysicalRect,
+    size: LogicalSize,
+    scale: f64,
+    top_offset: f64,
+    monitors: &[MonitorInfo],
+) -> Option<VoiceOverlayPosition> {
+    let monitor = owner_monitor_for_rect(rect, monitors)?;
+    let dpi = monitor.effective_dpi();
+    let work = monitor.work_area;
+    let (min_width, min_height) = physical_size_for(MIN_MULTI_OVERLAY_SIZE, scale, dpi);
+    if min_width > work.width() || min_height > work.height() {
+        return None;
+    }
+    let (width, height) = physical_size_for(size, scale, dpi);
+    let offset = top_offset_physical_px(top_offset, scale, dpi);
+    let x = rect.x.clamp(
+        work.left,
+        work.right
+            - if width <= work.width() {
+                width
+            } else {
+                min_width
+            },
+    );
+    let y = rect.y.clamp(
+        work.top,
+        work.bottom
+            - if height <= work.height() {
+                height
+            } else {
+                min_height
+            },
+    );
+    Some(VoiceOverlayPosition {
+        x: physical_to_logical(x - work.left, dpi),
+        y: physical_to_logical(y.saturating_add(offset).min(work.bottom) - work.top, dpi),
+        monitor_id: Some(monitor.id.clone()),
+    })
+}
+
+pub fn resolve_multi_layout_target(
+    saved: &VoiceOverlayPosition,
+    scale: f64,
+    monitors: &[MonitorInfo],
+) -> Option<MultiLayoutTarget> {
+    let primary = primary_monitor(monitors)?;
+    let (monitor, x, y) = if let Some(id) = saved.monitor_id.as_deref() {
+        monitors
+            .iter()
+            .find(|monitor| monitor.id == id)
+            .map_or((None, saved.x, saved.y), |monitor| {
+                (Some(monitor), saved.x, saved.y)
+            })
+    } else {
+        // Legacy coordinates without a monitor ID are relative to primary,
+        // including negative coordinates that identify another work area.
+        let x = primary.work_area.left.saturating_add(logical_to_physical(
+            f64::from(saved.x),
+            primary.effective_dpi(),
+        ));
+        let y = primary.work_area.top.saturating_add(logical_to_physical(
+            f64::from(saved.y),
+            primary.effective_dpi(),
+        ));
+        let monitor = owner_monitor_for_rect(
+            PhysicalRect {
+                x,
+                y,
+                width: 1,
+                height: 1,
+            },
+            monitors,
+        );
+        monitor.map_or((None, saved.x, saved.y), |monitor| {
+            let dpi = monitor.effective_dpi();
+            (
+                Some(monitor),
+                physical_to_logical(x - monitor.work_area.left, dpi),
+                physical_to_logical(y - monitor.work_area.top, dpi),
+            )
+        })
+    };
+    let fit = |monitor: &MonitorInfo, x, y, fell_back_to_primary| {
+        let target = MultiLayoutTarget {
+            monitor: monitor.clone(),
+            logical_x: x,
+            logical_y: y,
+            scale,
+            fell_back_to_primary,
+        };
+        target.place(MIN_MULTI_OVERLAY_SIZE, EDIT_HEADER_TOTAL_HEIGHT_LOGICAL)?;
+        Some(target)
+    };
+    monitor
+        .and_then(|monitor| fit(monitor, x, y, false))
+        .or_else(|| {
+            fit(
+                primary,
+                SAFE_FALLBACK_LOGICAL_X,
+                SAFE_FALLBACK_LOGICAL_Y,
+                true,
+            )
+        })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LogicalRect {

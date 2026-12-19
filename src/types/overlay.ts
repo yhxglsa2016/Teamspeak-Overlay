@@ -38,6 +38,7 @@ export interface VoiceOverlayRuntimeState {
   height: number;
   dpi: number;
   workAreaLogicalHeight: number;
+  multiLayoutGeometry?: MultiLayoutGeometry | null;
   fellBackToPrimary: boolean;
   bgOpacity: number;
   scale: number;
@@ -58,6 +59,15 @@ export interface VoiceOverlayRuntimeState {
   appWindow: boolean;
   noActivate: boolean;
   topmost: boolean;
+}
+
+export interface MultiLayoutGeometry {
+  generation: number;
+  dpi: number;
+  workAreaLogicalWidth: number;
+  workAreaLogicalHeight: number;
+  anchorTopLogical: number;
+  anchorBottomLogical: number;
 }
 
 export interface OverlayStateSnapshot {

@@ -1,4 +1,5 @@
 import type { OverlayAlign } from "../../../types/config";
+import type { MultiLayoutGeometry } from "../../../types/overlay";
 import type {
   ConnectionKey,
   DataSourceKind,
@@ -70,6 +71,7 @@ export interface VoiceOverlaySettings {
   hasValidData: boolean;
   logicalY: number;
   workAreaLogicalHeight: number;
+  multiLayoutGeometry?: MultiLayoutGeometry;
   maxVisibleUsers: number;
   activityFeedEnabled: boolean;
   activityFeedDurationSec: number;
@@ -137,6 +139,7 @@ export interface VoiceOverlayViewState {
   nextTimerAtMs: number | null;
   /** v1.1 多服同屏是否启用 */
   multiServer: boolean;
+  layoutGeneration?: number;
   /** 多服分组视图（单服模式为空数组，沿用既有渲染路径） */
   groups: readonly VoiceGroupViewState[];
   /** 额外服务器摘要角标数量（0 表示不显示） */
@@ -325,7 +328,9 @@ export class VoiceOverlayController {
         patch.maxVisibleUsers ?? previous.maxVisibleUsers,
       ),
     };
-    const changed = SETTINGS_KEYS.some((key) => previous[key] !== next[key]);
+    const geometryChanged =
+      previous.multiLayoutGeometry?.generation !== next.multiLayoutGeometry?.generation;
+    const changed = geometryChanged || SETTINGS_KEYS.some((key) => previous[key] !== next[key]);
     if (!changed) return;
     this.settings = next;
 
@@ -335,6 +340,10 @@ export class VoiceOverlayController {
       this.paused = true;
       this.clearTimer();
       if (this.isMultiActive()) {
+        if (next.multiLayoutGeometry && geometryChanged) {
+          this.recomputeMultiAndPublish();
+          return;
+        }
         this.syncMultiFeedOnly(nowMs);
       } else {
         this.syncActivityFeedOnly(nowMs);
@@ -408,7 +417,7 @@ export class VoiceOverlayController {
           serverName: entry.snapshot.serverName,
         })),
       );
-      if (this.paused) {
+      if (this.paused && !this.settings.multiLayoutGeometry) {
         this.syncMultiFeedOnly(this.nowFn());
       } else {
         this.recomputeAndPublish();
@@ -574,6 +583,7 @@ export class VoiceOverlayController {
       this.settings.logicalY,
       this.settings.workAreaLogicalHeight,
       this.settings.scale,
+      this.settings.multiLayoutGeometry?.generation,
     ].join("|");
     const prioritySignature = collection.layout.heightPriorityKeys
       .map(connectionKeyId)
@@ -626,6 +636,7 @@ export class VoiceOverlayController {
         logicalY: this.settings.logicalY,
         workAreaLogicalHeight: this.settings.workAreaLogicalHeight,
         scale: this.settings.scale,
+        target: this.settings.multiLayoutGeometry,
       },
       frozenCapacities,
     });
@@ -855,7 +866,7 @@ export class VoiceOverlayController {
 
     const view: VoiceOverlayViewState = {
       nowMs,
-      paused: false,
+      paused: this.paused,
       ready: legacySnapshot?.syncState === "ready",
       sessionId: legacySnapshot?.sessionId ?? null,
       source: legacySnapshot?.source ?? null,
@@ -870,6 +881,7 @@ export class VoiceOverlayController {
       nextActivityExpiryAtMs,
       nextTimerAtMs,
       multiServer: true,
+      layoutGeneration: this.settings.multiLayoutGeometry?.generation,
       groups: groupViews,
       overflowServerCount: result.overflowSummaryCount,
       showActivityFeed: result.showActivityFeed,

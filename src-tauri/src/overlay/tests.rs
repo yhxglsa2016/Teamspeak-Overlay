@@ -13,13 +13,14 @@ use super::{
         capture_position, edit_surface_top_logical, ensure_rect_within_monitors,
         is_rect_fully_visible, logical_to_physical, physical_size_for, physical_to_logical,
         recompute_for_dpi_change, resolve_anchored_placement, resolve_drag_committed_placement,
-        resolve_placement, should_overlay_be_visible, top_offset_physical_px, LogicalSize,
-        MonitorInfo, MonitorRect, PhysicalRect, ABOVE_ACTIVITY_SLOT_HEIGHT_LOGICAL,
-        EDIT_HEADER_TOTAL_HEIGHT_LOGICAL, EDIT_WINDOW_MIN_LOGICAL_WIDTH, SAFE_FALLBACK_LOGICAL_X,
+        resolve_multi_drag_position, resolve_multi_layout_target, resolve_placement,
+        should_overlay_be_visible, top_offset_physical_px, LogicalSize, MonitorInfo, MonitorRect,
+        PhysicalRect, ABOVE_ACTIVITY_SLOT_HEIGHT_LOGICAL, EDIT_HEADER_TOTAL_HEIGHT_LOGICAL,
+        EDIT_WINDOW_MIN_LOGICAL_WIDTH, MIN_MULTI_OVERLAY_SIZE, SAFE_FALLBACK_LOGICAL_X,
         SAFE_FALLBACK_LOGICAL_Y,
     },
     registry::{OverlayId, OverlayRegistry, OVERLAY_LYRICS},
-    LockTransitionOps, ManagerState,
+    LockTransitionOps, ManagerState, MultiLayoutGeometry,
 };
 use crate::window_auth::OVERLAY_VOICE;
 
@@ -700,4 +701,230 @@ fn drag_commit_in_edit_mode_saves_member_anchor_without_bottom_edge_jump() {
     );
     assert_eq!(top_clamped.physical_rect.y, 0);
     assert_eq!(top_clamped.logical_y, 30);
+}
+
+#[test]
+fn legacy_anchor_and_direction_switch_match_gd_reference_coordinates(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut monitors = dual_mixed_dpi_monitors();
+    monitors[1].work_area.top = -900;
+    let directory = std::env::temp_dir().join(format!(
+        "ts-overlay-gd-migration-{}-{}",
+        std::process::id(),
+        ANCHOR_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+    ));
+    std::fs::create_dir_all(&directory)?;
+    let result = (|| {
+        for (index, scale, tops, visual_y) in
+            [(0, 1.0, [104, 150], 188), (1, 1.25, [-773, -686], -615)]
+        {
+            let saved = VoiceOverlayPosition {
+                x: 120,
+                y: 180,
+                monitor_id: Some(monitors[index].id.clone()),
+            };
+            let mut legacy = serde_json::to_value(AppConfig::default())?;
+            legacy["schemaVersion"] = 1.into();
+            let voice = legacy["overlays"]["voice"].as_object_mut().unwrap();
+            voice.remove("multiServer");
+            voice.insert("x".into(), saved.x.into());
+            voice.insert("y".into(), saved.y.into());
+            voice.insert("monitorId".into(), serde_json::to_value(&saved.monitor_id)?);
+            voice.insert("scale".into(), scale.into());
+            std::fs::write(directory.join("config.json"), serde_json::to_vec(&legacy)?)?;
+            let migrated = ConfigStore::open_in(&directory)?.get()?;
+            assert_eq!(migrated.schema_version, 2);
+            let voice = migrated.overlays.voice;
+            assert!(!voice.multi_server.enabled);
+            let migrated_position = VoiceOverlayPosition {
+                x: voice.x,
+                y: voice.y,
+                monitor_id: voice.monitor_id,
+            };
+            assert_eq!(
+                (migrated_position.x, migrated_position.y),
+                (saved.x, saved.y)
+            );
+            let target =
+                resolve_multi_layout_target(&migrated_position, voice.scale, &monitors).unwrap();
+            for (offset, expected_top) in [76.0, 30.0].into_iter().zip(tops) {
+                let single = resolve_anchored_placement(
+                    &saved,
+                    LogicalSize::default(),
+                    scale,
+                    offset,
+                    &monitors,
+                );
+                let multi = target.place(LogicalSize::default(), offset).unwrap();
+                assert_eq!(single.physical_rect, multi);
+                assert_eq!(multi.y, expected_top);
+                let css_anchor_px = top_offset_physical_px(offset + 8.0, scale, target.monitor.dpi);
+                assert_eq!(multi.y + css_anchor_px, visual_y);
+            }
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(directory);
+    result
+}
+
+#[test]
+fn multiserver_drag_round_trip_and_dpi_transitions_keep_the_saved_anchor() {
+    let mut monitors = dual_mixed_dpi_monitors();
+    monitors[1].work_area.top = -900;
+    let size = LogicalSize::default();
+    for (dpi, up_y, down_y) in [(120, -794, -722), (144, -773, -686), (192, -730, -615)] {
+        monitors[1].dpi = dpi;
+        let saved = VoiceOverlayPosition {
+            x: 120,
+            y: 180,
+            monitor_id: Some(monitors[1].id.clone()),
+        };
+        let scale = 1.25;
+        let target = resolve_multi_layout_target(&saved, scale, &monitors).unwrap();
+        let above = target.place(size, 76.0).unwrap();
+        assert_eq!(above.y, up_y);
+        assert_eq!(target.place(size, 30.0).unwrap().y, down_y);
+        let dx = logical_to_physical(16.0, dpi);
+        // A 32-DIP drag maps to whole pixels at every DPI. The 150% GD fixture uses 30 DIPs.
+        let dy_logical = if dpi == 144 { 30 } else { 32 };
+        let dy = logical_to_physical(f64::from(dy_logical), dpi);
+        let dragged = PhysicalRect {
+            x: above.x + dx,
+            y: above.y + dy,
+            ..above
+        };
+        let committed = resolve_multi_drag_position(dragged, size, scale, 76.0, &monitors).unwrap();
+        assert_eq!(committed.monitor_id, saved.monitor_id);
+        assert_eq!((committed.x, committed.y), (136, 180 + dy_logical));
+        let restored = resolve_multi_layout_target(&committed, scale, &monitors).unwrap();
+        assert_eq!(restored.place(size, 76.0), Some(dragged));
+        assert_eq!(restored.place(size, 30.0).unwrap().y, down_y + dy);
+        if dpi == 144 {
+            assert_eq!((dragged.y, down_y + dy), (-728, -641));
+        }
+
+        let primary_drop = recompute_for_dpi_change(100, 100, size, scale, 96);
+        let primary_position =
+            resolve_multi_drag_position(primary_drop, size, scale, 76.0, &monitors).unwrap();
+        let primary = resolve_multi_layout_target(&primary_position, scale, &monitors).unwrap();
+        assert_eq!(primary.monitor.id, monitors[0].id);
+        assert_eq!(primary.place(size, 76.0), Some(primary_drop));
+
+        let edge_drag = PhysicalRect {
+            x: above.x,
+            y: -902,
+            ..above
+        };
+        let clamped = resolve_multi_drag_position(edge_drag, size, scale, 76.0, &monitors).unwrap();
+        let target = resolve_multi_layout_target(&clamped, scale, &monitors).unwrap();
+        assert!(target.place(size, 76.0).unwrap().y.abs_diff(-900) <= 1);
+    }
+}
+
+#[test]
+fn oversized_growth_and_work_area_shrink_keep_the_secondary_target_until_minimum_cannot_fit() {
+    let mut monitors = dual_mixed_dpi_monitors();
+    monitors[1].work_area.bottom = 550;
+    let saved = VoiceOverlayPosition {
+        x: 120,
+        y: 180,
+        monitor_id: Some(monitors[1].id.clone()),
+    };
+    let scale = 1.25;
+    let old_size = LogicalSize {
+        height: 168.0,
+        ..MIN_MULTI_OVERLAY_SIZE
+    };
+    let target = resolve_multi_layout_target(&saved, scale, &monitors).unwrap();
+    let geometry = MultiLayoutGeometry::new(1, &target);
+    assert_eq!(geometry.dpi, 144);
+    assert_eq!(geometry.work_area_logical_height, 500.0);
+    assert_eq!(geometry.anchor_top_logical, 180.0);
+    assert_eq!(geometry.anchor_bottom_logical, 320.0);
+    let old_bounds = target.place(old_size, 76.0).unwrap();
+    // Five groups, global cap of twenty rows, with per-group badges and gaps.
+    let growth = LogicalSize {
+        height: 876.0,
+        ..MIN_MULTI_OVERLAY_SIZE
+    };
+    assert!(target.place(growth, 76.0).is_none());
+    assert_eq!(target.monitor.id, monitors[1].id);
+    assert!(!target.fell_back_to_primary);
+    // The same geometry fed to the frontend keeps three one-row groups and an overflow summary.
+    let converged = LogicalSize {
+        height: 330.0,
+        ..MIN_MULTI_OVERLAY_SIZE
+    };
+    let bounds = target.place(converged, 76.0).unwrap();
+    assert_eq!(bounds.y, old_bounds.y);
+    assert!(monitors[1].work_area.contains_rect(bounds));
+
+    monitors[1].work_area.bottom = 0;
+    let shrunk = resolve_multi_layout_target(&saved, scale, &monitors).unwrap();
+    assert_eq!(shrunk.monitor.id, monitors[1].id);
+    assert!(shrunk.place(old_size, 76.0).is_none());
+    assert!(shrunk.place(MIN_MULTI_OVERLAY_SIZE, 30.0).is_some());
+    monitors[1].work_area.bottom = -28;
+    let fallback = resolve_multi_layout_target(&saved, scale, &monitors).unwrap();
+    assert_eq!(fallback.monitor.id, monitors[0].id);
+    assert!(fallback.fell_back_to_primary);
+    assert!(
+        resolve_multi_layout_target(&saved, scale, &monitors[..1])
+            .unwrap()
+            .fell_back_to_primary
+    );
+    monitors[0].work_area.bottom = 40;
+    assert!(resolve_multi_layout_target(&saved, scale, &monitors).is_none());
+}
+
+#[test]
+fn one_hundred_multiserver_lock_cycles_keep_window_and_group_coordinates() {
+    let mut monitors = dual_mixed_dpi_monitors();
+    let size = LogicalSize {
+        height: 266.0,
+        ..MIN_MULTI_OVERLAY_SIZE
+    };
+    for dpi in [96, 120, 144, 192] {
+        monitors[1].dpi = dpi;
+        let mut voice = AppConfig::default().overlays.voice;
+        voice.multi_server.enabled = true;
+        voice.monitor_id = Some(monitors[1].id.clone());
+        voice.x = 120;
+        voice.y = 180;
+        let saved = VoiceOverlayPosition {
+            x: voice.x,
+            y: voice.y,
+            monitor_id: voice.monitor_id.clone(),
+        };
+        let target = resolve_multi_layout_target(&saved, voice.scale, &monitors).unwrap();
+        for (offset, first_header) in [(76.0, 84.0), (30.0, 38.0)] {
+            let mut initial = ManagerState::new(voice.clone());
+            initial.ready = true;
+            initial.actually_visible = true;
+            initial.has_valid_data = true;
+            initial.multi_layout_fits = true;
+            initial.base_logical = size;
+            initial.top_offset_logical = offset;
+            let state = Mutex::new(initial);
+            let expected = target.place(size, offset).unwrap();
+            let mut ops = FaultInjectingLockOps::default();
+            for locked in [false, true].into_iter().cycle().take(200) {
+                apply_lock_transition(&state, locked, &mut ops).unwrap();
+                let state = state.lock().unwrap();
+                assert_eq!(state.locked, locked);
+                assert_eq!((state.voice_config.x, state.voice_config.y), (120, 180));
+                let rect = target
+                    .place(state.base_logical, state.top_offset_logical)
+                    .unwrap();
+                assert_eq!(rect, expected);
+                for y in [first_header, first_header + 20.0, first_header + 102.0] {
+                    let local = top_offset_physical_px(y, voice.scale, dpi);
+                    assert_eq!(rect.y + local, expected.y + local);
+                }
+            }
+            assert_eq!(ops.lock_calls.len(), 200);
+            assert!(ops.visible_calls.is_empty());
+        }
+    }
 }

@@ -400,6 +400,37 @@ describe("4 步确定性降级", () => {
 });
 
 describe("几何与 topOffsetLogical 红线", () => {
+  it("5 组×10 人按 150% 副屏真实余量收敛，与原生使用同一舍入后的窗口顶", () => {
+    const result = computeMultiServerLayout({
+      groups: groups(5),
+      layout: makeLayout({
+        multiServer: {
+          maxVisibleServers: 5,
+          maxVisibleUsersPerGroup: 10,
+          maxVisibleUsersTotal: 20,
+        },
+      }),
+      geometry: {
+        logicalY: 180,
+        workAreaLogicalHeight: 1040,
+        scale: 1.25,
+        target: {
+          generation: 2,
+          dpi: 144,
+          workAreaLogicalWidth: 2560 / 1.5,
+          workAreaLogicalHeight: 500,
+          anchorTopLogical: 180,
+          anchorBottomLogical: 320,
+        },
+      },
+    });
+    expect(result.direction).toBe("above");
+    expect(result.maxHeightPx).toBeCloseTo(623 / 1.875);
+    expect(result.groups.map((group) => group.capacity)).toEqual([1, 1, 1]);
+    expect(result.overflowSummaryCount).toBe(2);
+    expect(result.totalHeightPx).toBe(330);
+    expect(-200 + 270 - 143 + Math.round(result.totalHeightPx * 1.875)).toBe(546);
+  });
   it("向上动态条时首个标头 y=84px、首个成员 y=104px；标头不计入 topOffsetLogical", () => {
     const topOffset = computeVoiceTopOffsetLogical({
       activityFeedEnabled: true,

@@ -27,6 +27,12 @@ import {
 } from "./voiceOverlayController";
 import { bootstrapVoiceOverlay } from "./voiceBootstrap";
 import {
+  BELOW_ACTIVITY_RESERVED_HEIGHT_PX,
+  GROUP_GAP_PX,
+  GROUP_HEADER_MEMBER_GAP_PX,
+  GROUP_OVERFLOW_RESERVED_HEIGHT_PX,
+} from "./multiServerLayout";
+import {
   ABOVE_ACTIVITY_SLOT_HEIGHT_PX,
   EDIT_BUTTON_HEIGHT_PX,
   EDIT_BUTTON_WIDTH_PX,
@@ -50,6 +56,7 @@ function settingsFromRuntime(state: VoiceOverlayRuntimeState): VoiceOverlaySetti
     hasValidData: state.hasValidData,
     logicalY: state.logicalY,
     workAreaLogicalHeight: state.workAreaLogicalHeight,
+    multiLayoutGeometry: state.multiLayoutGeometry ?? undefined,
     maxVisibleUsers: state.maxVisibleUsers,
     activityFeedEnabled: state.activityFeedEnabled,
     activityFeedDurationSec: state.activityFeedDurationSec,
@@ -75,10 +82,12 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
     width: number;
     height: number;
     topOffsetLogical: number;
+    layoutGeneration?: number;
   } | null>(null);
   const sizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const topOffsetRef = useRef(0);
   const scaleRef = useRef(1);
+  const layoutRequestRef = useRef<{ ready: boolean; generation?: number }>({ ready: true });
   const [belowFeedRenderedCount, setBelowFeedRenderedCount] = useState(0);
   const handleBelowFeedRendered = useCallback((count: number) => {
     setBelowFeedRenderedCount((previous) => (previous === count ? previous : count));
@@ -142,6 +151,13 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
   useLayoutEffect(() => recordCommittedTalk(viewState, !paused), [viewState, paused]);
 
   const multiServer = viewState?.multiServer === true;
+  const multiGeneration = voiceState?.multiLayoutGeometry?.generation;
+  layoutRequestRef.current = {
+    ready: multiServer
+      ? multiGeneration !== undefined && viewState?.layoutGeneration === multiGeneration
+      : multiGeneration === undefined,
+    generation: multiGeneration,
+  };
   const groups = multiServer ? (viewState?.groups ?? []) : [];
   const slots = viewState?.slots ?? [];
   const hasLiveMembers = multiServer ? groups.length > 0 : slots.length > 0;
@@ -176,8 +192,13 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
     sizeTimerRef.current = setTimeout(() => {
       sizeTimerRef.current = null;
       const element = contentRef.current;
-      if (!element) return;
-      const { width, height } = measureUnscaledContentSize(element, scaleRef.current);
+      const { ready, generation: layoutGeneration } = layoutRequestRef.current;
+      if (!element || !ready) return;
+      // The multiserver layout has integer CSS dimensions. Reading it before
+      // transform avoids rounding a float such as 216.00001 up by a full DIP.
+      const { width, height } = layoutGeneration === undefined
+        ? measureUnscaledContentSize(element, scaleRef.current)
+        : { width: element.offsetWidth, height: element.offsetHeight };
       if (width <= 0 || height <= 0) return;
       const topOffsetLogical = topOffsetRef.current;
       const last = lastSizeRef.current;
@@ -185,17 +206,20 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
         last &&
         last.width === width &&
         last.height === height &&
-        last.topOffsetLogical === topOffsetLogical
+        last.topOffsetLogical === topOffsetLogical &&
+        last.layoutGeneration === layoutGeneration
       ) {
         return;
       }
-      lastSizeRef.current = { width, height, topOffsetLogical };
+      const measurement = { width, height, topOffsetLogical, layoutGeneration };
+      lastSizeRef.current = measurement;
       void invoke("set_voice_overlay_content_size", {
         logicalWidth: width,
         logicalHeight: height,
         topOffsetLogical,
+        layoutGeneration,
       }).catch(() => {
-        lastSizeRef.current = null;
+        if (lastSizeRef.current === measurement) lastSizeRef.current = null;
         console.error("同步语音悬浮窗内容尺寸失败");
       });
     }, CONTENT_SIZE_DEBOUNCE_MS);
@@ -216,6 +240,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
     slots.length,
     hiddenCount,
     multiServer,
+    multiGeneration,
     viewState,
     scheduleContentSizeSync,
   ]);
@@ -300,7 +325,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
         <div
           style={{
             boxSizing: "content-box",
-            width: "max-content",
+            width: multiServer ? EDIT_HEADER_WIDTH_PX : "max-content",
             // The header and its gap end at the same Y as the above-feed slot.
             marginTop: topOffsetLogical - EDIT_HEADER_TOTAL_HEIGHT_PX,
             padding: EDIT_SURFACE_PADDING_PX,
@@ -399,7 +424,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
                 style={{
                   display: "flex",
                   flexDirection: "column",
-                  gap: 6,
+                  gap: GROUP_GAP_PX,
                   alignItems: alignRight ? "flex-end" : "flex-start",
                   width: "max-content",
                 }}
@@ -425,7 +450,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
                       align={align}
                       accentColor={accent}
                     />
-                    <div aria-hidden="true" style={{ height: 2, flexShrink: 0 }} />
+                    <div aria-hidden="true" style={{ height: GROUP_HEADER_MEMBER_GAP_PX, flexShrink: 0 }} />
                     {group.reconnecting ? (
                       <div
                         data-testid="voice-group-reconnecting"
@@ -449,26 +474,28 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
                         重连中
                       </div>
                     ) : (
-                      <>
-                        {group.slots.length > 0 && (
-                          <ul
-                            className={memberListClassName}
-                            style={memberListStyle}
-                            aria-label={`${group.label} 频道成员`}
-                          >
-                            {group.slots.map((seat) => (
-                              <VoiceCapsule
-                                key={seat.member.id}
-                                member={seat.member}
-                                talkStatus={seat.visualTalkStatus}
-                                align={align}
-                                accentColor={accent}
-                                bgOpacity={bgOpacity}
-                              />
-                            ))}
-                          </ul>
-                        )}
-                        {group.slots.length > 0 && group.hiddenCount > 0 && (
+                      <div style={{ height: group.reservedRowsHeightPx, width: "max-content" }}>
+                        <ul
+                          className={memberListClassName}
+                          style={memberListStyle}
+                          aria-label={`${group.label} 频道成员`}
+                        >
+                          {group.slots.map((seat) => (
+                            <VoiceCapsule
+                              key={seat.member.id}
+                              member={seat.member}
+                              talkStatus={seat.visualTalkStatus}
+                              align={align}
+                              accentColor={accent}
+                              bgOpacity={bgOpacity}
+                            />
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    {!viewState?.extreme && (
+                      <div style={{ height: GROUP_OVERFLOW_RESERVED_HEIGHT_PX, display: "flex", flexDirection: "column" }}>
+                        {!group.reconnecting && group.hiddenCount > 0 && (
                           <OverflowBadge
                             hiddenCount={group.hiddenCount}
                             hiddenTalkingCount={group.hiddenTalkingCount}
@@ -477,7 +504,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
                             bgOpacity={bgOpacity}
                           />
                         )}
-                      </>
+                      </div>
                     )}
                   </section>
                 ))}
@@ -492,7 +519,19 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
             </div>
           )}
 
-          {showActivityFeed && feedDirection === "below" && (
+          {showActivityFeed && feedDirection === "below" && multiServer && showMembers && (
+            <div style={{ height: BELOW_ACTIVITY_RESERVED_HEIGHT_PX, width: "max-content", visibility: locked ? "visible" : "hidden" }}>
+              <ActivityFeed
+                items={activityItems}
+                direction="below"
+                align={align}
+                paused={paused}
+                enabled={showActivityFeed}
+                sessionId={feedSessionId}
+              />
+            </div>
+          )}
+          {showActivityFeed && feedDirection === "below" && !multiServer && (
             <ActivityFeed
               items={activityItems}
               direction="below"

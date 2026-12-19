@@ -3,6 +3,7 @@ import type {
   MultiServerLayout,
   VoiceCollectionLayout,
 } from "../../../types/voice";
+import type { MultiLayoutGeometry } from "../../../types/overlay";
 import type { ActivityFeedDirection } from "./activityFeed";
 import { DEFAULT_ACTIVITY_TOP_THRESHOLD_PX } from "./activityFeed";
 import { connectionKeyId } from "./serverLabels";
@@ -73,6 +74,7 @@ export interface MultiServerGeometry {
   /** 工作区逻辑高度（DPI 逻辑坐标，未除以用户缩放） */
   workAreaLogicalHeight: number;
   scale: number;
+  target?: MultiLayoutGeometry;
 }
 
 export interface MultiServerLayoutInput {
@@ -180,32 +182,36 @@ export function allocateMultiServerQuotas(
 
 export function resolveMultiServerDirection(geometry: MultiServerGeometry): ActivityFeedDirection {
   const scale = sanitizeScale(geometry.scale);
-  return geometry.logicalY >= DEFAULT_ACTIVITY_TOP_THRESHOLD_PX * scale
+  return (geometry.target?.anchorTopLogical ?? geometry.logicalY) >=
+    DEFAULT_ACTIVITY_TOP_THRESHOLD_PX * scale
     ? "above"
     : "below";
+}
+
+function availableHeight(geometry: MultiServerGeometry, topOffsetLogical: number): number {
+  const scale = sanitizeScale(geometry.scale);
+  const target = geometry.target;
+  const workHeight = (target?.workAreaLogicalHeight ?? geometry.workAreaLogicalHeight) / scale;
+  const bottom = target
+    ? target.anchorBottomLogical / scale
+    : workHeight - geometry.logicalY / scale;
+  // Use the same separately rounded top offset as Win32 on fractional DPI.
+  const factor = target ? (target.dpi / 96) * scale : 1;
+  const offset = target ? Math.round(topOffsetLogical * factor) / factor : topOffsetLogical;
+  return Math.max(0, Math.min(MAX_OVERLAY_LOGICAL_HEIGHT_PX, workHeight, bottom + offset));
 }
 
 export function computeMultiServerLayout(
   input: MultiServerLayoutInput,
 ): MultiServerLayoutResult {
   const config = clampMultiServerLayout(input.layout.multiServer);
-  const scale = sanitizeScale(input.geometry.scale);
   const direction = resolveMultiServerDirection(input.geometry);
   const feedEnabled = Boolean(input.layout.activityFeedEnabled);
   const topOffsetLogical = computeVoiceTopOffsetLogical({
     activityFeedEnabled: feedEnabled,
     feedDirection: direction,
   });
-  const logicalYUnscaled = input.geometry.logicalY / scale;
-  const workAreaUnscaled = input.geometry.workAreaLogicalHeight / scale;
-  const maxHeightPx = Math.max(
-    0,
-    Math.min(
-      MAX_OVERLAY_LOGICAL_HEIGHT_PX,
-      workAreaUnscaled,
-      workAreaUnscaled - logicalYUnscaled + topOffsetLogical,
-    ),
-  );
+  const maxHeightPx = availableHeight(input.geometry, topOffsetLogical);
 
   const allGroups = input.groups;
   const displayedLimit = Math.min(allGroups.length, config.maxVisibleServers);
@@ -345,7 +351,7 @@ export function computeMultiServerLayout(
       degradedStep: 4,
       topOffsetLogical: extremeTopOffset,
       totalHeightPx,
-      maxHeightPx,
+      maxHeightPx: availableHeight(input.geometry, extremeTopOffset),
     };
   }
 

@@ -104,14 +104,15 @@ pub(crate) fn voice_collection_layout(voice: &VoiceOverlayConfig) -> VoiceCollec
     }
 }
 
-async fn apply_runtime_sync_steps<FO, FC, FR, FRFut>(
+async fn apply_runtime_sync_steps<FO, FOFut, FC, FR, FRFut>(
     config: &AppConfig,
     sync_overlay: FO,
     sync_coordinator: FC,
     sync_ts6_port: FR,
 ) -> Result<(), String>
 where
-    FO: FnOnce(VoiceOverlayConfig) -> Result<(), String>,
+    FO: FnOnce(VoiceOverlayConfig) -> FOFut,
+    FOFut: Future<Output = Result<(), String>>,
     FC: FnOnce(DataSourceMode, PreferredSource) -> Result<(), String>,
     FR: FnOnce(u16) -> FRFut,
     FRFut: Future<Output = Result<(), String>>,
@@ -122,7 +123,7 @@ where
     let next_ts6_port = config.data_source.ts6_port;
 
     let mut errors = Vec::new();
-    if let Err(error) = sync_overlay(next_voice) {
+    if let Err(error) = sync_overlay(next_voice).await {
         errors.push(format!("同步悬浮窗状态失败：{error}"));
     }
     if let Err(error) = sync_coordinator(next_source_mode, next_preferred) {
@@ -153,7 +154,7 @@ async fn apply_runtime_sync(
         .sync_revision(revision, || {
             apply_runtime_sync_steps(
                 config,
-                |voice| overlay.sync_from_config(voice).map(|_| ()),
+                |voice| overlay.sync_config_geometry(voice),
                 |mode, preferred| {
                     coordinator
                         .apply_voice_config(
@@ -325,7 +326,7 @@ mod tests {
                 async move {
                     apply_runtime_sync_steps(
                         &newer_config,
-                        |_| Ok(()),
+                        |_| async { Ok(()) },
                         |mode, preferred| {
                             applied_modes.lock().unwrap().push((
                                 mode,
@@ -350,7 +351,7 @@ mod tests {
                 async move {
                     apply_runtime_sync_steps(
                         &old_config,
-                        |_| Ok(()),
+                        |_| async { Ok(()) },
                         |mode, preferred| {
                             applied_modes.lock().unwrap().push((
                                 mode,
@@ -387,7 +388,7 @@ mod tests {
 
         let result = apply_runtime_sync_steps(
             &config,
-            |_| Err("悬浮窗句柄暂不可用".into()),
+            |_| async { Err("悬浮窗句柄暂不可用".into()) },
             |_mode, _preferred| {
                 coordinator_called = true;
                 Ok(())

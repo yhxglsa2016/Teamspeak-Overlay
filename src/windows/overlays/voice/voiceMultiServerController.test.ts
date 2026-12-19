@@ -9,6 +9,13 @@ import type {
   VoiceCollectionSnapshot,
 } from "../../../types/voice";
 import { formatActivityFeedItemText } from "./activityFeed";
+import {
+  GROUP_GAP_PX,
+  GROUP_HEADER_HEIGHT_PX,
+  GROUP_HEADER_MEMBER_GAP_PX,
+  GROUP_OVERFLOW_RESERVED_HEIGHT_PX,
+} from "./multiServerLayout";
+import { computeVoiceTopOffsetLogical, EDIT_SURFACE_PADDING_PX } from "./voiceOverlayLayout";
 import { VoiceOverlayController, type VoiceOverlayViewState } from "./voiceOverlayController";
 import {
   collectionVoiceEvents as events,
@@ -610,5 +617,78 @@ describe("多服全局单一动态条（MS16）", () => {
     expect(formatActivityFeedItemText(items[0]).fullText).toBe(
       "[TS6·主服] + Newcomer 进入",
     );
+  });
+});
+
+describe("原生几何世代与固定槽位（MS13–MS15）", () => {
+  it("窗口因工作区变更隐藏时仍生成新世代布局，可等原生接受尺寸后恢复", async () => {
+    const entries = [group(key("1"), [member("a")]), group(key("2"), [member("b")])];
+    const harness = await createHarness(entries, makeLayout(), { settings: { actuallyVisible: false } });
+    const geometry = {
+      generation: 7,
+      dpi: 144,
+      workAreaLogicalWidth: 900,
+      workAreaLogicalHeight: 500,
+      anchorTopLogical: 180,
+      anchorBottomLogical: 320,
+    };
+    harness.controller.setOverlayState({ multiLayoutGeometry: geometry, scale: 1.25 });
+    expect(harness.latest().layoutGeneration).toBe(7);
+    expect(harness.latest().activityDirection).toBe("above");
+    expect(harness.latest().paused).toBe(true);
+    harness.controller.setOverlayState({
+      multiLayoutGeometry: {
+        ...geometry,
+        generation: 8,
+        anchorTopLogical: 36,
+        anchorBottomLogical: 464,
+      },
+    });
+    expect(harness.latest().layoutGeneration).toBe(8);
+    expect(harness.latest().activityDirection).toBe("below");
+    expect(harness.clock.pendingCount()).toBe(0);
+  });
+
+  it.each(["above", "below"] as const)("动态条 0↔3、麦克风亮灭和 100 次锁定/编辑循环中保留组与成员坐标（%s）", async (direction) => {
+    const a = group(key("1"), [member("a")]);
+    const b = group(key("2"), [member("b")]);
+    const harness = await createHarness([a, b], makeLayout(), {
+      settings: { logicalY: direction === "above" ? 180 : 36 },
+    });
+    const positions = (view: VoiceOverlayViewState) => {
+      let header = EDIT_SURFACE_PADDING_PX + computeVoiceTopOffsetLogical({
+        activityFeedEnabled: view.showActivityFeed,
+        feedDirection: view.activityDirection,
+      });
+      return view.groups.map((group) => {
+        const member = header + GROUP_HEADER_HEIGHT_PX + GROUP_HEADER_MEMBER_GAP_PX;
+        const y = [header, member];
+        header = member + group.reservedRowsHeightPx + GROUP_OVERFLOW_RESERVED_HEIGHT_PX + GROUP_GAP_PX;
+        return y;
+      });
+    };
+    const before = positions(harness.latest());
+    expect(before[0]).toEqual(direction === "above" ? [84, 104] : [38, 58]);
+    harness.emitDelta(a, "1", { kind: "group_updated", micEvidence: "high" });
+    harness.emitActivity(a, "1", { nickname: "一" });
+    harness.clock.advance(600);
+    harness.emitDelta(a, "2", { kind: "group_updated", micEvidence: "none" });
+    harness.emitActivity(a, "2", { nickname: "二" });
+    harness.clock.advance(600);
+    harness.emitDelta(a, "3", { kind: "group_updated", micEvidence: "high" });
+    harness.emitActivity(a, "3", { nickname: "三" });
+    expect(harness.latest().activityItems).toHaveLength(3);
+    expect(harness.latest().groups[0].micEvidence).toBe("high");
+    for (let index = 0; index < 100; index += 1) {
+      for (const locked of [false, true]) {
+        harness.controller.setOverlayState({ locked });
+        expect(positions(harness.latest())).toEqual(before);
+      }
+    }
+    harness.emitDelta(a, "4", { kind: "group_updated", micEvidence: "none" });
+    harness.clock.advance(5000);
+    expect(harness.latest().activityItems).toHaveLength(0);
+    expect(harness.latest().groups[0].micEvidence).toBe("none");
+    expect(positions(harness.latest())).toEqual(before);
   });
 });

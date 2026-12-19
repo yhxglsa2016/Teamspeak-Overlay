@@ -44,6 +44,7 @@ const PASS_THROUGH: u32 = WS_EX_LAYERED | WS_EX_TRANSPARENT;
 const PINNED_STYLE: u32 = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
 const STATIONARY: u32 = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
 const RESTORE_MESSAGE: u32 = WM_APP + 1;
+const REFRESH_MULTI_GEOMETRY_MESSAGE: u32 = WM_APP + 2;
 const SUBCLASS_ID: usize = 1;
 const DRAG_SAVE_TIMER_ID: usize = 101;
 const DRAG_SAVE_DEBOUNCE_MS: u32 = 300;
@@ -164,6 +165,7 @@ struct OverlayState {
     base_logical: LogicalSize,
     user_scale: f64,
     top_offset_logical: f64,
+    multi_layout_enabled: bool,
 }
 
 pub struct WindowCallbacks {
@@ -291,6 +293,7 @@ pub(crate) fn initialize(
             base_logical,
             user_scale,
             top_offset_logical: EDIT_HEADER_TOTAL_HEIGHT_LOGICAL,
+            multi_layout_enabled: false,
         }));
         CALLBACKS.with(|slot| *slot.borrow_mut() = Some(callbacks));
     }
@@ -321,6 +324,16 @@ fn disable_webview_input(hwnd: HWND) -> Result<()> {
 
 pub fn is_ready() -> bool {
     OVERLAY_STATE.get().is_some_and(|state| state.ready)
+}
+
+pub fn set_multi_layout_enabled(enabled: bool) {
+    update(|state| state.multi_layout_enabled = enabled);
+}
+
+pub fn has_pending_drag() -> bool {
+    OVERLAY_STATE
+        .get()
+        .is_some_and(|state| state.drag_save.has_pending_save)
 }
 
 pub fn mark_ready(show_now: bool) -> Result<()> {
@@ -857,7 +870,16 @@ unsafe extern "system" fn overlay_proc(
             if let Some(state) = OVERLAY_STATE.get() {
                 let new_dpi = (wparam & 0xffff) as u32;
                 if new_dpi > 0 {
-                    let (target_x, target_y) = if lparam != 0 {
+                    if state.multi_layout_enabled && !state.drag_save.has_pending_save {
+                        // A layout move already carries target-DPI bounds. Recheck
+                        // geometry after SetWindowPos returns, outside its callbacks.
+                        // SAFETY: Post only to the overlay's own window.
+                        unsafe { PostMessageW(hwnd, REFRESH_MULTI_GEOMETRY_MESSAGE, 0, 0) };
+                        return 0;
+                    }
+                    let (target_x, target_y) = if state.multi_layout_enabled {
+                        rect(hwnd).map_or((0, 0), |rect| (rect.left, rect.top))
+                    } else if lparam != 0 {
                         // SAFETY: Win32 passes a valid suggested RECT pointer in lparam for WM_DPICHANGED.
                         let suggested = unsafe { *(lparam as *const RECT) };
                         (suggested.left, suggested.top)
@@ -900,6 +922,7 @@ unsafe extern "system" fn overlay_proc(
     let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
     let reason = match message {
         RESTORE_MESSAGE => Some(Recovery::Foreground),
+        REFRESH_MULTI_GEOMETRY_MESSAGE => Some(Recovery::Dpi),
         WM_DISPLAYCHANGE => Some(Recovery::Display),
         WM_SETTINGCHANGE if wparam == SPI_SETWORKAREA as usize => Some(Recovery::Display),
         WM_POWERBROADCAST if wparam == PBT_APMRESUMEAUTOMATIC as usize => Some(Recovery::Resume),
@@ -907,7 +930,10 @@ unsafe extern "system" fn overlay_proc(
     };
     if let (Some(reason), Some(state)) = (reason, OVERLAY_STATE.get()) {
         if state.ready && state.hwnd == hwnd {
-            if matches!(reason, Recovery::Display) {
+            if matches!(reason, Recovery::Display)
+                || (state.multi_layout_enabled
+                    && matches!(reason, Recovery::Dpi | Recovery::Resume))
+            {
                 CALLBACKS.with(|slot| {
                     if let Some(callbacks) = slot.borrow().as_ref() {
                         (callbacks.on_display_change)();
@@ -1127,7 +1153,7 @@ mod tests {
     #[test]
     fn edit_hit_scales_accurately_across_dpi_and_user_scale_with_half_open_bounds() {
         for dpi in [96u32, 120, 144, 192] {
-            for user_scale in [0.75f64, 1.0, 1.5] {
+            for user_scale in [0.75f64, 1.0, 1.25, 1.5] {
                 for (top_offset, surface_top) in [(30.0, 0.0), (76.0, 46.0)] {
                     let factor = user_scale * f64::from(dpi) / f64::from(BASE_DPI);
                     let origin_x = -800;
@@ -1144,6 +1170,35 @@ mod tests {
                     let expected_right = origin_x + (208.0 * factor).round() as i32;
                     let expected_top = origin_y + ((10.0 + surface_top) * factor).round() as i32;
                     let expected_bottom = origin_y + ((30.0 + surface_top) * factor).round() as i32;
+                    let expected_frame_top = origin_y + (surface_top * factor).round() as i32;
+                    assert_eq!(
+                        classify_edit_hit(
+                            rect,
+                            POINT {
+                                x: origin_x,
+                                y: expected_frame_top
+                            },
+                            dpi,
+                            user_scale,
+                            top_offset
+                        ),
+                        EditHitZone::DragArea
+                    );
+                    if surface_top > 0.0 {
+                        assert_eq!(
+                            classify_edit_hit(
+                                rect,
+                                POINT {
+                                    x: origin_x,
+                                    y: expected_frame_top - 1
+                                },
+                                dpi,
+                                user_scale,
+                                top_offset
+                            ),
+                            EditHitZone::Transparent
+                        );
+                    }
 
                     // Inclusive lower corner and inner max pixel hit the quick-lock button.
                     assert_eq!(

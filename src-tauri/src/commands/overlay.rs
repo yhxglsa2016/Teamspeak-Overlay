@@ -109,9 +109,15 @@ pub fn set_voice_overlay_content_size(
     logical_width: f64,
     logical_height: f64,
     top_offset_logical: Option<f64>,
+    layout_generation: Option<u32>,
 ) -> Result<(), String> {
     OverlayCommandAccess::OverlayVoiceOnly.require(window.label())?;
-    manager.set_content_size(logical_width, logical_height, top_offset_logical)
+    manager.set_content_size(
+        logical_width,
+        logical_height,
+        top_offset_logical,
+        layout_generation,
+    )
 }
 
 #[cfg(test)]
