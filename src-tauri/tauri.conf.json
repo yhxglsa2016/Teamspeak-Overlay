@@ -45,8 +45,8 @@
     ],
     "security": {
       "capabilities": ["main", "overlay-voice"],
-      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self'",
-      "devCsp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:1420; style-src 'self' 'unsafe-inline'"
+      "csp": "default-src 'self'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; style-src 'self'",
+      "devCsp": "default-src 'self'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:1420; style-src 'self' 'unsafe-inline'"
     }
   },
   "bundle": {

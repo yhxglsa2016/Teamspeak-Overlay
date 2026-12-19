@@ -19,6 +19,7 @@ fn main() -> tauri_build::Result<()> {
             "set_system_setting",
             "confirm_main_close",
             "set_hotkey_recording",
+            "get_local_avatar",
             "get_voice_snapshot",
             "get_voice_collection",
             "get_voice_group",

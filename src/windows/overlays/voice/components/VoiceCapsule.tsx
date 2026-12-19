@@ -12,11 +12,8 @@ import {
   resolveStatusIcons,
   type StatusIconBadge,
 } from "./statusIcons";
-import {
-  computeAvatarGradient,
-  extractAvatarGlyph,
-  sanitizeDisplayText,
-} from "./textSanitizer";
+import { sanitizeDisplayText } from "./textSanitizer";
+import { VoiceAvatar } from "./VoiceAvatar";
 import {
   STATUS_ICON_AREA_MAX_WIDTH,
   STATUS_ICON_GAP,
@@ -92,25 +89,11 @@ export function VoiceCapsule({
       data-align={align}
       style={styles.container}
     >
-      <span
-        aria-hidden="true"
-        className="shrink-0 overflow-hidden rounded-full"
-        style={{
-          ...styles.avatar,
-          background: computeAvatarGradient(member.nickname),
-        }}
-      >
-        {member.avatarUrl ? (
-          <img
-            className="h-full w-full rounded-full object-cover"
-            src={member.avatarUrl}
-            alt=""
-            draggable={false}
-          />
-        ) : (
-          extractAvatarGlyph(member.nickname)
-        )}
-      </span>
+      <VoiceAvatar
+        key={JSON.stringify([member.id, member.avatarHash, member.avatarUrl])}
+        member={member}
+        style={styles.avatar}
+      />
 
       <span className="min-w-0 truncate" title={displayName} style={styles.name}>
         {displayName}

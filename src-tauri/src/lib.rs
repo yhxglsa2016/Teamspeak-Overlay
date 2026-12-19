@@ -8,6 +8,7 @@ pub mod sources;
 pub mod tray;
 pub mod voice;
 
+mod avatar;
 mod commands;
 mod config;
 mod instance;
@@ -199,6 +200,7 @@ pub fn run() -> Result<(), StartupError> {
         system::set_system_setting,
         system::confirm_main_close,
         system::set_hotkey_recording,
+        avatar::get_local_avatar,
         commands::voice::get_voice_snapshot,
         commands::voice::get_voice_collection,
         commands::voice::get_voice_group,
@@ -224,6 +226,7 @@ pub fn run() -> Result<(), StartupError> {
         }))
         .setup(|app| {
             app.manage(ShutdownState::default());
+            app.manage(Arc::new(avatar::AvatarService::default()));
 
             let config = config::ConfigStore::open_app_data();
             let initial_config = match &config {
@@ -534,6 +537,7 @@ mod tests {
                 "allow-set-system-setting",
                 "allow-confirm-main-close",
                 "allow-set-hotkey-recording",
+                "allow-get-local-avatar",
                 "allow-get-voice-snapshot",
                 "allow-get-voice-collection",
                 "allow-get-voice-group",
@@ -563,6 +567,7 @@ mod tests {
                 "allow-lock-voice-overlay",
                 "allow-set-voice-overlay-content-size",
                 "allow-save-voice-overlay-position",
+                "allow-get-local-avatar",
                 "allow-get-voice-snapshot",
                 "allow-get-voice-collection",
                 "allow-get-voice-group",

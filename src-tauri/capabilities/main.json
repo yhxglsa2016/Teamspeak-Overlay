@@ -20,6 +20,7 @@
     "allow-set-system-setting",
     "allow-confirm-main-close",
     "allow-set-hotkey-recording",
+    "allow-get-local-avatar",
     "allow-get-voice-snapshot",
     "allow-get-voice-collection",
     "allow-get-voice-group",
