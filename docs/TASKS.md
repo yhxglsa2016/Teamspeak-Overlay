@@ -1429,11 +1429,11 @@ flowchart TD
 | 应用主图标原稿 | 已就绪 `assets/icons/raw/app-icon.jpg` |
 | 托盘图标原稿 | 已就绪 `assets/icons/raw/tray-icon.jpg` |
 | 状态图标参考合图 | 已就绪 `assets/icons/raw/status-icons-sheet.jpg` |
-| 当前实施阶段 | **v1.1 模块 A（阶段 A～D）与模块 C（本地头像）均已编码贯通并合入 `dev`**，准备进入模块 B（独立歌词悬浮窗 `LY-T0～LY-T2`） |
-| 已完成原子任务 | v1.0：28 / 28；v1.1：模块 A 15 / 18（`MS-T01～MS-T15`）+ 模块 C 2 / 2（`AV-T0～AV-T1`） |
-| 已通过阶段门禁 | v1.0：5 / 5（G0～G4）；v1.1：GA 终审 `GO` + GB/GC/GD/模块 C 自动化门禁全 PASS，留待 v1.1 三大模块全量编码完成后统一只读总终审 |
-| 最终验收用例 | v1.0：19 / 19（干净机与 8h 长稳由用户独立补跑）；v1.1：待三模块编码收口后统一实机验收 |
-| 下一批可执行任务 | 启动 [ROADMAP_V1.1_V1.2.md](./ROADMAP_V1.1_V1.2.md) 模块 B：**`LY-T0`**（`teamspeak-music-bot` API/WS 协议探针）→ **`LY-T1`**（Rust 歌词适配器与 DPAPI 凭据）→ **`LY-T2`**（`overlay-lyrics` 独立窗口与设置页） |
+| 当前实施阶段 | **v1.1 三大核心模块全部编码贯通并合入 `dev`**（模块 A 多服同屏 `MS-T01～T15` + 模块 B 独立歌词 `LY-T0～T2` + 模块 C 本地头像 `AV-T0～T1`），进入 v1.1 统一总终审与实机验收（`MS-T16～T18` + `LY01～03` + `AV01～02`） |
+| 已完成原子任务 | v1.0：28 / 28；v1.1：20 / 23（模块 A 15/18 + 模块 B 3/3 + 模块 C 2/2；剩余 `MS-T16～T18` 实机联调、性能对照与总终审） |
+| 已通过阶段门禁 | v1.0：5 / 5（G0～G4）；v1.1：GA 终审 `GO` + GB/GC/GD/模块 B/模块 C 全量自动化门禁 PASS（Rust 384 + 前端 272 + C++ CTest 4/4 + 真实 DLL 回环） |
+| 最终验收用例 | v1.0：19 / 19（干净机与 8h 长稳由用户独立补跑）；v1.1：就绪开展统一只读总终审与实机验收 |
+| 下一批可执行任务 | ① v1.1 全量统一只读总终审（`codex/gpt-6.3-astra high`）；② 产出 `1.1.0` 候选 Release 安装包与新版 `.ts3_plugin`；③ 实机验收 `MS01～MS20`、`LY01～LY03`、`AV01～AV02` 后正式发布 `v1.1.0` |
 | 当前跨阶段阻塞 | 无 |
 
 **TeamSpeak Overlay v1.0.0 已正式放行（`dev @ e923138`，Rust 300 + 前端 180 + 性能统计 9 + C++ `ctest` 4/4 + M0 样本 5/5 + 完整 `build-release.ps1` 冻结 NSIS `60469952...` 与插件包 `9226d0ab...`），独立性能测试包已输出至 `E:\Code\Teamspeak-Overlay-Test`。**
@@ -1481,3 +1481,4 @@ flowchart TD
 | 2026-12-19 | v1.33 | 完成 v1.1 模块 A 阶段 C（`MS-T08 @ 624c549`、`MS-T09 @ 73e9d6b`、`MS-T10 @ 6256507`、`MS-T11 @ cd52c7d`），GC 全量自动化门禁 PASS（Rust `fmt`/`clippy`/`test` 352/352 + 真实 Release DLL↔Rust TCP 1/2/3/5 Handler×350 人回环压测 + C++ `ctest` 4/4 + `pack-plugin.ps1` + 前端 189/189 + 两套 TS6 样本校验）并归档 `docs/verification/V1.1-gc-stage-c.md`，快进合入 `dev` 并更新 §11 看板，准备进入阶段 D（`MS-T12～MS-T15`）。 |
 | 2026-12-19 | v1.34 | 完成 v1.1 模块 A 阶段 D（`MS-T12 @ 1e14e33`、`MS-T13 @ e10a82d`、`MS-T14 @ d77f358`、`MS-T15 @ 43c257e`），GD 全量累积自动化门禁 PASS（Rust `fmt`/`clippy`/`test` 358/358 + 真实 Release DLL 回环 + C++ `ctest` 4/4 + 插件打包 + 前端 `typecheck`/`test` 253/253/`build` + 两套 TS6 样本校验）并归档 `docs/verification/V1.1-gd-stage-d.md`，快进合入 `dev` 并更新 §11 看板，模块 A 全链路编码贯通，进入阶段 E（`MS-T16～MS-T18`）。 |
 | 2026-12-19 | v1.35 | 完成 v1.1 模块 C 本地零外网真实头像缓存（`AV-T0 @ c556b6e`、`AV-T1 @ 5be4562`），全量门禁 PASS（Rust `fmt`/`clippy`/`test` 366/366 + 前端 `typecheck`/`test` 256/256/`build`）并归档 `docs/verification/V1.1-av-t1-avatar.md`，快进合入 `dev` 并更新 §11 看板，准备启动模块 B（独立歌词悬浮窗 `LY-T0～LY-T2`）。 |
+| 2026-12-19 | v1.36 | 完成 v1.1 模块 B 独立歌词悬浮窗（`LY-T0 @ 9c0b5b4`、`LY-T1 @ 158d4df`、`LY-T2 @ fdeb6d6`），全量门禁 PASS（Rust `fmt`/`clippy`/`test` 384/384 + 真实 TS3 DLL 互操作 + C++ `ctest` 4/4 + 插件打包 + 前端 `typecheck`/`test` 272/272/`build` + 两套 TS6 夹具 + Windows 歌词窗口烟测）并归档 `docs/verification/V1.1-ly-t2-overlay.md`，快进合入 `dev` 并更新 §11 看板；v1.1 三大核心模块全部编码贯通，进入统一只读总终审与实机验收阶段。 |
