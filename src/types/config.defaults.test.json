@@ -34,7 +34,18 @@
       "monitorId": null,
       "bgOpacity": 0.58,
       "scale": 1.0,
-      "align": "left"
+      "align": "left",
+      "serviceUrl": null,
+      "botId": null,
+      "authMode": "apiKey",
+      "displayMode": "doubleLine",
+      "fontSize": 28,
+      "primaryColor": "#FFFFFF",
+      "secondaryColor": "#CFD4E0",
+      "outlineStrength": 2,
+      "opacity": 1.0,
+      "maxWidth": 960,
+      "lockMode": "linked"
     }
   },
   "system": {

@@ -6,6 +6,127 @@ use super::*;
 
 static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+#[test]
+fn lyrics_settings_keep_schema_two_and_reject_credentials_and_invalid_patches() {
+    let (migrated, changed) = decode(LEGACY_V1_SAMPLE.as_bytes()).unwrap();
+    assert!(changed);
+    let lyrics = &migrated.overlays.lyrics;
+    assert_eq!(lyrics.service_url, None);
+    assert_eq!(lyrics.auth_mode, LyricsAuthMode::ApiKey);
+    assert_eq!(lyrics.display_mode, LyricsDisplayMode::DoubleLine);
+    assert_eq!(lyrics.font_size, 28);
+    let mut old_v2 = serde_json::to_value(&migrated).unwrap();
+    old_v2["overlays"]["lyrics"] =
+        serde_json::from_str::<Value>(LEGACY_V1_SAMPLE).unwrap()["overlays"]["lyrics"].clone();
+    let (decoded, changed) = decode(&serde_json::to_vec(&old_v2).unwrap()).unwrap();
+    assert!(!changed);
+    assert_eq!(decoded, migrated);
+
+    let directory = TestDirectory::new().unwrap();
+    let store = ConfigStore::open_in(&directory.0).unwrap();
+    let patch = AppConfigPatch::from_wire(json!({"overlays": {"lyrics": {
+        "serviceUrl": "WSS://example.invalid:443/ws", "botId": "a/b", "authMode": "session",
+        "fontSize": 64, "maxWidth": 240, "outlineStrength": 0, "opacity": 0.0
+    }}}))
+    .unwrap();
+    let (saved, _) = store.apply_patch(patch).unwrap();
+    assert_eq!(
+        saved.overlays.lyrics.service_url.as_deref(),
+        Some("https://example.invalid")
+    );
+    assert_eq!(saved.overlays.lyrics.bot_id.as_deref(), Some("a/b"));
+    assert_eq!(
+        saved.overlays.lyrics.bg_opacity,
+        AppConfig::default().overlays.lyrics.bg_opacity
+    );
+    let original = fs::read(directory.path()).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&original).unwrap()["schemaVersion"],
+        2
+    );
+
+    for (field, value) in [
+        ("apiKey", json!("fixture-credential")),
+        ("tsmb_session", json!("fixture-credential")),
+        ("tokenDpapi", json!("fixture-credential")),
+        ("password", json!("fixture-credential")),
+        ("botId", json!("汉".repeat(43))),
+        ("botId", json!("bot\n2")),
+        ("displayMode", json!("unknown")),
+        ("lockMode", json!("unknown")),
+        ("fontSize", json!(11)),
+        ("fontSize", json!(65)),
+        ("opacity", json!(1.1)),
+        ("outlineStrength", json!(5)),
+        ("maxWidth", json!(1921)),
+        ("maxWidth", json!(239)),
+        ("primaryColor", json!("#fff")),
+        ("secondaryColor", json!("#GFCDEF")),
+        (
+            "serviceUrl",
+            json!("https://fixture-credential@example.invalid"),
+        ),
+    ] {
+        let result = AppConfigPatch::from_wire(json!({"overlays":{"lyrics":{(field): value}}}))
+            .and_then(|patch| store.apply_patch(patch));
+        assert!(result.is_err(), "{field} patch must be rejected");
+        assert_eq!(fs::read(directory.path()).unwrap(), original);
+    }
+    assert!(!String::from_utf8(original)
+        .unwrap()
+        .contains("fixture-credential"));
+    let cleared_url =
+        AppConfigPatch::from_wire(json!({"overlays":{"lyrics":{"serviceUrl": null}}})).unwrap();
+    let (saved, _) = store.apply_patch(cleared_url).unwrap();
+    assert_eq!(saved.overlays.lyrics.service_url, None);
+    assert_eq!(saved.overlays.lyrics.bot_id.as_deref(), Some("a/b"));
+    let cleared_bot =
+        AppConfigPatch::from_wire(json!({"overlays":{"lyrics":{"botId": null}}})).unwrap();
+    let (saved, _) = store.apply_patch(cleared_bot).unwrap();
+    assert_eq!(saved.overlays.lyrics.bot_id, None);
+    assert_eq!(saved.overlays.lyrics.auth_mode, LyricsAuthMode::Session);
+}
+
+#[test]
+fn lyrics_service_url_accepts_only_a_canonical_service_origin_or_exact_ws_path() {
+    for (input, expected) in [
+        ("http://127.0.0.1:3000/", "http://127.0.0.1:3000"),
+        ("ws://[::1]:80/ws", "http://[::1]"),
+        (
+            "wss://EXAMPLE.invalid:8080/ws",
+            "https://example.invalid:8080",
+        ),
+    ] {
+        assert_eq!(
+            parse_service_origin(input)
+                .unwrap()
+                .origin()
+                .ascii_serialization(),
+            expected
+        );
+    }
+    for invalid in [
+        "//host",
+        "file://host",
+        "http:///host",
+        "https://host:",
+        "https://host:0",
+        "https://host:65536",
+        "https://@host",
+        "https://host?",
+        "https://host/#",
+        "https://host/ws",
+        "https://host/./",
+        "ws://host/ws/",
+        "ws://host/%77s",
+        "http://ho\tst",
+        "https://host\\ws",
+        " https://host",
+    ] {
+        assert!(parse_service_origin(invalid).is_err(), "{invalid}");
+    }
+}
+
 const LEGACY_V1_SAMPLE: &str = r##"{
   "schemaVersion": 1,
   "dataSource": {
@@ -283,7 +404,7 @@ fn migrates_real_version_one_config_losslessly_to_v2() -> Result<(), Box<dyn std
         Some("Ctrl+Alt+Shift+F10")
     );
 
-    // 原配置各节点逐项保留，磁盘仅追加默认 multiServer 并将 schemaVersion 置 2。
+    // 原配置各节点逐项保留，磁盘追加语音与歌词默认字段并将 schemaVersion 置 2。
     let mut expected: Value = serde_json::from_str(LEGACY_V1_SAMPLE)?;
     expected["schemaVersion"] = json!(2);
     expected["overlays"]["voice"]["multiServer"] = json!({
@@ -292,6 +413,15 @@ fn migrates_real_version_one_config_losslessly_to_v2() -> Result<(), Box<dyn std
         "maxVisibleUsersPerGroup": 5,
         "maxVisibleUsersTotal": 12,
     });
+    let lyrics_defaults: Value =
+        serde_json::from_str(include_str!("../../../src/types/config.defaults.test.json"))?;
+    for (name, value) in lyrics_defaults["overlays"]["lyrics"].as_object().unwrap() {
+        expected["overlays"]["lyrics"]
+            .as_object_mut()
+            .unwrap()
+            .entry(name.clone())
+            .or_insert_with(|| value.clone());
+    }
     let first_saved = fs::read(directory.path())?;
     let saved: Value = serde_json::from_slice(&first_saved)?;
     assert_eq!(saved, expected);
@@ -779,6 +909,8 @@ fn apply_patch_rejects_out_of_range_unknown_locked_and_secret_fields(
         json!({"dataSource": {"token": "secret"}}),
         json!({"overlays": {"locked": true}}),
         json!({"overlays": {"lyrics": {}}}),
+        json!({"overlays": {"lyrics": {"x": 1}}}),
+        json!({"overlays": {"lyrics": {"locked": true}}}),
         json!({"overlays": {"voice": []}}),
         json!({"overlays": {"voice": {"locked": true}}}),
         json!({"overlays": {"voice": {"x": 1}}}),

@@ -67,6 +67,13 @@ pub(crate) fn build_log_targets(default_level: LevelFilter) -> Targets {
         .with_default(default_level)
         .with_target("tungstenite", LevelFilter::WARN)
         .with_target("tokio_tungstenite", LevelFilter::WARN)
+        // HTTP parser warnings can include server-supplied header values.
+        .with_target("reqwest", LevelFilter::OFF)
+        .with_target("hyper", LevelFilter::OFF)
+        .with_target("hyper_util", LevelFilter::OFF)
+        .with_target("h2", LevelFilter::OFF)
+        .with_target("native_tls", LevelFilter::OFF)
+        .with_target("tokio_native_tls", LevelFilter::OFF)
 }
 
 /// 返回 `%APPDATA%\TeamSpeakOverlay\logs`（支持通过测试注入临时目录）。
@@ -517,6 +524,11 @@ mod tests {
             );
             tracing::warn!(token = "WARN_TOKEN_SECRET", "warn 合成事件");
             tracing::error!(secret = "ERROR_SECRET_VALUE", "error 合成事件");
+            tracing::trace!("X-API-Key: LYRICS_KEY;LYRICS_KEY_SUFFIX");
+            tracing::debug!("Authorization: Bearer LYRICS_AUTH");
+            tracing::info!("Cookie: tsmb_session=LYRICS_SESSION; extra=LYRICS_COOKIE");
+            tracing::warn!("Set-Cookie: tsmb_session=LYRICS_SET_COOKIE; Path=/");
+            tracing::error!("tsmb_session=LYRICS_STANDALONE]LYRICS_STANDALONE_SUFFIX");
             tracing::warn!("multi word apiKey=top secret words trailing-field=keep");
             tracing::warn!(
                 "cross line apiKey=\"cross-line-secret-1\ncross-line-secret-2\" after-field=keep"
@@ -565,6 +577,7 @@ mod tests {
             "完整昵称张三",
             "example.net:9987",
             "UNIQUE_UID_VALUE",
+            "LYRICS_",
         ] {
             assert!(
                 !logs.contains(secret),
@@ -631,6 +644,21 @@ mod tests {
                 targets.would_enable(dep_target, &tracing::Level::ERROR),
                 "{dep_target} ERROR should remain enabled"
             );
+        }
+    }
+
+    #[test]
+    fn http_dependencies_cannot_log_untrusted_header_values_even_at_error_level() {
+        let targets = build_log_targets(LevelFilter::TRACE);
+        for target in [
+            "reqwest",
+            "hyper::proto::h1",
+            "hyper_util",
+            "h2",
+            "native_tls",
+            "tokio_native_tls",
+        ] {
+            assert!(!targets.would_enable(target, &tracing::Level::ERROR));
         }
     }
 }

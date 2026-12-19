@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::ConfigError;
+use super::{lyrics::*, ConfigError};
 
 pub const SCHEMA_VERSION: u32 = 2;
 pub(super) const LEGACY_SCHEMA_VERSION: u32 = 1;
@@ -133,6 +133,28 @@ pub struct LyricsOverlayConfig {
     pub bg_opacity: f64,
     pub scale: f64,
     pub align: OverlayAlign,
+    #[serde(default, deserialize_with = "deserialize_service_origin")]
+    pub service_url: Option<String>,
+    #[serde(default)]
+    pub bot_id: Option<String>,
+    #[serde(default)]
+    pub auth_mode: LyricsAuthMode,
+    #[serde(default)]
+    pub display_mode: LyricsDisplayMode,
+    #[serde(default = "default_font_size")]
+    pub font_size: u8,
+    #[serde(default = "default_primary_color")]
+    pub primary_color: String,
+    #[serde(default = "default_secondary_color")]
+    pub secondary_color: String,
+    #[serde(default = "default_outline_strength")]
+    pub outline_strength: u8,
+    #[serde(default = "default_opacity")]
+    pub opacity: f64,
+    #[serde(default = "default_max_width")]
+    pub max_width: u16,
+    #[serde(default)]
+    pub lock_mode: LyricsLockMode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
@@ -190,6 +212,8 @@ pub struct DataSourcePatch {
 pub struct OverlaysPatch {
     #[serde(default)]
     pub voice: Option<VoiceOverlayPatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lyrics: Option<LyricsOverlayPatch>,
 }
 
 /// 仅包含外观与行为字段的语音悬浮窗补丁。
@@ -253,11 +277,19 @@ impl AppConfigPatch {
                     }
                 }
             }
+            if let Some(lyrics) = overlays.get("lyrics") {
+                if lyrics.as_object().is_none_or(serde_json::Map::is_empty) {
+                    return Err(ConfigError::InvalidStructure);
+                }
+            }
         }
         serde_json::from_value(value).map_err(|_| ConfigError::InvalidStructure)
     }
 
     pub(super) fn apply_to(&self, config: &mut AppConfig) {
+        if let Some(lyrics) = self.overlays.as_ref().and_then(|item| item.lyrics.as_ref()) {
+            lyrics.apply_to(&mut config.overlays.lyrics);
+        }
         if let Some(source) = &self.data_source {
             if let Some(mode) = source.mode {
                 config.data_source.mode = mode;
@@ -346,6 +378,17 @@ impl Default for AppConfig {
                     bg_opacity: 0.58,
                     scale: 1.0,
                     align: OverlayAlign::Left,
+                    service_url: None,
+                    bot_id: None,
+                    auth_mode: LyricsAuthMode::default(),
+                    display_mode: LyricsDisplayMode::default(),
+                    font_size: default_font_size(),
+                    primary_color: default_primary_color(),
+                    secondary_color: default_secondary_color(),
+                    outline_strength: default_outline_strength(),
+                    opacity: default_opacity(),
+                    max_width: default_max_width(),
+                    lock_mode: LyricsLockMode::default(),
                 },
             },
             system: SystemConfig {
@@ -466,7 +509,7 @@ fn validate_common(
             return Err(ConfigError::InvalidField(field));
         }
     }
-    Ok(())
+    lyrics.validate_source_and_appearance()
 }
 
 /// `schemaVersion: 1` 的独立配置模型：仅用于读取旧配置并在显式 `v1 → v2` 迁移前严格校验，

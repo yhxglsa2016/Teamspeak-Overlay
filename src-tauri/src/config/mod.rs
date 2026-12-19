@@ -1,4 +1,5 @@
 pub mod bridge;
+mod lyrics;
 mod model;
 mod persistence;
 
@@ -14,6 +15,8 @@ use std::{
 use serde_json::Value;
 use thiserror::Error;
 
+pub(crate) use lyrics::{parse_service_origin, LyricsAuthMode, LyricsDisplayMode};
+pub(crate) use model::LyricsOverlayConfig;
 pub use model::{
     AppConfig, AppConfigPatch, OverlayAlign, PreferredSource, SystemConfig, VoiceOverlayConfig,
     VoiceOverlayPosition,

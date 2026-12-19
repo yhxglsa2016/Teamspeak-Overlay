@@ -5,7 +5,7 @@ use serde_json::Value;
 const REDACTED: &str = "[REDACTED]";
 
 #[cfg(test)]
-const SECRET_KEYS: [&str; 17] = [
+const SECRET_KEYS: [&str; 21] = [
     "apiKey",
     "token",
     "tokenDpapi",
@@ -23,9 +23,13 @@ const SECRET_KEYS: [&str; 17] = [
     "credentials",
     "cookie",
     "cookies",
+    "X-API-Key",
+    "Set-Cookie",
+    "tsmb_session",
+    "lyricsCredential",
 ];
 
-const SECRET_NORMALIZED_KEYS: [&str; 18] = [
+const SECRET_NORMALIZED_KEYS: [&str; 21] = [
     "apikey",
     "token",
     "tokendpapi",
@@ -44,6 +48,9 @@ const SECRET_NORMALIZED_KEYS: [&str; 18] = [
     "cookie",
     "cookies",
     "setcookie",
+    "xapikey",
+    "tsmbsession",
+    "lyricscredential",
 ];
 
 /// 结构未知的原始载荷字段：无法确认安全性时整体遮蔽。
@@ -456,7 +463,13 @@ fn parse_separator_and_value(
     if pos >= bytes.len() {
         return Some((value_start, value_start, None));
     }
-    let cookie = matches!(normalize_key(key).as_str(), "cookie" | "setcookie");
+    let key_kind = normalize_key(key);
+    if matches!(key_kind.as_str(), "xapikey" | "tsmbsession")
+        && !matches!(bytes[key_end - 1], b'"' | b'\'')
+    {
+        return Some((value_start, line_end(input, pos), None));
+    }
+    let cookie = matches!(key_kind.as_str(), "cookie" | "setcookie");
     let remainder = &input[pos..];
     let delimited = if !remainder.starts_with(REDACTED) && matches!(bytes[pos], b'{' | b'[') {
         Some((container_value_end(input, pos), None))

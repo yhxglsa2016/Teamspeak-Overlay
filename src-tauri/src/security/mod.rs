@@ -1,4 +1,5 @@
 mod dpapi;
+pub(crate) mod lyrics;
 
 #[cfg(test)]
 mod tests;

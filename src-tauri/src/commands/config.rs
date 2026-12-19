@@ -198,6 +198,9 @@ pub async fn update_config(
     let (committed, revision) = available(&store)?
         .update(config)
         .map_err(|error| crate::errors::report_error("保存配置失败", error))?;
+    window
+        .state::<Arc<crate::sources::lyrics::LyricsRuntime>>()
+        .sync_config(revision, &committed.overlays.lyrics);
     apply_runtime_sync(
         &sync_guard,
         revision,
@@ -225,6 +228,9 @@ pub async fn patch_config(
     let (merged, revision) = available(&store)?
         .apply_patch(patch)
         .map_err(|error| crate::errors::report_error("保存配置失败", error))?;
+    window
+        .state::<Arc<crate::sources::lyrics::LyricsRuntime>>()
+        .sync_config(revision, &merged.overlays.lyrics);
     apply_runtime_sync(
         &sync_guard,
         revision,

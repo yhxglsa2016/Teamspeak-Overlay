@@ -16,7 +16,6 @@ use thiserror::Error;
 pub const TS6_API_KEY_FILE: &str = "ts6_apikey.dpapi";
 /// Bridge 共享密钥固定为 256-bit（32 字节）。
 pub const BRIDGE_SECRET_BYTES: usize = 32;
-const TEMP_PREFIX: &str = "ts6_apikey.tmp";
 
 static FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -481,22 +480,7 @@ impl Ts6ApiKeyStore {
             return Err(SecurityError::InvalidSecret);
         }
         let ciphertext = protect_bytes(api_key.as_bytes())?;
-        let directory = self
-            .path
-            .parent()
-            .ok_or(SecurityError::AppDataUnavailable)?;
-        fs::create_dir_all(directory).map_err(|source| SecurityError::Io {
-            operation: "创建密钥存储目录",
-            source,
-        })?;
-        let temp = write_temp(directory, &ciphertext)?;
-        replace(&temp, &self.path).map_err(|source| {
-            remove_incomplete(&temp);
-            SecurityError::Io {
-                operation: "原子替换 TS6 授权密钥文件",
-                source,
-            }
-        })
+        write_secret_atomically(&self.path, "ts6_apikey.tmp", &ciphertext)
     }
 
     /// Remove the stored key. Returns whether a file was deleted.
@@ -512,11 +496,32 @@ impl Ts6ApiKeyStore {
     }
 }
 
-fn write_temp(directory: &Path, bytes: &[u8]) -> Result<PathBuf, SecurityError> {
-    let (path, mut file) = create_temp_file(directory).map_err(|source| SecurityError::Io {
-        operation: "写入密钥临时文件",
+pub(super) fn write_secret_atomically(
+    path: &Path,
+    prefix: &str,
+    ciphertext: &[u8],
+) -> Result<(), SecurityError> {
+    let directory = path.parent().ok_or(SecurityError::AppDataUnavailable)?;
+    fs::create_dir_all(directory).map_err(|source| SecurityError::Io {
+        operation: "创建密钥存储目录",
         source,
     })?;
+    let temp = write_temp(directory, prefix, ciphertext)?;
+    replace(&temp, path).map_err(|source| {
+        remove_incomplete(&temp);
+        SecurityError::Io {
+            operation: "原子替换授权密钥文件",
+            source,
+        }
+    })
+}
+
+fn write_temp(directory: &Path, prefix: &str, bytes: &[u8]) -> Result<PathBuf, SecurityError> {
+    let (path, mut file) =
+        create_temp_file(directory, prefix).map_err(|source| SecurityError::Io {
+            operation: "写入密钥临时文件",
+            source,
+        })?;
     let result = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     if let Err(source) = result {
@@ -529,13 +534,10 @@ fn write_temp(directory: &Path, bytes: &[u8]) -> Result<PathBuf, SecurityError> 
     Ok(path)
 }
 
-fn create_temp_file(directory: &Path) -> io::Result<(PathBuf, fs::File)> {
+fn create_temp_file(directory: &Path, prefix: &str) -> io::Result<(PathBuf, fs::File)> {
     loop {
         let sequence = FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let path = directory.join(format!(
-            "{TEMP_PREFIX}-{}-{sequence}.dpapi",
-            std::process::id()
-        ));
+        let path = directory.join(format!("{prefix}-{}-{sequence}.dpapi", std::process::id()));
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)

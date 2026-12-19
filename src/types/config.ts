@@ -56,6 +56,17 @@ export interface LyricsOverlayConfig {
   bgOpacity: number;
   scale: number;
   align: OverlayAlign;
+  serviceUrl: string | null;
+  botId: string | null;
+  authMode: "apiKey" | "session";
+  displayMode: "doubleLine" | "singleLine";
+  fontSize: number;
+  primaryColor: string;
+  secondaryColor: string;
+  outlineStrength: number;
+  opacity: number;
+  maxWidth: number;
+  lockMode: "linked" | "independent";
 }
 
 export interface SystemConfig {
@@ -96,6 +107,7 @@ export interface AppConfigPatch {
   dataSource?: DataSourceConfigPatch;
   overlays?: {
     voice?: VoiceOverlayConfigPatch;
+    lyrics?: Partial<Omit<LyricsOverlayConfig, "visible" | "x" | "y" | "monitorId">>;
   };
 }
 
@@ -147,6 +159,17 @@ export function createDefaultConfig(): AppConfig {
         bgOpacity: 0.58,
         scale: 1,
         align: "left",
+        serviceUrl: null,
+        botId: null,
+        authMode: "apiKey",
+        displayMode: "doubleLine",
+        fontSize: 28,
+        primaryColor: "#FFFFFF",
+        secondaryColor: "#CFD4E0",
+        outlineStrength: 2,
+        opacity: 1,
+        maxWidth: 960,
+        lockMode: "linked",
       },
     },
     system: {

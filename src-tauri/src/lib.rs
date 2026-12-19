@@ -126,6 +126,9 @@ pub(crate) fn shutdown_app(app: &AppHandle) {
     }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        if let Some(lyrics) = app.try_state::<Arc<sources::lyrics::LyricsRuntime>>() {
+            lyrics.shutdown().await;
+        }
         let patch = match tokio::time::timeout(Duration::from_millis(1200), pending_config).await {
             Ok(result) => result.ok().flatten(),
             Err(_) => {
@@ -191,6 +194,11 @@ pub fn run() -> Result<(), StartupError> {
         commands::overlay::reset_voice_overlay_position,
         commands::overlay::recover_voice_overlay_topmost,
         commands::overlay::set_voice_overlay_content_size,
+        commands::lyrics::get_lyrics_snapshot,
+        commands::lyrics::get_lyrics_status,
+        commands::lyrics::set_lyrics_credential,
+        commands::lyrics::clear_lyrics_credential,
+        commands::lyrics::reconnect_lyrics,
         commands::config::get_config,
         commands::config::update_config,
         commands::config::patch_config,
@@ -237,6 +245,13 @@ pub fn run() -> Result<(), StartupError> {
                 }
             };
             let config_ready = config.is_ok();
+            app.manage(Arc::new(sources::lyrics::LyricsRuntime::new(
+                tauri::async_runtime::handle().inner().clone(),
+                config_ready
+                    .then(security::lyrics::LyricsCredentialStore::open_app_data)
+                    .flatten(),
+                &initial_config.overlays.lyrics,
+            )));
             app.manage(config);
             app.manage(commands::config::ConfigSyncCoordinator::new());
             let initial_source_mode: domain::DataSourceMode =
@@ -528,6 +543,11 @@ mod tests {
                 "allow-set-voice-overlay-visible",
                 "allow-reset-voice-overlay-position",
                 "allow-recover-voice-overlay-topmost",
+                "allow-get-lyrics-snapshot",
+                "allow-get-lyrics-status",
+                "allow-set-lyrics-credential",
+                "allow-clear-lyrics-credential",
+                "allow-reconnect-lyrics",
                 "allow-get-config",
                 "allow-update-config",
                 "allow-patch-config",
