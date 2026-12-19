@@ -334,6 +334,11 @@ impl Driver {
             syncing: false,
             last_error: self.auth_state.last_error.clone(),
         };
+        if !post_auth || self.session.current_connection_id().is_none() {
+            if let Err(error) = self.coordinator.sync_current_ts6(None, self.now_ms()) {
+                tracing::warn!(%error, "清理 TS6 当前连接投影失败");
+            }
+        }
         if !status.ready {
             self.arbiter_session_id = None;
         }
@@ -493,11 +498,8 @@ impl Driver {
         reason: String,
         now: u64,
     ) {
-        let Some(session_id) = session_id else {
-            return;
-        };
         let delta = crate::domain::VoiceDeltaEvent {
-            session_id,
+            session_id: session_id.unwrap_or_default(),
             revision: 0,
             sequence: 0,
             kind,
@@ -511,6 +513,12 @@ impl Driver {
             source: None,
             server_label: None,
         };
+        if let Err(error) = self.coordinator.update_current_ts6(&delta, &reason) {
+            tracing::warn!(%error, "提交 TS6 当前连接增量失败");
+        }
+        if session_id.is_none() {
+            return;
+        }
         if let Err(error) = self
             .coordinator
             .submit_delta(DataSourceKind::Ts6, delta, Some(reason))
@@ -594,9 +602,18 @@ impl Driver {
 
         let session_id = self.arbiter_session_id;
         for output in outputs {
+            let is_reset = matches!(&output, SessionOutput::Reset(_));
             match output {
-                SessionOutput::Reset(_) => {}
-                SessionOutput::Snapshot(view) => {
+                SessionOutput::Reset(view) | SessionOutput::Snapshot(view) => {
+                    if view.connection_id.is_some() {
+                        let baseline = view.clone().into_snapshot(DecimalId(0), 0);
+                        if let Err(error) = self.coordinator.sync_current_ts6(Some(baseline), now) {
+                            tracing::warn!(%error, "提交 TS6 当前连接基线失败");
+                        }
+                    }
+                    if is_reset {
+                        continue;
+                    }
                     if let Some(session_id) = session_id {
                         let snapshot = view.into_snapshot(session_id, 0);
                         if let Err(error) = self

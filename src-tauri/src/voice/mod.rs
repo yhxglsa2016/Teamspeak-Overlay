@@ -19,7 +19,7 @@ pub enum SessionReset {
     Invalidated,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum MemberChange {
     Upsert {
         member: ChannelMember,
@@ -88,6 +88,7 @@ pub struct VoiceStateStore {
     state: Mutex<State>,
     publish: Box<Publish>,
     publish_collection: Box<collection::PublishCollection>,
+    collection_deadline: tokio::sync::watch::Sender<Option<u64>>,
 }
 
 impl Default for VoiceStateStore {
@@ -111,6 +112,7 @@ impl VoiceStateStore {
             state: Mutex::default(),
             publish: Box::new(publish),
             publish_collection: Box::new(publish_collection),
+            collection_deadline: tokio::sync::watch::channel(None).0,
         }
     }
 

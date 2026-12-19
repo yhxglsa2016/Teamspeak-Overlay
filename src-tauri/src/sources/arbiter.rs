@@ -4,15 +4,18 @@
 //! 并将仲裁结果同步提交至 [`VoiceStateStore`]。所有时间相关判断均使用外部传入的
 //! `now_ms`，不读取系统时钟，便于确定性测试全部时间边界。
 
+pub(crate) mod collection;
+
 use std::sync::Arc;
 
 use thiserror::Error;
 
 use crate::domain::{
-    ChannelActivityEvent, DataSourceKind, DataSourceMode, DecimalId, SourceStatus, SyncState,
-    TalkStatus, Ts3Status, Ts6Status, VoiceDeltaEvent, VoiceDeltaKind, VoiceSnapshot,
+    ChannelActivityEvent, ConnectionSource, DataSourceKind, DataSourceMode, DecimalId,
+    SourceStatus, SyncState, TalkStatus, Ts3Status, Ts6Status, VoiceCollectionLayout,
+    VoiceDeltaEvent, VoiceDeltaKind, VoiceSnapshot,
 };
-use crate::voice::{MemberChange, SessionReset, StoreError, VoiceStateStore};
+use crate::voice::{CollectionClock, MemberChange, SessionReset, StoreError, VoiceStateStore};
 
 use super::status::{
     delta_self_talk_status, is_actual_talk, is_real_source, snapshot_self_talking, PreferredSource,
@@ -149,6 +152,7 @@ pub struct SourceArbiter {
     real_active_since_ms: Option<u64>,
     last_self_talk_ms: SelfTalkTracker,
     last_evaluated_ms: u64,
+    collection: Option<(VoiceCollectionLayout, CollectionClock)>,
 }
 
 impl SourceArbiter {
@@ -175,6 +179,7 @@ impl SourceArbiter {
             real_active_since_ms: None,
             last_self_talk_ms: SelfTalkTracker::default(),
             last_evaluated_ms: 0,
+            collection: None,
         }
     }
 
@@ -250,8 +255,14 @@ impl SourceArbiter {
         }
     }
 
-    fn push_status(&self) -> Result<(), ArbiterError> {
-        self.store.update_source_status(self.build_status())?;
+    fn push_status(&self, now: u64) -> Result<(), ArbiterError> {
+        let status = self.build_status();
+        if let Some((layout, clock)) = &self.collection {
+            self.store
+                .configure_collection(status, layout, self.default_preferred, clock, now)?;
+        } else {
+            self.store.update_source_status(status)?;
+        }
         Ok(())
     }
 
@@ -327,6 +338,18 @@ impl SourceArbiter {
         self.reconcile(now_ms)
     }
 
+    pub(crate) fn apply_voice_config(
+        &mut self,
+        mode: DataSourceMode,
+        default_preferred: PreferredSource,
+        layout: VoiceCollectionLayout,
+        clock: CollectionClock,
+        now: u64,
+    ) -> Result<ArbiterOutcome, ArbiterError> {
+        self.collection = Some((layout, clock));
+        self.apply_data_source_config(mode, default_preferred, now)
+    }
+
     pub fn set_mode(
         &mut self,
         mode: DataSourceMode,
@@ -358,6 +381,13 @@ impl SourceArbiter {
         status: Ts3Status,
         now_ms: u64,
     ) -> Result<ArbiterOutcome, ArbiterError> {
+        if !status.in_server {
+            self.store
+                .sync_legacy_voice_baseline(ConnectionSource::Ts3, None, now_ms)?;
+        } else if !status.ready {
+            self.store
+                .mark_legacy_voice_syncing(ConnectionSource::Ts3, now_ms)?;
+        }
         self.apply_status_update(SourceStatusUpdate::Ts3(status), now_ms)
     }
 
@@ -495,7 +525,7 @@ impl SourceArbiter {
             };
             return self.switch_active(decision, now_ms, reason);
         }
-        self.push_status()?;
+        self.push_status(now_ms)?;
         Ok(ArbiterOutcome::empty(self.active_source, self.session_id))
     }
 
@@ -526,7 +556,7 @@ impl SourceArbiter {
             }
             DataSourceKind::Mock => {}
         }
-        self.push_status()?;
+        self.push_status(now_ms)?;
         self.restore_ts3_snapshot(now_ms)?;
 
         let mut resync_requests = Vec::new();
@@ -578,6 +608,13 @@ impl SourceArbiter {
         if new_self_talk {
             self.last_self_talk_ms.record(DataSourceKind::Ts3, now_ms);
         }
+        if self.collection.is_some() {
+            self.store.sync_legacy_voice_baseline(
+                ConnectionSource::Ts3,
+                Some(snapshot.clone()),
+                now_ms,
+            )?;
+        }
         self.ts3_snapshot = Some(snapshot);
         self.ts3 = status;
         let previous_session = self.session_id;
@@ -598,6 +635,8 @@ impl SourceArbiter {
     ) -> Result<ArbiterOutcome, ArbiterError> {
         self.ensure_initialized(now_ms)?;
         // 分片同步可能沿用原语音会话。缓存仅用于比较发言轮次，TS3 未就绪时不会参与仲裁。
+        self.store
+            .mark_legacy_voice_syncing(ConnectionSource::Ts3, now_ms)?;
         self.ts3 = status;
         self.reconcile(now_ms)
     }
@@ -652,6 +691,10 @@ impl SourceArbiter {
             _ => return Ok(self.dropped_outcome()),
         }
         snapshot.updated_at_ms = now_ms;
+        if let Some(change) = legacy_member_change(&delta, reason.as_deref()) {
+            self.store
+                .apply_legacy_voice_change(ConnectionSource::Ts3, change, now_ms)?;
+        }
         if let Some(status) = self_talk {
             let outcome = self.report_self_talk(DataSourceKind::Ts3, status, now_ms)?;
             if !outcome.resync_requests.is_empty() {
@@ -687,6 +730,13 @@ impl SourceArbiter {
             return Ok(self.dropped_outcome());
         };
         self.session_ready = stored.sync_state == SyncState::Ready;
+        if input.source == DataSourceKind::Mock && self.collection.is_some() {
+            self.store.sync_legacy_voice_baseline(
+                ConnectionSource::Mock,
+                Some(stored.clone()),
+                now_ms,
+            )?;
+        }
         if self.session_ready && is_real_source(input.source) && snapshot_self_talking(&stored) {
             self.last_self_talk_ms.record(input.source, now_ms);
             self.last_evaluated_ms = self.last_evaluated_ms.max(now_ms);
@@ -713,43 +763,10 @@ impl SourceArbiter {
         }
 
         let current = self.store.snapshot()?;
-        let change = match input.delta.kind {
-            VoiceDeltaKind::MemberJoined => match input.delta.member.clone() {
-                Some(member) => MemberChange::Upsert {
-                    member,
-                    reason: input
-                        .reason
-                        .clone()
-                        .unwrap_or_else(|| "member_joined".to_string()),
-                },
-                None => return Ok(self.dropped_outcome()),
-            },
-            VoiceDeltaKind::MemberLeft => MemberChange::Remove {
-                member_id: input.delta.member_id.clone(),
-                reason: input
-                    .reason
-                    .clone()
-                    .unwrap_or_else(|| "member_left".to_string()),
-            },
-            VoiceDeltaKind::TalkChanged | VoiceDeltaKind::MemberUpdated => {
-                if let Some(patch) = input.delta.patch.clone() {
-                    MemberChange::Update {
-                        member_id: input.delta.member_id.clone(),
-                        patch,
-                    }
-                } else if let Some(member) = input.delta.member.clone() {
-                    MemberChange::Upsert {
-                        member,
-                        reason: input
-                            .reason
-                            .clone()
-                            .unwrap_or_else(|| "member_updated".to_string()),
-                    }
-                } else {
-                    return Ok(self.dropped_outcome());
-                }
-            }
+        let Some(change) = legacy_member_change(&input.delta, input.reason.as_deref()) else {
+            return Ok(self.dropped_outcome());
         };
+        let mock_change = (input.source == DataSourceKind::Mock).then(|| change.clone());
 
         let self_talk = delta_self_talk_status(&input.delta, Some(&current));
         if self
@@ -758,6 +775,10 @@ impl SourceArbiter {
             .is_none()
         {
             return Ok(self.dropped_outcome());
+        }
+        if let Some(change) = mock_change {
+            self.store
+                .apply_legacy_voice_change(ConnectionSource::Mock, change, now_ms)?;
         }
         if let Some(status) = self_talk {
             if is_real_source(input.source) && is_actual_talk(status) {
@@ -910,7 +931,7 @@ impl SourceArbiter {
             .reset_session(SessionReset::Syncing(source), now_ms)?;
         self.session_id = session.session_id;
         self.session_ready = false;
-        self.push_status()?;
+        self.push_status(now_ms)?;
         self.restore_ts3_snapshot(now_ms)?;
         let mut outcome = ArbiterOutcome::empty(self.active_source, self.session_id);
         outcome.resync_requests.push(SourceResyncRequest {
@@ -942,6 +963,37 @@ impl SourceArbiter {
         }
         self.reconcile(now_ms)
     }
+}
+
+pub(crate) fn legacy_member_change(
+    delta: &VoiceDeltaEvent,
+    reason: Option<&str>,
+) -> Option<MemberChange> {
+    let reason = |fallback: &str| reason.unwrap_or(fallback).to_owned();
+    let change = match delta.kind {
+        VoiceDeltaKind::MemberJoined => MemberChange::Upsert {
+            member: delta.member.clone()?,
+            reason: reason("member_joined"),
+        },
+        VoiceDeltaKind::MemberLeft => MemberChange::Remove {
+            member_id: delta.member_id.clone(),
+            reason: reason("member_left"),
+        },
+        VoiceDeltaKind::TalkChanged | VoiceDeltaKind::MemberUpdated => {
+            if let Some(patch) = delta.patch.clone() {
+                MemberChange::Update {
+                    member_id: delta.member_id.clone(),
+                    patch,
+                }
+            } else {
+                MemberChange::Upsert {
+                    member: delta.member.clone()?,
+                    reason: reason("member_updated"),
+                }
+            }
+        }
+    };
+    Some(change)
 }
 
 #[cfg(test)]

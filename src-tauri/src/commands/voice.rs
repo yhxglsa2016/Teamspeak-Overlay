@@ -101,6 +101,34 @@ fn voice_connections_for_window(
     store.voice_connections().map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+pub(crate) fn set_voice_connection_hidden(
+    window: WebviewWindow,
+    store: State<'_, Arc<VoiceStateStore>>,
+    key: ConnectionKey,
+    hidden: bool,
+) -> Result<(), String> {
+    set_connection_hidden_for_window(window.label(), &store, &key, hidden)
+}
+
+fn set_connection_hidden_for_window(
+    label: &str,
+    store: &VoiceStateStore,
+    key: &ConnectionKey,
+    hidden: bool,
+) -> Result<(), String> {
+    WindowRole::Main.require(label)?;
+    if key.connection_id.0 != 0
+        && store
+            .set_connection_hidden(key, hidden)
+            .map_err(|error| error.to_string())?
+    {
+        Ok(())
+    } else {
+        Err("语音连接已失效".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,5 +145,53 @@ mod tests {
             voice_connections_for_window(OVERLAY_VOICE, &store),
             Err(crate::window_auth::WindowAccessDenied.into()),
         );
+    }
+    #[test]
+    fn hiding_requires_main_and_rejects_noncanonical_stale_or_wrong_source_keys() {
+        use crate::domain::{ConnectionSource, DecimalU64, SyncState};
+        use crate::voice::ConnectionSnapshotInput;
+
+        let store = VoiceStateStore::default();
+        let group = store
+            .open_connection(
+                ConnectionSource::Ts6,
+                ConnectionSnapshotInput {
+                    sync_state: SyncState::Ready,
+                    in_server: true,
+                    channel_id: Some(DecimalU64(1)),
+                    ..ConnectionSnapshotInput::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            set_connection_hidden_for_window(OVERLAY_VOICE, &store, &group.key, true),
+            Err(crate::window_auth::WindowAccessDenied.into())
+        );
+        assert!(!store.voice_connections().unwrap().connections[0].hidden);
+        for _ in 0..2 {
+            assert!(set_connection_hidden_for_window(MAIN, &store, &group.key, true).is_ok());
+        }
+        assert!(store.voice_connections().unwrap().connections[0].hidden);
+        let wrong_source = ConnectionKey {
+            source: ConnectionSource::Ts3,
+            ..group.key.clone()
+        };
+        assert!(set_connection_hidden_for_window(MAIN, &store, &wrong_source, false).is_err());
+        for id in ["01", "18446744073709551616", "+1", " 1", "1.0"] {
+            assert!(serde_json::from_value::<ConnectionKey>(serde_json::json!({
+                "source": "ts6", "connectionId": id
+            }))
+            .is_err());
+        }
+        let zero = ConnectionKey {
+            connection_id: DecimalU64(0),
+            ..group.key.clone()
+        };
+        assert!(set_connection_hidden_for_window(MAIN, &store, &zero, false).is_err());
+        assert!(set_connection_hidden_for_window(MAIN, &store, &group.key, false).is_ok());
+        assert!(!store.voice_connections().unwrap().connections[0].hidden);
+        store.remove_connection(&group.key).unwrap();
+        assert!(set_connection_hidden_for_window(MAIN, &store, &group.key, false).is_err());
+        assert!(store.voice_connections().unwrap().connections.is_empty());
     }
 }

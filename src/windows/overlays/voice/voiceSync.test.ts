@@ -95,6 +95,28 @@ describe("voice sync", () => {
     ]);
   });
 
+  it("keeps the single-session subscriber isolated from collection IPC", async () => {
+    const h = harness();
+    await vi.waitFor(() => expect(h.requests).toHaveLength(1));
+    h.requests[0].resolve({ snapshot, sequence: 0 });
+    await h.subscription.ready;
+
+    const key = { source: "mock", connectionId: "2" };
+    const version = { viewEpoch: "1", collectionRevision: "3" };
+    h.emit(voiceEvents.snapshot, { ...version, group: { key, snapshot, sequence: "0" } });
+    h.emit(voiceEvents.delta, { ...delta, ...version, key, revision: "10", sequence: "1" });
+    h.emit(voiceEvents.activity, { ...activity, ...version, key });
+    expect(h.requests).toHaveLength(1);
+    expect(h.states).toHaveLength(1);
+    expect(h.onError).not.toHaveBeenCalled();
+
+    h.emit(voiceEvents.delta, delta);
+    h.emit(voiceEvents.activity, activity);
+    expect(h.states.at(-1)?.sequence).toBe(1);
+    expect(h.states.at(-1)?.activities).toEqual([activity]);
+    h.subscription.dispose();
+  });
+
   it("merges absence, false and null and ignores repeated or stale deltas", () => {
     const ready = receiveSnapshot(initialVoiceState, snapshot);
     const next = receiveDelta(ready, delta);

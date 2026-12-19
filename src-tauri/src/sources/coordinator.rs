@@ -7,27 +7,27 @@
 
 use std::{
     sync::{Arc, Mutex, MutexGuard},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use tokio::{sync::watch, task::JoinHandle};
 
 use crate::domain::{
-    DataSourceKind, DataSourceMode, DecimalId, SourceStatus, TalkStatus, Ts3Status, Ts6Status,
-    VoiceDeltaEvent, VoiceSnapshot,
+    ConnectionSource, DataSourceKind, DataSourceMode, DecimalId, SourceStatus, TalkStatus,
+    Ts3Status, Ts6Status, VoiceCollectionLayout, VoiceDeltaEvent, VoiceSnapshot,
 };
 use crate::sources::arbiter::{
-    ArbiterError, ArbiterOutcome, ResyncReason, SessionResetTrigger, SourceArbiter,
-    SourceResyncRequest,
+    legacy_member_change, ArbiterError, ArbiterOutcome, ResyncReason, SessionResetTrigger,
+    SourceArbiter, SourceResyncRequest,
 };
 use crate::sources::status::{PreferredSource, SourceDeltaInput, SourceSnapshotInput};
-use crate::voice::{StoreError, VoiceStateStore};
+use crate::voice::{CollectionClock, StoreError, VoiceStateStore};
 
 const DEADLINE_TIMER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 const DEADLINE_TIMER_ABORT_JOIN_TIMEOUT: Duration = Duration::from_millis(50);
 
 type ResyncHandler = Arc<dyn Fn(SourceResyncRequest) + Send + Sync>;
-type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+type Clock = CollectionClock;
 
 struct CoordinatorInner {
     arbiter: SourceArbiter,
@@ -38,7 +38,7 @@ struct CoordinatorInner {
 pub struct SourceCoordinator {
     store: Arc<VoiceStateStore>,
     inner: Mutex<CoordinatorInner>,
-    clock: Option<Clock>,
+    clock: Clock,
     deadline_tx: watch::Sender<Option<u64>>,
 }
 
@@ -108,20 +108,22 @@ impl SourceCoordinator {
     ) -> Self {
         let arbiter = SourceArbiter::with_options(Arc::clone(&store), mode, default_preferred);
         let (deadline_tx, _) = watch::channel(None);
+        let epoch_ms = unix_ms();
+        let started = Instant::now();
         Self {
             store,
             inner: Mutex::new(CoordinatorInner {
                 arbiter,
                 resync_handlers: Vec::new(),
             }),
-            clock: None,
+            clock: Arc::new(move || epoch_ms.saturating_add(started.elapsed().as_millis() as u64)),
             deadline_tx,
         }
     }
 
     /// 注入可替换时钟（用于确定性测试）。
     pub fn with_clock(mut self, clock: Clock) -> Self {
-        self.clock = Some(clock);
+        self.clock = clock;
         self
     }
 
@@ -152,52 +154,47 @@ impl SourceCoordinator {
         let handle = tokio::runtime::Handle::try_current().map_err(|_| StoreError::Unavailable)?;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let mut deadline_rx = self.deadline_tx.subscribe();
-        let coordinator = Arc::clone(self);
+        let mut collection_rx = self.store.collection_deadlines();
+        let coordinator = Arc::downgrade(self);
         let join = handle.spawn(async move {
             loop {
                 if *shutdown_rx.borrow() {
                     break;
                 }
-                let deadline = *deadline_rx.borrow_and_update();
-                match deadline {
-                    None => {
-                        tokio::select! {
-                            biased;
-                            changed = shutdown_rx.changed() => {
-                                if changed.is_err() || *shutdown_rx.borrow() {
-                                    break;
-                                }
-                            }
-                            changed = deadline_rx.changed() => {
-                                if changed.is_err() {
-                                    break;
-                                }
-                            }
+                let legacy_deadline = *deadline_rx.borrow_and_update();
+                let collection_deadline = *collection_rx.borrow_and_update();
+                let deadline = legacy_deadline.into_iter().chain(collection_deadline).min();
+                let Some(current) = coordinator.upgrade() else {
+                    break;
+                };
+                let now = current.now_ms();
+                drop(current);
+                let sleep = async {
+                    match deadline {
+                        Some(deadline) => {
+                            tokio::time::sleep(Duration::from_millis(deadline.saturating_sub(now)))
+                                .await
                         }
+                        None => std::future::pending().await,
                     }
-                    Some(deadline_ms) => {
-                        let now_ms = coordinator.now_ms();
-                        let wait_ms = deadline_ms.saturating_sub(now_ms);
-                        let sleep_fut = tokio::time::sleep(Duration::from_millis(wait_ms));
-                        tokio::pin!(sleep_fut);
-                        tokio::select! {
-                            biased;
-                            changed = shutdown_rx.changed() => {
-                                if changed.is_err() || *shutdown_rx.borrow() {
-                                    break;
-                                }
-                            }
-                            changed = deadline_rx.changed() => {
-                                if changed.is_err() {
-                                    break;
-                                }
-                            }
-                            _ = &mut sleep_fut => {
-                                let fire_now = coordinator.now_ms().max(deadline_ms);
-                                if let Err(error) = coordinator.arbitrate_if_due(fire_now) {
-                                    tracing::warn!(%error, "多源仲裁到期自动重算失败");
-                                }
-                            }
+                };
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() { break; }
+                    }
+                    changed = deadline_rx.changed() => {
+                        if changed.is_err() { break; }
+                    }
+                    changed = collection_rx.changed() => {
+                        if changed.is_err() { break; }
+                    }
+                    _ = sleep => {
+                        let Some(current) = coordinator.upgrade() else { break };
+                        let fire_now = current.now_ms().max(deadline.expect("scheduled timer"));
+                        if let Err(error) = current.arbitrate_if_due(fire_now) {
+                            tracing::warn!(%error, "多源仲裁到期自动重算失败");
+                            break;
                         }
                     }
                 }
@@ -226,7 +223,7 @@ impl SourceCoordinator {
     }
 
     fn now_ms(&self) -> u64 {
-        self.clock.as_ref().map_or_else(unix_ms, |clock| clock())
+        (self.clock)()
     }
 
     pub(crate) fn current_time_ms(&self) -> u64 {
@@ -264,7 +261,7 @@ impl SourceCoordinator {
             .initialize(now_ms)
             .map_err(map_arbiter_error)?;
         self.after_arbiter_locked(&inner, &outcome);
-        Ok(inner.arbiter.status())
+        self.store.source_status()
     }
 
     /// 在同一次加锁内原子更新数据源切换模式与默认优先源，仅执行一次仲裁提交。
@@ -288,7 +285,28 @@ impl SourceCoordinator {
             .apply_data_source_config(mode, default_preferred, now_ms)
             .map_err(map_arbiter_error)?;
         self.after_arbiter_locked(&inner, &outcome);
-        Ok(inner.arbiter.status())
+        self.store.source_status()
+    }
+
+    pub(crate) fn apply_voice_config(
+        &self,
+        mode: DataSourceMode,
+        preferred: PreferredSource,
+        layout: VoiceCollectionLayout,
+    ) -> Result<SourceStatus, StoreError> {
+        let mut inner = self.lock()?;
+        let outcome = inner
+            .arbiter
+            .apply_voice_config(
+                mode,
+                preferred,
+                layout,
+                Arc::clone(&self.clock),
+                self.now_ms(),
+            )
+            .map_err(map_arbiter_error)?;
+        self.after_arbiter_locked(&inner, &outcome);
+        self.store.source_status()
     }
 
     /// 更新数据源切换模式并立即重新仲裁。
@@ -300,7 +318,7 @@ impl SourceCoordinator {
             .set_mode(mode, now)
             .map_err(map_arbiter_error)?;
         self.after_arbiter_locked(&inner, &outcome);
-        Ok(inner.arbiter.status())
+        self.store.source_status()
     }
 
     pub fn set_default_preferred(
@@ -321,7 +339,33 @@ impl SourceCoordinator {
             .set_default_preferred(default_preferred, now_ms)
             .map_err(map_arbiter_error)?;
         self.after_arbiter_locked(&inner, &outcome);
-        Ok(inner.arbiter.status())
+        self.store.source_status()
+    }
+
+    pub(crate) fn sync_current_ts6(
+        &self,
+        snapshot: Option<VoiceSnapshot>,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let _guard = self.lock()?;
+        self.store
+            .sync_legacy_voice_baseline(ConnectionSource::Ts6, snapshot, now)
+    }
+
+    pub(crate) fn update_current_ts6(
+        &self,
+        delta: &VoiceDeltaEvent,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        let _guard = self.lock()?;
+        if let Some(change) = legacy_member_change(delta, Some(reason)) {
+            self.store.apply_legacy_voice_change(
+                ConnectionSource::Ts6,
+                change,
+                delta.timestamp_ms,
+            )?;
+        }
+        Ok(())
     }
 
     /// 提交 TS6 适配器状态并重新仲裁；触发激活/切换时向 TS6 运行时派发重同步请求。
@@ -340,7 +384,7 @@ impl SourceCoordinator {
             .update_ts6_status(status, now_ms)
             .map_err(map_arbiter_error)?;
         self.after_arbiter_locked(&inner, &outcome);
-        Ok(inner.arbiter.status())
+        self.store.source_status()
     }
 
     /// 提交 TS3 适配器状态并重新仲裁；触发激活/切换时向对应适配器派发重同步请求。
@@ -359,7 +403,7 @@ impl SourceCoordinator {
             .update_ts3_status(status, now_ms)
             .map_err(map_arbiter_error)?;
         self.after_arbiter_locked(&inner, &outcome);
-        Ok(inner.arbiter.status())
+        self.store.source_status()
     }
 
     pub(crate) fn accept_ts3_snapshot(
@@ -427,7 +471,12 @@ impl SourceCoordinator {
     /// 返回下一次需要到期重算仲裁的精确时刻（毫秒时间戳），无需定时重算时为 `None`。
     pub fn next_arbitration_deadline_ms(&self) -> Result<Option<u64>, StoreError> {
         let inner = self.lock()?;
-        Ok(inner.arbiter.next_recompute_deadline_ms())
+        Ok(inner
+            .arbiter
+            .next_recompute_deadline_ms()
+            .into_iter()
+            .chain(*self.store.collection_deadlines().borrow())
+            .min())
     }
 
     /// 若已到达或超过下一次重算时刻，立即触发一次仲裁重算并派发必要的重同步请求。
@@ -441,7 +490,8 @@ impl SourceCoordinator {
             let outcome = inner.arbiter.arbitrate(now_ms).map_err(map_arbiter_error)?;
             self.after_arbiter_locked(&inner, &outcome);
         }
-        Ok(inner.arbiter.status())
+        self.store.arbitrate_collection_if_due(now_ms)?;
+        self.store.source_status()
     }
 
     /// 提交当前活动数据源的完整快照。
@@ -526,6 +576,7 @@ impl SourceCoordinator {
         let mut inner = self.lock()?;
         let already_mock = inner.arbiter.status().mock_enabled;
         let outcome = if fresh && already_mock {
+            self.store.clear_mock_connections()?;
             inner
                 .arbiter
                 .notify_self_channel_changed(DataSourceKind::Mock, now_ms)
@@ -555,7 +606,7 @@ impl SourceCoordinator {
             .set_mock_enabled(false, now_ms)
             .map_err(map_arbiter_error)?;
         self.after_arbiter_locked(&inner, &outcome);
-        Ok(inner.arbiter.status())
+        self.store.source_status()
     }
 }
 
@@ -864,3 +915,7 @@ mod tests {
             .expect("ArbiterDeadlineTimer 应在 1s 内干净停止");
     }
 }
+
+#[cfg(test)]
+#[path = "coordinator/collection_tests.rs"]
+mod collection_tests;

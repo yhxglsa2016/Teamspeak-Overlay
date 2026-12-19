@@ -23,6 +23,7 @@ fn main() -> tauri_build::Result<()> {
             "get_voice_collection",
             "get_voice_group",
             "get_voice_connections",
+            "set_voice_connection_hidden",
             "get_source_status",
             "record_perf_frame",
             "get_mock_state",

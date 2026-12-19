@@ -212,7 +212,9 @@ export function subscribeVoice(
     handler: (payload: Payloads[K]) => void,
   ) {
     const stop = await transport.listen(name, (payload) => {
-      if (!disposed) handler(payload);
+      // Collection IPC shares the event names with the single-session overlay.
+      // This subscriber only consumes the legacy payloads during the transition.
+      if (!disposed && !("group" in payload) && !("key" in payload)) handler(payload);
     });
     if (disposed) stop();
     else unlisten.push(stop);

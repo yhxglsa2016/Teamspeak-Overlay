@@ -203,6 +203,7 @@ pub fn run() -> Result<(), StartupError> {
         commands::voice::get_voice_collection,
         commands::voice::get_voice_group,
         commands::voice::get_voice_connections,
+        commands::voice::set_voice_connection_hidden,
         commands::voice::get_source_status,
         voice::perf::record_perf_frame,
         commands::mock::get_mock_state,
@@ -243,6 +244,7 @@ pub fn run() -> Result<(), StartupError> {
             };
             let initial_voice = initial_config.overlays.voice.clone();
             let initial_voice_visible = initial_voice.visible;
+            let initial_layout = commands::config::voice_collection_layout(&initial_voice);
             let overlay_manager = overlay::OverlayManager::new(app.handle().clone(), initial_voice);
             app.manage(overlay_manager);
 
@@ -299,6 +301,13 @@ pub fn run() -> Result<(), StartupError> {
             ));
             if let Err(error) = coordinator.initialize() {
                 tracing::warn!(%error, "初始化多源仲裁器失败");
+            }
+            if let Err(error) = coordinator.apply_voice_config(
+                initial_source_mode,
+                initial_preferred,
+                initial_layout,
+            ) {
+                tracing::warn!(%error, "初始化语音展示策略失败");
             }
             app.manage(Arc::clone(&coordinator));
             app.manage(Arc::clone(&voice_store));
@@ -533,6 +542,7 @@ mod tests {
                 "allow-get-voice-collection",
                 "allow-get-voice-group",
                 "allow-get-voice-connections",
+                "allow-set-voice-connection-hidden",
                 "allow-get-source-status",
                 "allow-get-mock-state",
                 "allow-start-mock-preset",

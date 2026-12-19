@@ -24,6 +24,7 @@
     "allow-get-voice-collection",
     "allow-get-voice-group",
     "allow-get-voice-connections",
+    "allow-set-voice-connection-hidden",
     "allow-get-source-status",
     "allow-get-mock-state",
     "allow-start-mock-preset",

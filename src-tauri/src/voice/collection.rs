@@ -1,15 +1,21 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use serde::Serialize;
 
 use crate::domain::{
-    ActivityKind, ChannelMember, ConnectionKey, ConnectionSource, DataSourceMode, DecimalU64,
-    MicEvidence, SourceStatus, SyncState, VoiceCollectionDeltaEvent, VoiceCollectionDeltaKind,
-    VoiceCollectionEvent, VoiceCollectionGroup, VoiceCollectionGroupSnapshot,
-    VoiceCollectionLayout, VoiceCollectionRemovalBarrier, VoiceCollectionSnapshot,
-    VoiceCollectionVersion, VoiceConnectionStatus, VoiceConnectionsSnapshot, VoiceDeltaKind,
-    VoiceGroupCursor, VoiceGroupRecoveryRequest, VoiceGroupRecoveryResponse,
-    RECONNECTING_PLACEHOLDER_TTL_MS,
+    ActivityKind, ChannelMember, ConnectionKey, ConnectionSource, DataSourceMode, DecimalId,
+    DecimalU64, MicEvidence, SourceStatus, SyncState, VoiceCollectionDeltaEvent,
+    VoiceCollectionDeltaKind, VoiceCollectionEvent, VoiceCollectionGroup,
+    VoiceCollectionGroupSnapshot, VoiceCollectionLayout, VoiceCollectionRemovalBarrier,
+    VoiceCollectionSnapshot, VoiceCollectionVersion, VoiceConnectionStatus,
+    VoiceConnectionsSnapshot, VoiceDeltaKind, VoiceGroupCursor, VoiceGroupRecoveryRequest,
+    VoiceGroupRecoveryResponse, VoiceSnapshot, RECONNECTING_PLACEHOLDER_TTL_MS,
+};
+
+use crate::sources::{
+    arbiter::collection::{Candidate, CollectionArbiter, ProjectionChange},
+    status::{is_actual_talk, PreferredSource},
 };
 
 use super::{
@@ -119,6 +125,7 @@ struct Connection {
     in_server: bool,
     hidden: bool,
     placeholder_deadline_ms: Option<u64>,
+    last_self_talk_ms: Option<u64>,
     // Scoped to the group's installed (session, revision). Starts at the
     // published baseline sequence, then also serves as the activity dedup cursor.
     activity_watermark: DecimalU64,
@@ -132,6 +139,9 @@ impl Connection {
         input: ConnectionSnapshotInput,
     ) -> Self {
         let ready = input.sync_state == SyncState::Ready;
+        let last_self_talk_ms = ready
+            .then(|| self_talk_start(&input.members, input.timestamp_ms))
+            .flatten();
         Self {
             group: VoiceCollectionGroup {
                 snapshot: VoiceCollectionGroupSnapshot {
@@ -159,6 +169,7 @@ impl Connection {
             in_server: input.in_server,
             hidden: false,
             placeholder_deadline_ms: None,
+            last_self_talk_ms,
             activity_watermark: DecimalU64(0),
         }
     }
@@ -170,6 +181,38 @@ impl Connection {
     fn anchor_activity(&mut self) {
         self.activity_watermark = self.activity_watermark.max(self.group.sequence);
     }
+}
+
+fn self_talking(members: &[ChannelMember]) -> Option<&ChannelMember> {
+    members
+        .iter()
+        .find(|member| member.is_self && is_actual_talk(member.talk_status))
+}
+
+fn self_talk_start(members: &[ChannelMember], timestamp: u64) -> Option<u64> {
+    self_talking(members).map(|member| member.talk_started_at_ms.unwrap_or(timestamp))
+}
+
+fn record_self_talk(entry: &mut Connection, previous_start: Option<Option<u64>>, now: u64) {
+    if let Some(member) = self_talking(&entry.group.snapshot.members) {
+        if previous_start.is_none_or(|previous| member.talk_started_at_ms > previous) {
+            let start = member.talk_started_at_ms.unwrap_or(now);
+            entry.last_self_talk_ms =
+                Some(entry.last_self_talk_ms.map_or(start, |old| old.max(start)));
+        }
+    }
+}
+
+pub(crate) type CollectionClock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+struct ManagedProjection {
+    layout: VoiceCollectionLayout,
+    preferred: PreferredSource,
+    clock: CollectionClock,
+    mode: DataSourceMode,
+    mock_enabled: bool,
+    arbiter: CollectionArbiter,
+    last_evaluated_ms: u64,
 }
 
 pub(super) struct Connections {
@@ -184,6 +227,8 @@ pub(super) struct Connections {
     // current authoritative collection instead of proceeding without a barrier.
     recovery_floor: DecimalU64,
     published_connections: VoiceConnectionsSnapshot,
+    managed: Option<ManagedProjection>,
+    legacy_keys: BTreeMap<ConnectionSource, (Option<DecimalId>, ConnectionKey)>,
 }
 
 impl Default for Connections {
@@ -201,6 +246,8 @@ impl Default for Connections {
             removals: VecDeque::new(),
             recovery_floor: DecimalU64(0),
             published_connections: VoiceConnectionsSnapshot::default(),
+            managed: None,
+            legacy_keys: BTreeMap::new(),
         }
     }
 }
@@ -421,7 +468,368 @@ impl Connections {
     }
 }
 
+fn rekey_legacy_member(id: &mut String, wire_id: DecimalId, key: &ConnectionKey) {
+    let source = match key.source {
+        ConnectionSource::Ts6 => "ts6",
+        ConnectionSource::Ts3 => "ts3",
+        ConnectionSource::Mock => "mock",
+    };
+    let wire_prefix = format!("{source}:{}:", wire_id.0);
+    if let Some(client_id) = id.strip_prefix(&wire_prefix) {
+        *id = format!("{source}:{}:{client_id}", key.connection_id);
+    }
+}
+
+fn make_placeholder(
+    entry: &Connection,
+    session: DecimalU64,
+    timestamp_ms: u64,
+    now: u64,
+) -> Result<Connection, StoreError> {
+    let deadline = now
+        .checked_add(RECONNECTING_PLACEHOLDER_TTL_MS)
+        .ok_or(StoreError::CounterExhausted)?;
+    let mut placeholder = Connection::from_input(
+        entry.group.key.clone(),
+        session,
+        DecimalU64(1),
+        ConnectionSnapshotInput {
+            sync_state: SyncState::Invalidated,
+            server_name: entry.group.snapshot.server_name.clone(),
+            timestamp_ms,
+            ..ConnectionSnapshotInput::default()
+        },
+    );
+    placeholder.group.reconnecting = true;
+    placeholder.placeholder_deadline_ms = Some(deadline);
+    Ok(placeholder)
+}
+
 impl VoiceStateStore {
+    pub(crate) fn configure_collection(
+        &self,
+        status: SourceStatus,
+        layout: &VoiceCollectionLayout,
+        preferred: PreferredSource,
+        clock: &CollectionClock,
+        now: u64,
+    ) -> Result<SourceStatus, StoreError> {
+        if !layout.scale.is_finite() {
+            return Err(StoreError::InvalidProjection);
+        }
+        let mut state = self.lock()?;
+        let policy = state
+            .connections
+            .managed
+            .get_or_insert_with(|| ManagedProjection {
+                layout: VoiceCollectionLayout::default(),
+                preferred,
+                clock: Arc::clone(clock),
+                mode: status.mode,
+                mock_enabled: false,
+                arbiter: CollectionArbiter::default(),
+                last_evaluated_ms: now,
+            });
+        let mock_stopped = policy.mock_enabled && !status.mock_enabled;
+        let explicit = policy.mode != status.mode
+            || policy.mock_enabled != status.mock_enabled
+            || policy.layout.multi_server != layout.multi_server;
+        policy.mode = status.mode;
+        policy.mock_enabled = status.mock_enabled;
+        policy.preferred = preferred;
+        policy.layout.clone_from(layout);
+        let change = if explicit {
+            ProjectionChange::Explicit
+        } else {
+            ProjectionChange::Passive
+        };
+        self.reproject(&mut state, change, None, Some(now))?;
+        if mock_stopped {
+            state
+                .connections
+                .entries
+                .retain(|key, _| key.source != ConnectionSource::Mock);
+            state
+                .connections
+                .legacy_keys
+                .remove(&ConnectionSource::Mock);
+        }
+        self.commit_source_status(&mut state, status);
+        self.publish_connection_status(&mut state);
+        Ok(state.source_status.clone())
+    }
+
+    // Compatibility input from the current-connection-only runtimes. The
+    // producer's local ID stays in this mapping and never becomes an IPC key.
+    pub(crate) fn sync_legacy_voice_baseline(
+        &self,
+        source: ConnectionSource,
+        snapshot: Option<VoiceSnapshot>,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let mut state = self.lock()?;
+        let book = &mut state.connections;
+        if book.managed.is_none() {
+            return Ok(());
+        }
+        let previous = book.legacy_keys.get(&source).cloned();
+        let Some(mut snapshot) = snapshot else {
+            if let Some((_, key)) = previous {
+                self.disconnect_locked(&mut state, &key, now)?;
+                state.connections.legacy_keys.remove(&source);
+            }
+            return Ok(());
+        };
+        validate_members(&snapshot.members)?;
+        let wire_id = snapshot.connection_id;
+        let previous_key = previous.as_ref().map(|(_, key)| key);
+        let same_key = previous
+            .as_ref()
+            .filter(|(id, key)| (*id == wire_id || id.is_none()) && book.entries.contains_key(key))
+            .map(|(_, key)| key);
+        let next_id = if same_key.is_none() {
+            increment(book.next_connection_id)?
+        } else {
+            book.next_connection_id
+        };
+        let key = same_key.cloned().unwrap_or(ConnectionKey {
+            source,
+            connection_id: book.next_connection_id,
+        });
+        if let Some(wire_id) = wire_id {
+            for member in &mut snapshot.members {
+                rekey_legacy_member(&mut member.id, wire_id, &key);
+            }
+        }
+        let old = book.entries.get(&key);
+        let previous_admission = book.admissions.get(&key).copied();
+        let channel = snapshot.channel_id.map(|id| DecimalU64(id.0));
+        let in_server = wire_id.is_some();
+        let (session, revision) = match old {
+            Some(old) if old.group.snapshot.channel_id == channel && old.in_server == in_server => {
+                (
+                    old.group.snapshot.session_id,
+                    increment(old.group.snapshot.revision)?,
+                )
+            }
+            _ => (increment(book.last_session)?, DecimalU64(1)),
+        };
+        let timestamp_ms = snapshot.updated_at_ms;
+        let mut entry = Connection::from_input(
+            key.clone(),
+            session,
+            revision,
+            ConnectionSnapshotInput {
+                in_server,
+                server_name: snapshot.server_name,
+                self_client_id: snapshot.self_client_id.map(|id| DecimalU64(id.0)),
+                channel_id: channel,
+                channel_name: snapshot.channel_name,
+                sync_state: snapshot.sync_state,
+                members: snapshot.members,
+                timestamp_ms,
+                ..ConnectionSnapshotInput::default()
+            },
+        );
+        if let Some(old) = old {
+            entry.hidden = old.hidden;
+            if old.group.snapshot.session_id == session && entry.is_ready() {
+                entry.last_self_talk_ms = old.last_self_talk_ms;
+                record_self_talk(
+                    &mut entry,
+                    self_talking(&old.group.snapshot.members)
+                        .map(|member| member.talk_started_at_ms),
+                    timestamp_ms,
+                );
+            }
+        }
+        if let Some(previous_key) = previous_key.filter(|previous_key| **previous_key != key) {
+            book.entries.remove(previous_key);
+        }
+        book.next_connection_id = next_id;
+        book.last_session = book.last_session.max(session);
+        book.entries.insert(key.clone(), entry);
+        book.legacy_keys.insert(source, (wire_id, key.clone()));
+        book.managed
+            .as_mut()
+            .expect("managed projection")
+            .arbiter
+            .set_current(key.clone());
+        self.reproject(&mut state, ProjectionChange::Passive, None, Some(now))?;
+        self.publish_replaced_group(&state, &key, previous_admission);
+        self.publish_connection_status(&mut state);
+        Ok(())
+    }
+
+    pub(crate) fn mark_legacy_voice_syncing(
+        &self,
+        source: ConnectionSource,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let mut state = self.lock()?;
+        let book = &mut state.connections;
+        let Some(entry) = book
+            .legacy_keys
+            .get(&source)
+            .and_then(|(_, key)| book.entries.get_mut(key))
+        else {
+            return Ok(());
+        };
+        if entry.group.snapshot.sync_state == SyncState::Syncing {
+            return Ok(());
+        }
+        entry.group.snapshot.revision = increment(entry.group.snapshot.revision)?;
+        entry.group.snapshot.sync_state = SyncState::Syncing;
+        entry.group.snapshot.members.clear();
+        entry.group.sequence = DecimalU64(0);
+        entry.activity_watermark = DecimalU64(0);
+        entry.group.mic_evidence = MicEvidence::None;
+        self.reproject(&mut state, ProjectionChange::Passive, None, Some(now))?;
+        self.publish_connection_status(&mut state);
+        Ok(())
+    }
+
+    pub(crate) fn apply_legacy_voice_change(
+        &self,
+        source: ConnectionSource,
+        mut change: MemberChange,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let baseline = {
+            let state = self.lock()?;
+            let book = &state.connections;
+            book.legacy_keys.get(&source).and_then(|(wire_id, key)| {
+                book.entries
+                    .get(key)
+                    .map(|entry| (*wire_id, key.clone(), entry.group.cursor()))
+            })
+        };
+        if let Some((wire_id, key, cursor)) = baseline {
+            if let Some(wire_id) = wire_id {
+                let id = match &mut change {
+                    MemberChange::Upsert { member, .. } => &mut member.id,
+                    MemberChange::Update { member_id, .. }
+                    | MemberChange::Remove { member_id, .. } => member_id,
+                };
+                rekey_legacy_member(id, wire_id, &key);
+            }
+            self.apply_connection_delta(
+                &key,
+                cursor,
+                ConnectionChange::Member(change),
+                now,
+                ActivityDelivery::Immediate,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_mock_connections(&self) -> Result<(), StoreError> {
+        let mut state = self.lock()?;
+        let keys: Vec<_> = state
+            .connections
+            .entries
+            .keys()
+            .filter(|key| key.source == ConnectionSource::Mock)
+            .cloned()
+            .collect();
+        self.remove_connections(&mut state, &keys)?;
+        state
+            .connections
+            .legacy_keys
+            .remove(&ConnectionSource::Mock);
+        Ok(())
+    }
+
+    pub(crate) fn collection_deadlines(&self) -> tokio::sync::watch::Receiver<Option<u64>> {
+        self.collection_deadline.subscribe()
+    }
+
+    pub(crate) fn arbitrate_collection_if_due(&self, now: u64) -> Result<(), StoreError> {
+        let mut state = self.lock()?;
+        if self
+            .collection_deadline
+            .borrow()
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.reproject(&mut state, ProjectionChange::Passive, None, Some(now))?;
+            self.publish_connection_status(&mut state);
+        }
+        Ok(())
+    }
+
+    /// A current-connection hint changes eligibility within the winning source in single mode.
+    pub fn set_current_voice_connection(&self, key: &ConnectionKey) -> Result<bool, StoreError> {
+        let mut state = self.lock()?;
+        let book = &mut state.connections;
+        if !book.entries.contains_key(key) {
+            return Ok(false);
+        }
+        let Some(policy) = &mut book.managed else {
+            return Ok(false);
+        };
+        policy.arbiter.set_current(key.clone());
+        self.reproject(&mut state, ProjectionChange::Passive, None, None)?;
+        self.publish_connection_status(&mut state);
+        Ok(true)
+    }
+
+    fn reproject(
+        &self,
+        state: &mut State,
+        change: ProjectionChange,
+        updated: Option<&ConnectionKey>,
+        now: Option<u64>,
+    ) -> Result<(), StoreError> {
+        let book = &mut state.connections;
+        let Some(policy) = &mut book.managed else {
+            return Ok(());
+        };
+        let now = now
+            .unwrap_or_else(|| (policy.clock)())
+            .max(policy.last_evaluated_ms);
+        policy.last_evaluated_ms = now;
+        let candidates: Vec<_> = book
+            .entries
+            .values()
+            .map(|entry| Candidate {
+                key: &entry.group.key,
+                mic: entry.group.mic_evidence,
+                last_talk: entry.last_self_talk_ms,
+                ready: entry.is_ready(),
+                hidden: entry.hidden,
+                placeholder_until: entry.placeholder_deadline_ms,
+            })
+            .collect();
+        let mut layout = policy.layout.clone();
+        layout.height_priority_keys.clear();
+        layout.overflow_server_count = 0;
+        let projection = policy.arbiter.select(
+            book.projection.as_ref(),
+            CollectionProjection {
+                mode: policy.mode,
+                mock_enabled: policy.mock_enabled,
+                keys: Vec::new(),
+                layout,
+            },
+            policy.preferred,
+            &candidates,
+            now,
+            change,
+        );
+        let deadline = policy.arbiter.deadline();
+        let updated = updated.filter(|key| projection.keys.contains(key));
+        if let Some(version) = book.projection_version(&projection, updated.is_some())? {
+            self.publish_projection(state, projection, version, updated);
+        }
+        self.collection_deadline.send_if_modified(|old| {
+            let changed = *old != deadline;
+            *old = deadline;
+            changed
+        });
+        Ok(())
+    }
+
     pub fn collection_snapshot(&self) -> Result<VoiceCollectionSnapshot, StoreError> {
         let state = self.lock()?;
         let book = &state.connections;
@@ -517,6 +925,7 @@ impl VoiceStateStore {
         book.entries.insert(key, entry);
         book.next_connection_id = next_id;
         book.last_session = session;
+        self.reproject(&mut state, ProjectionChange::Passive, None, None)?;
         self.publish_connection_status(&mut state);
         Ok(group)
     }
@@ -562,14 +971,37 @@ impl VoiceStateStore {
         } else {
             (expected.session_id, increment(expected.revision)?)
         };
+        let next_timestamp = input.timestamp_ms;
         let mut next = Connection::from_input(key.clone(), session, revision, input);
         next.hidden = entry.hidden;
+        if !new_session && next.is_ready() {
+            next.last_self_talk_ms = entry.last_self_talk_ms;
+            record_self_talk(
+                &mut next,
+                self_talking(&entry.group.snapshot.members).map(|member| member.talk_started_at_ms),
+                next_timestamp,
+            );
+        }
+        let previous_admission = book.admissions.get(key).copied();
         let cursor = next.group.cursor();
         book.entries.insert(key.clone(), next);
         if new_session {
             book.last_session = session;
         }
-        if book.admissions.contains_key(key) {
+        self.reproject(&mut state, ProjectionChange::Passive, None, None)?;
+        self.publish_replaced_group(&state, key, previous_admission);
+        self.publish_connection_status(&mut state);
+        Ok(Some(cursor))
+    }
+
+    fn publish_replaced_group(
+        &self,
+        state: &State,
+        key: &ConnectionKey,
+        previous_admission: Option<DecimalU64>,
+    ) {
+        let book = &state.connections;
+        if previous_admission.is_some() && book.admissions.get(key).copied() == previous_admission {
             (self.publish_collection)(CollectionVoiceEvent::Snapshot {
                 event: &VoiceGroupSnapshotEvent {
                     version: book.version,
@@ -578,8 +1010,6 @@ impl VoiceStateStore {
                 has_valid_data: book.has_valid_data().unwrap_or_default(),
             });
         }
-        self.publish_connection_status(&mut state);
-        Ok(Some(cursor))
     }
 
     /// Arbiter supplies ordered keys and height priority. A projection change
@@ -590,6 +1020,9 @@ impl VoiceStateStore {
     ) -> Result<bool, StoreError> {
         let mut state = self.lock()?;
         let book = &state.connections;
+        if book.managed.is_some() {
+            return Err(StoreError::InvalidProjection);
+        }
         let keys: HashSet<_> = next.keys.iter().collect();
         let priority: HashSet<_> = next.layout.height_priority_keys.iter().collect();
         let valid_layout = if next.layout.multi_server.enabled {
@@ -638,6 +1071,22 @@ impl VoiceStateStore {
     ) -> Result<bool, StoreError> {
         let mut state = self.lock()?;
         let book = &mut state.connections;
+        if let Some(policy) = &book.managed {
+            let now = (policy.clock)().max(policy.last_evaluated_ms);
+            let Some(entry) = book.entries.get_mut(key).filter(|entry| {
+                entry
+                    .placeholder_deadline_ms
+                    .is_none_or(|deadline| deadline > now)
+            }) else {
+                return Ok(false);
+            };
+            if entry.hidden != hidden {
+                entry.hidden = hidden;
+                self.reproject(&mut state, ProjectionChange::Explicit, None, Some(now))?;
+                self.publish_connection_status(&mut state);
+            }
+            return Ok(true);
+        }
         let Some(entry) = book.entries.get(key) else {
             return Ok(false);
         };
@@ -680,6 +1129,9 @@ impl VoiceStateStore {
         }) else {
             return Ok(false);
         };
+        if book.managed.is_some() {
+            return self.disconnect_locked(&mut state, key, timestamp_ms);
+        }
         let mut next = book.projection.clone().expect("selected connection");
         let priority = &mut next.layout.height_priority_keys;
         if let Some(index) = priority.iter().position(|candidate| candidate == key) {
@@ -694,27 +1146,57 @@ impl VoiceStateStore {
             .projection_version(&next, true)?
             .expect("placeholder changes structure");
         let session = increment(book.last_session)?;
-        let deadline = timestamp_ms
-            .checked_add(RECONNECTING_PLACEHOLDER_TTL_MS)
-            .ok_or(StoreError::CounterExhausted)?;
-        let mut placeholder = Connection::from_input(
-            key.clone(),
-            session,
-            DecimalU64(1),
-            ConnectionSnapshotInput {
-                sync_state: SyncState::Invalidated,
-                server_name: entry.group.snapshot.server_name.clone(),
-                timestamp_ms,
-                ..ConnectionSnapshotInput::default()
-            },
-        );
-        placeholder.group.reconnecting = true;
-        placeholder.placeholder_deadline_ms = Some(deadline);
+        let placeholder = make_placeholder(entry, session, timestamp_ms, timestamp_ms)?;
         book.last_session = session;
         book.entries.insert(key.clone(), placeholder);
         self.publish_projection(&mut state, next, version, Some(key));
         self.publish_connection_status(&mut state);
         Ok(true)
+    }
+
+    /// Remove an offline lifetime, retaining the original slot only if it is
+    /// currently admitted and the managed policy permits a placeholder.
+    pub fn disconnect_voice_connection(
+        &self,
+        key: &ConnectionKey,
+        expected: VoiceGroupCursor,
+        timestamp_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let mut state = self.lock()?;
+        let book = &mut state.connections;
+        if !book
+            .entries
+            .get(key)
+            .is_some_and(|entry| !entry.group.reconnecting && entry.group.cursor() == expected)
+        {
+            return Ok(false);
+        }
+        self.disconnect_locked(&mut state, key, timestamp_ms)
+    }
+
+    fn disconnect_locked(
+        &self,
+        state: &mut State,
+        key: &ConnectionKey,
+        timestamp_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let book = &mut state.connections;
+        if let Some((policy, entry)) = book.managed.as_ref().zip(book.entries.get(key)) {
+            if policy.layout.multi_server.enabled
+                && entry.is_ready()
+                && book.admissions.contains_key(key)
+            {
+                let now = (policy.clock)().max(policy.last_evaluated_ms);
+                let placeholder =
+                    make_placeholder(entry, increment(book.last_session)?, timestamp_ms, now)?;
+                book.last_session = placeholder.group.snapshot.session_id;
+                book.entries.insert(key.clone(), placeholder);
+                self.reproject(state, ProjectionChange::Placeholder, Some(key), Some(now))?;
+                self.publish_connection_status(state);
+                return Ok(true);
+            }
+        }
+        self.remove_connections(state, std::slice::from_ref(key))
     }
 
     pub fn next_placeholder_deadline_ms(&self) -> Result<Option<u64>, StoreError> {
@@ -729,6 +1211,17 @@ impl VoiceStateStore {
 
     pub fn expire_connection_placeholders(&self, timestamp_ms: u64) -> Result<bool, StoreError> {
         let mut state = self.lock()?;
+        if state.connections.managed.is_some() {
+            let previous = state.connections.version;
+            self.reproject(
+                &mut state,
+                ProjectionChange::Passive,
+                None,
+                Some(timestamp_ms),
+            )?;
+            self.publish_connection_status(&mut state);
+            return Ok(state.connections.version != previous);
+        }
         let keys: Vec<_> = state
             .connections
             .entries
@@ -755,6 +1248,14 @@ impl VoiceStateStore {
         let book = &mut state.connections;
         if !keys.iter().any(|key| book.entries.contains_key(key)) {
             return Ok(false);
+        }
+        if book.managed.is_some() {
+            for key in keys {
+                book.entries.remove(key);
+            }
+            self.reproject(state, ProjectionChange::Passive, None, None)?;
+            self.publish_connection_status(state);
+            return Ok(true);
         }
         let plan = book.removal_plan(keys)?;
         for key in keys {
@@ -800,6 +1301,7 @@ impl VoiceStateStore {
     ) -> Result<Option<ConnectionDeltaCommit>, StoreError> {
         let mut state = self.lock()?;
         let book = &mut state.connections;
+        let previous_admission = book.admissions.get(key).copied();
         let Some(entry) = book
             .entries
             .get_mut(key)
@@ -824,6 +1326,8 @@ impl VoiceStateStore {
             mic_evidence: None,
             timestamp_ms,
         };
+        let previous_talk =
+            self_talking(&entry.group.snapshot.members).map(|member| member.talk_started_at_ms);
         let group = &mut entry.group;
         let mut activity = None;
         match change {
@@ -873,13 +1377,23 @@ impl VoiceStateStore {
         group.sequence = sequence;
         group.snapshot.updated_at_ms = timestamp_ms;
         let cursor = group.cursor();
-        if book.admissions.contains_key(key) {
+        record_self_talk(entry, previous_talk, timestamp_ms);
+        self.reproject(&mut state, ProjectionChange::Passive, None, None)?;
+        let book = &mut state.connections;
+        let retained =
+            previous_admission.is_some() && book.admissions.get(key).copied() == previous_admission;
+        event.view_epoch = book.version.view_epoch;
+        event.collection_revision = book.version.collection_revision;
+        if retained {
             (self.publish_collection)(CollectionVoiceEvent::Delta {
                 event: &event,
                 has_valid_data: book.has_valid_data().unwrap_or_default(),
             });
         }
-        let activity = activity.filter(|event| book.accepts_activity(event));
+        let activity = activity.filter(|_| retained).and_then(|mut event| {
+            event.version = book.version;
+            book.accepts_activity(&event).then_some(event)
+        });
         let activity = match activity_delivery {
             ActivityDelivery::Deferred => activity,
             ActivityDelivery::Immediate => {

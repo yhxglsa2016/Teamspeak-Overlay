@@ -8,7 +8,7 @@ use crate::{
         AppConfig, AppConfigPatch, ConfigError, ConfigStore, PreferredSource as ConfigPreferred,
         VoiceOverlayConfig,
     },
-    domain::DataSourceMode,
+    domain::{DataSourceMode, MultiServerLayout, VoiceCollectionLayout},
     overlay::OverlayManager,
     sources::{coordinator::SourceCoordinator, status::PreferredSource, ts6::runtime::Ts6Runtime},
     window_auth::{WindowAccessDenied, WindowRole},
@@ -89,6 +89,21 @@ fn preferred_from_config(preferred: ConfigPreferred) -> PreferredSource {
     }
 }
 
+pub(crate) fn voice_collection_layout(voice: &VoiceOverlayConfig) -> VoiceCollectionLayout {
+    VoiceCollectionLayout {
+        multi_server: MultiServerLayout {
+            enabled: voice.multi_server.enabled,
+            max_visible_servers: voice.multi_server.max_visible_servers,
+            max_visible_users_per_group: voice.multi_server.max_visible_users_per_group,
+            max_visible_users_total: voice.multi_server.max_visible_users_total,
+        },
+        max_visible_users: voice.max_visible_users,
+        scale: voice.scale,
+        activity_feed_enabled: voice.activity_feed_enabled,
+        ..VoiceCollectionLayout::default()
+    }
+}
+
 async fn apply_runtime_sync_steps<FO, FC, FR, FRFut>(
     config: &AppConfig,
     sync_overlay: FO,
@@ -141,7 +156,11 @@ async fn apply_runtime_sync(
                 |voice| overlay.sync_from_config(voice).map(|_| ()),
                 |mode, preferred| {
                     coordinator
-                        .apply_data_source_config(mode, preferred)
+                        .apply_voice_config(
+                            mode,
+                            preferred,
+                            voice_collection_layout(&config.overlays.voice),
+                        )
                         .map(|_| ())
                         .map_err(|error| error.to_string())
                 },
