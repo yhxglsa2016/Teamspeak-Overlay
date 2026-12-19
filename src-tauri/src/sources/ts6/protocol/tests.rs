@@ -82,7 +82,7 @@ fn parses_frozen_talk_self_property_and_move_mappings() {
         ProtocolEvent::ClientSelfPropertyUpdated(ClientSelfPropertyUpdated {
             connection_id: 3,
             flag: SelfPropertyFlag::InputMuted,
-            new_value: true,
+            new_value: Some(true),
         })
     );
 
@@ -288,7 +288,7 @@ fn parses_property_field_aliases_and_self_property_flags() {
             ProtocolEvent::ClientSelfPropertyUpdated(ClientSelfPropertyUpdated {
                 connection_id: 1,
                 flag: expected,
-                new_value: true,
+                new_value: Some(true),
             })
         );
     }
@@ -442,11 +442,17 @@ fn rejects_invalid_enum_and_malformed_frames() {
         })),
         Err(ProtocolError::InvalidEnum("flag"))
     );
-    assert!(parse_frame(&json!({
-        "type": "clientSelfPropertyUpdated",
-        "payload": {"connectionId": 1, "flag": "inputMuted", "newValue": "[REDACTED]"}
-    }))
-    .is_err());
+    assert_eq!(
+        parsed_event(json!({
+            "type": "clientSelfPropertyUpdated",
+            "payload": {"connectionId": 1, "flag": "inputMuted", "newValue": "[REDACTED]"}
+        })),
+        ProtocolEvent::ClientSelfPropertyUpdated(ClientSelfPropertyUpdated {
+            connection_id: 1,
+            flag: SelfPropertyFlag::InputMuted,
+            new_value: None,
+        })
+    );
     assert_eq!(
         parse_frame(&json!({
             "type": "clientMoved",

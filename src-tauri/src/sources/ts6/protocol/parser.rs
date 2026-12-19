@@ -5,8 +5,8 @@ use serde_json::{Map, Value};
 use super::types::{
     AuthConnectionStatusField, AuthResponse, ChannelInfo, ClientMoved, ClientPropertiesUpdated,
     ClientSelfPropertyUpdated, ClientSnapshot, ConnectStatusChanged, ConnectionSnapshot,
-    ConnectionStatus, IgnoreReason, ParsedFrame, PropertyUpdate, ProtocolError, ProtocolEvent,
-    SelfPropertyFlag, TalkStatusChanged,
+    ConnectionStatus, IgnoreReason, InvalidMicFields, ParsedFrame, PropertyUpdate, ProtocolError,
+    ProtocolEvent, SelfPropertyFlag, TalkStatusChanged,
 };
 
 pub fn parse_json(payload: &str) -> Result<ParsedFrame, ProtocolError> {
@@ -175,23 +175,35 @@ fn auth_payload_error(status_code: i64, error: ProtocolError) -> ProtocolError {
 }
 
 fn parse_properties_map(properties: &Map<String, Value>) -> PropertyUpdate {
+    let input_hardware = ["inputHardware", "input_hardware"];
+    let input_deactivated = ["inputDeactivated", "input_deactivated"];
+    let input_hardware_disabled = ["inputHardwareDisabled", "input_hardware_disabled"];
+    let input_muted = ["inputMuted", "input_muted"];
+    let flag_talking = ["flagTalking", "isTalking", "talking", "flag_talking"];
+    let read = |keys: &[&'static str]| {
+        first_present(properties, keys).and_then(|(_, value)| parse_bool(value))
+    };
+    let invalid = |keys: &[&'static str]| {
+        first_present(properties, keys).is_some_and(|(_, value)| parse_bool(value).is_none())
+    };
     PropertyUpdate {
         nickname: properties
             .get("nickname")
             .and_then(Value::as_str)
             .map(str::to_owned),
         away: find_bool_field(properties, &["away"]),
-        flag_talking: find_bool_field(
-            properties,
-            &["flagTalking", "isTalking", "talking", "flag_talking"],
-        ),
-        input_deactivated: find_bool_field(properties, &["inputDeactivated", "input_deactivated"]),
-        input_hardware: find_bool_field(properties, &["inputHardware", "input_hardware"]),
-        input_hardware_disabled: find_bool_field(
-            properties,
-            &["inputHardwareDisabled", "input_hardware_disabled"],
-        ),
-        input_muted: find_bool_field(properties, &["inputMuted", "input_muted"]),
+        flag_talking: read(&flag_talking),
+        input_deactivated: read(&input_deactivated),
+        input_hardware: read(&input_hardware),
+        input_hardware_disabled: read(&input_hardware_disabled),
+        input_muted: read(&input_muted),
+        invalid_mic_fields: InvalidMicFields {
+            input_hardware: invalid(&input_hardware),
+            input_deactivated: invalid(&input_deactivated),
+            input_hardware_disabled: invalid(&input_hardware_disabled),
+            input_muted: invalid(&input_muted),
+            flag_talking: invalid(&flag_talking),
+        },
         output_hardware: find_bool_field(properties, &["outputHardware", "output_hardware"]),
         output_muted: find_bool_field(properties, &["outputMuted", "output_muted"]),
         is_recording: find_bool_field(properties, &["isRecording", "is_recording"]),
@@ -640,7 +652,7 @@ fn parse_client_self_property_updated(
     };
     let new_value = match first_present(payload, &["newValue", "new_value", "value"]) {
         None => return Err(ProtocolError::MissingField("newValue")),
-        Some((_, value)) => parse_bool(value).ok_or(ProtocolError::InvalidEnum("newValue"))?,
+        Some((_, value)) => parse_bool(value),
     };
     Ok(ClientSelfPropertyUpdated {
         connection_id,

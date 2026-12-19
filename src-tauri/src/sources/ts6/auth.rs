@@ -763,12 +763,14 @@ pub fn build_auth_request(api_key: Option<&str>) -> Result<String, serde_json::E
     serde_json::to_string(&request)
 }
 
-const SENSITIVE_FRAME_KEYS: [&str; 5] = [
+const SENSITIVE_FRAME_KEYS: [&str; 7] = [
     "apiKey",
     "token",
     "tokenDpapi",
     "clientProof",
     "serverProof",
+    "uniqueIdentifier",
+    "unique_identifier",
 ];
 
 fn is_sensitive_frame_key(key: &str) -> bool {
@@ -2000,6 +2002,17 @@ mod tests {
             Err(AuthParseError::MissingStatus)
         ));
         Ok(())
+    }
+
+    #[test]
+    fn server_uid_is_stripped_recursively_before_ts6_frames_reach_session() {
+        let sanitized = sanitize_downstream_frame(
+            r#"{"payload":{"connections":[{"properties":{"name":"Visible name","uniqueIdentifier":"uid-marker"}}],"unique_identifier":"uid-marker"}}"#,
+        ).unwrap();
+        assert!(sanitized.contains("Visible name"));
+        assert!(!sanitized.contains("uid-marker"));
+        assert!(!sanitized.contains("uniqueIdentifier"));
+        assert!(!sanitized.contains("unique_identifier"));
     }
 
     #[test]

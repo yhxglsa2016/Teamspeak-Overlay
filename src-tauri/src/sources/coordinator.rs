@@ -12,13 +12,15 @@ use std::{
 
 use tokio::{sync::watch, task::JoinHandle};
 
+#[cfg(test)]
+use crate::domain::ConnectionSource;
 use crate::domain::{
-    ConnectionSource, DataSourceKind, DataSourceMode, DecimalId, SourceStatus, TalkStatus,
-    Ts3Status, Ts6Status, VoiceCollectionLayout, VoiceDeltaEvent, VoiceSnapshot,
+    DataSourceKind, DataSourceMode, DecimalId, SourceStatus, TalkStatus, Ts3Status, Ts6Status,
+    VoiceCollectionLayout, VoiceDeltaEvent, VoiceSnapshot,
 };
 use crate::sources::arbiter::{
-    legacy_member_change, ArbiterError, ArbiterOutcome, ResyncReason, SessionResetTrigger,
-    SourceArbiter, SourceResyncRequest,
+    ArbiterError, ArbiterOutcome, ResyncReason, SessionResetTrigger, SourceArbiter,
+    SourceResyncRequest,
 };
 use crate::sources::status::{PreferredSource, SourceDeltaInput, SourceSnapshotInput};
 use crate::voice::{CollectionClock, StoreError, VoiceStateStore};
@@ -30,6 +32,7 @@ type ResyncHandler = Arc<dyn Fn(SourceResyncRequest) + Send + Sync>;
 type Clock = CollectionClock;
 
 struct CoordinatorInner {
+    collection_configured: bool,
     arbiter: SourceArbiter,
     resync_handlers: Vec<ResyncHandler>,
 }
@@ -113,6 +116,7 @@ impl SourceCoordinator {
         Self {
             store,
             inner: Mutex::new(CoordinatorInner {
+                collection_configured: false,
                 arbiter,
                 resync_handlers: Vec::new(),
             }),
@@ -305,8 +309,13 @@ impl SourceCoordinator {
                 self.now_ms(),
             )
             .map_err(map_arbiter_error)?;
+        inner.collection_configured = true;
         self.after_arbiter_locked(&inner, &outcome);
         self.store.source_status()
+    }
+
+    pub(crate) fn collection_configured(&self) -> Result<bool, StoreError> {
+        Ok(self.lock()?.collection_configured)
     }
 
     /// 更新数据源切换模式并立即重新仲裁。
@@ -342,6 +351,7 @@ impl SourceCoordinator {
         self.store.source_status()
     }
 
+    #[cfg(test)]
     pub(crate) fn sync_current_ts6(
         &self,
         snapshot: Option<VoiceSnapshot>,
@@ -352,13 +362,14 @@ impl SourceCoordinator {
             .sync_legacy_voice_baseline(ConnectionSource::Ts6, snapshot, now)
     }
 
+    #[cfg(test)]
     pub(crate) fn update_current_ts6(
         &self,
         delta: &VoiceDeltaEvent,
         reason: &str,
     ) -> Result<(), StoreError> {
         let _guard = self.lock()?;
-        if let Some(change) = legacy_member_change(delta, Some(reason)) {
+        if let Some(change) = super::arbiter::legacy_member_change(delta, Some(reason)) {
             self.store.apply_legacy_voice_change(
                 ConnectionSource::Ts6,
                 change,

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::domain::{
-    ChannelMember, DataSourceKind, DecimalId, SyncState, TalkStatus, VoiceSnapshot,
+    ChannelMember, DataSourceKind, DecimalId, MicEvidence, SyncState, TalkStatus, VoiceSnapshot,
 };
 
 use super::protocol::{
@@ -71,6 +71,28 @@ pub enum SessionOutput {
     },
 }
 
+#[derive(Default)]
+pub(crate) struct FrameOutput {
+    pub legacy: Vec<SessionOutput>,
+    pub change: Option<(u64, ConnectionOutput)>,
+    pub reauthenticated: bool,
+    pub replaced: bool,
+}
+
+pub(crate) enum ConnectionOutput {
+    Baseline,
+    Delta(SessionOutput),
+}
+
+#[derive(PartialEq, Eq)]
+struct ConnectionHeader {
+    phase: Phase,
+    self_client_id: Option<u64>,
+    server_name: Option<String>,
+    channel: Option<u64>,
+    channel_name: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Synchronizing,
@@ -89,6 +111,12 @@ struct ClientState {
     channel_id: Option<u64>,
     nickname: String,
     input_muted: bool,
+    // Evidence is cleared on channel changes while row properties stay compatible.
+    mic_input_muted: Option<bool>,
+    confirmed_talk: bool,
+    hardware_evidence: Option<bool>,
+    deactivated_evidence: Option<bool>,
+    disabled_evidence: Option<bool>,
     output_muted: bool,
     input_hardware: Option<bool>,
     input_deactivated: Option<bool>,
@@ -107,6 +135,11 @@ impl ClientState {
             channel_id,
             nickname: String::new(),
             input_muted: false,
+            mic_input_muted: None,
+            confirmed_talk: false,
+            hardware_evidence: None,
+            deactivated_evidence: None,
+            disabled_evidence: None,
             output_muted: false,
             input_hardware: None,
             input_deactivated: None,
@@ -120,9 +153,28 @@ impl ClientState {
     }
 
     fn input_hardware_disabled(&self) -> bool {
-        let hardware_enabled = self.input_hardware.unwrap_or(true);
-        let deactivated = self.input_deactivated.unwrap_or(false);
-        !hardware_enabled || deactivated
+        self.input_hardware == Some(false) || self.input_deactivated == Some(true)
+    }
+
+    fn input_blocked(&self) -> bool {
+        self.hardware_evidence == Some(false)
+            || self.deactivated_evidence == Some(true)
+            || self.disabled_evidence == Some(true)
+            || self.mic_input_muted == Some(true)
+    }
+
+    fn clear_mic_evidence(&mut self) {
+        self.hardware_evidence = None;
+        self.deactivated_evidence = None;
+        self.disabled_evidence = None;
+        self.mic_input_muted = None;
+        self.confirmed_talk = false;
+    }
+
+    fn revoke_conflicting_talk(&mut self) {
+        if self.input_blocked() {
+            self.confirmed_talk = false;
+        }
     }
 
     fn apply_common_properties(&mut self, patch: &PropertyUpdate) {
@@ -134,19 +186,23 @@ impl ClientState {
         }
         if let Some(value) = patch.input_muted {
             self.input_muted = value;
+            self.mic_input_muted = Some(value);
         }
         if let Some(value) = patch.output_muted {
             self.output_muted = value;
         }
         if let Some(value) = patch.input_hardware {
             self.input_hardware = Some(value);
+            self.hardware_evidence = Some(value);
         }
         if let Some(value) = patch.input_deactivated {
             self.input_deactivated = Some(value);
+            self.deactivated_evidence = Some(value);
         }
         if let Some(value) = patch.input_hardware_disabled {
             self.input_hardware = Some(!value);
             self.input_deactivated = Some(false);
+            self.disabled_evidence = Some(value);
         }
         if let Some(value) = patch.is_recording {
             self.is_recording = value;
@@ -154,11 +210,31 @@ impl ClientState {
         if let Some(value) = patch.priority_speaker {
             self.priority_speaker = value;
         }
+        let invalid = &patch.invalid_mic_fields;
+        if invalid.input_hardware {
+            self.hardware_evidence = None;
+        }
+        if invalid.input_deactivated {
+            self.deactivated_evidence = None;
+        }
+        if invalid.input_hardware_disabled {
+            self.disabled_evidence = None;
+        }
+        if invalid.input_muted {
+            self.mic_input_muted = None;
+        }
+        if invalid.flag_talking {
+            self.confirmed_talk = false;
+        }
+        self.revoke_conflicting_talk();
     }
 
     fn apply_snapshot_properties(&mut self, patch: &PropertyUpdate) {
         self.apply_common_properties(patch);
         if let Some(talking) = patch.flag_talking {
+            if !talking {
+                self.confirmed_talk = false;
+            }
             self.talk_status = if talking {
                 TalkStatus::Talking
             } else {
@@ -172,6 +248,9 @@ impl ClientState {
     fn apply_property_update(&mut self, patch: &PropertyUpdate, now_ms: u64) {
         self.apply_common_properties(patch);
         if let Some(talking) = patch.flag_talking {
+            if !talking {
+                self.confirmed_talk = false;
+            }
             self.set_talking(talking, now_ms);
         }
     }
@@ -204,6 +283,7 @@ impl ClientState {
     }
 
     fn reset_talk_state(&mut self) {
+        self.confirmed_talk = false;
         self.talk_status = TalkStatus::Silent;
         self.talk_started_at_ms = None;
         self.last_talk_ended_at_ms = None;
@@ -309,6 +389,22 @@ impl ConnectionState {
         }
     }
 
+    fn in_server(&self) -> bool {
+        self.server_ready
+            || matches!(
+                self.status,
+                Some(
+                    ConnectionStatus::Connected
+                        | ConnectionStatus::Establishing
+                        | ConnectionStatus::Ready
+                )
+            )
+    }
+
+    fn self_client(&self) -> Option<&ClientState> {
+        self.clients.get(&self.self_client_id?)
+    }
+
     fn self_channel_id(&self) -> Option<u64> {
         let self_client_id = self.self_client_id?;
         self.clients.get(&self_client_id)?.channel_id
@@ -393,13 +489,13 @@ fn select_current_connection(
     })
 }
 
-/// Protocol-driven session state machine for the TS6 adapter. It maintains an
-/// isolated state per `connectionId` and only surfaces the currently selected
-/// connection as session views or ready-state member changes.
+/// Protocol-driven state per TS6 connection. Runtime output includes both the
+/// connection-local change and the legacy current-connection projection.
 #[derive(Debug, Default)]
 pub struct Ts6Session {
     connections: BTreeMap<u64, ConnectionState>,
     current_connection_id: Option<u64>,
+    connection_order: Vec<u64>,
     allow_redacted_status_fallback: bool,
     allow_missing_status_fallback: bool,
     protocol_incompatible: bool,
@@ -436,16 +532,21 @@ impl Ts6Session {
     }
 
     pub fn handle_json(&mut self, now_ms: u64, payload: &str) -> Vec<SessionOutput> {
+        self.handle_connection_json(now_ms, payload).legacy
+    }
+
+    pub(crate) fn handle_connection_json(&mut self, now_ms: u64, payload: &str) -> FrameOutput {
         match parse_json(payload) {
-            Ok(parsed) => self.apply_parsed(now_ms, parsed),
+            Ok(ParsedFrame::Event(event)) => self.apply_connection_event(now_ms, event),
+            Ok(ParsedFrame::Ignored(_)) => FrameOutput::default(),
             Err(ProtocolError::IncompatiblePayload) => {
                 self.protocol_incompatible = true;
                 tracing::warn!("检测到 TS6 协议关键结构不兼容");
-                Vec::new()
+                FrameOutput::default()
             }
             Err(error) => {
                 tracing::debug!(%error, "忽略无法解析的 TS6 协议帧");
-                Vec::new()
+                FrameOutput::default()
             }
         }
     }
@@ -465,6 +566,91 @@ impl Ts6Session {
             }
         };
         Ok(self.apply_parsed(now_ms, parsed))
+    }
+
+    fn apply_connection_event(&mut self, now_ms: u64, event: ProtocolEvent) -> FrameOutput {
+        use ProtocolEvent::*;
+        let (id, client_id) = match &event {
+            Auth(_) | CurrentConnectionChanged { .. } => (None, None),
+            ConnectStatusChanged(event) => (Some(event.connection_id), None),
+            ClientMoved(event) => (Some(event.connection_id), Some(event.client_id)),
+            ClientPropertiesUpdated(event) => (Some(event.connection_id), Some(event.client_id)),
+            ClientSelfPropertyUpdated(event) => (
+                Some(event.connection_id),
+                self.connections
+                    .get(&event.connection_id)
+                    .and_then(|c| c.self_client_id),
+            ),
+            TalkStatusChanged(event) => (Some(event.connection_id), Some(event.client_id)),
+            Channels { connection_id, .. }
+            | ChannelsSubscribed { connection_id }
+            | ChannelPropertiesUpdated { connection_id, .. }
+            | ServerPropertiesUpdated { connection_id, .. } => (Some(*connection_id), None),
+        };
+        let reauthenticated = matches!(&event, Auth(auth) if auth.status_code == 0);
+        let replaced = matches!(&event, ConnectStatusChanged(event) if event.status == ConnectionStatus::Connecting);
+        let before = id.and_then(|id| self.connection_header(id));
+        let before_member = id
+            .zip(client_id)
+            .and_then(|(id, client)| self.visible_member(id, client));
+        let legacy = self.apply_event(now_ms, event);
+        let change = id.and_then(|id| {
+            let after = self.connection_header(id);
+            if replaced || before != after {
+                return Some((id, ConnectionOutput::Baseline));
+            }
+            let after_member = client_id.and_then(|client| self.visible_member(id, client));
+            if before_member == after_member {
+                return None;
+            }
+            let output = match (before_member, after_member) {
+                (None, Some(member)) => SessionOutput::MemberJoined {
+                    member,
+                    reason: REASON_CHANNEL_JOIN.into(),
+                },
+                (Some(member), None) => SessionOutput::MemberLeft {
+                    member_id: member.id,
+                    reason: REASON_CHANNEL_LEAVE.into(),
+                },
+                (_, Some(member)) => SessionOutput::MemberUpdated {
+                    member,
+                    reason: REASON_CHANNEL_UPDATE.into(),
+                },
+                (None, None) => return None,
+            };
+            Some((id, ConnectionOutput::Delta(output)))
+        });
+        FrameOutput {
+            legacy,
+            change,
+            reauthenticated,
+            replaced,
+        }
+    }
+
+    fn connection_header(&self, id: u64) -> Option<ConnectionHeader> {
+        let connection = self
+            .connections
+            .get(&id)
+            .filter(|connection| connection.in_server())?;
+        let channel = connection.self_channel_id();
+        Some(ConnectionHeader {
+            phase: connection.phase,
+            self_client_id: connection.self_client_id,
+            server_name: connection.server_name.clone(),
+            channel,
+            channel_name: connection.channel_name(channel),
+        })
+    }
+
+    fn visible_member(&self, id: u64, client_id: u64) -> Option<ChannelMember> {
+        let connection = self
+            .connections
+            .get(&id)
+            .filter(|connection| connection.phase == Phase::Ready)?;
+        let client = connection.clients.get(&client_id)?;
+        (client.channel_id == connection.self_channel_id())
+            .then(|| connection.member_from_client(client))
     }
 
     pub fn apply_event(&mut self, now_ms: u64, event: ProtocolEvent) -> Vec<SessionOutput> {
@@ -515,6 +701,7 @@ impl Ts6Session {
     pub fn disconnect(&mut self, now_ms: u64) -> Vec<SessionOutput> {
         let had_state = !self.connections.is_empty() || self.current_connection_id.is_some();
         self.connections.clear();
+        self.connection_order.clear();
         self.current_connection_id = None;
         self.protocol_incompatible = false;
         if had_state {
@@ -568,10 +755,11 @@ impl Ts6Session {
     }
 
     fn build_view(&self, now_ms: u64) -> Ts6SessionView {
-        let Some(connection) = self
-            .current_connection_id
-            .and_then(|id| self.connections.get(&id))
-        else {
+        self.connection_view(self.current_connection_id, now_ms)
+    }
+
+    pub(crate) fn connection_view(&self, id: Option<u64>, now_ms: u64) -> Ts6SessionView {
+        let Some(connection) = id.and_then(|id| self.connections.get(&id)) else {
             return Ts6SessionView {
                 connection_id: None,
                 self_client_id: None,
@@ -607,6 +795,68 @@ impl Ts6Session {
         }
     }
 
+    pub(crate) fn connection_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.connection_order
+            .iter()
+            .copied()
+            .filter(|id| self.connection_in_server(*id))
+    }
+
+    pub(crate) fn connection_in_server(&self, id: u64) -> bool {
+        self.connections
+            .get(&id)
+            .is_some_and(ConnectionState::in_server)
+    }
+
+    pub(crate) fn ready_count(&self) -> u64 {
+        self.connections
+            .values()
+            .filter(|connection| connection.phase == Phase::Ready)
+            .count() as u64
+    }
+
+    pub(crate) fn any_syncing(&self) -> bool {
+        self.connections
+            .values()
+            .any(|connection| connection.in_server() && connection.phase != Phase::Ready)
+    }
+
+    pub(crate) fn mic_evidence(&self, id: u64) -> MicEvidence {
+        let Some(connection) = self
+            .connections
+            .get(&id)
+            .filter(|connection| connection.phase == Phase::Ready)
+        else {
+            return MicEvidence::None;
+        };
+        let Some(client) = connection.self_client() else {
+            return MicEvidence::None;
+        };
+        if client.input_blocked() {
+            return MicEvidence::None;
+        }
+        if client.confirmed_talk {
+            return MicEvidence::High;
+        }
+        if client.hardware_evidence == Some(true)
+            && client.deactivated_evidence == Some(false)
+            && client.mic_input_muted == Some(false)
+            && self
+                .connections
+                .values()
+                .filter(|other| other.id != id && other.in_server())
+                .all(|other| {
+                    other.self_client().is_some_and(|client| {
+                        client.input_blocked() && client.talk_status == TalkStatus::Silent
+                    })
+                })
+        {
+            MicEvidence::Medium
+        } else {
+            MicEvidence::None
+        }
+    }
+
     fn apply_auth(&mut self, now_ms: u64, auth: AuthResponse) -> Vec<SessionOutput> {
         if auth.status_code != 0 {
             tracing::debug!(status_code = auth.status_code, "忽略非成功的 TS6 认证响应");
@@ -627,6 +877,7 @@ impl Ts6Session {
         self.current_connection_id =
             select_current_connection(auth.current_connection_id, &connections, &connection_order);
         self.connections = connections;
+        self.connection_order = connection_order;
         vec![SessionOutput::Reset(self.build_view(now_ms))]
     }
 
@@ -639,6 +890,8 @@ impl Ts6Session {
         if event.status == ConnectionStatus::Disconnected {
             let was_current = self.current_connection_id == Some(id);
             self.connections.remove(&id);
+            self.connection_order
+                .retain(|connected_id| *connected_id != id);
             if was_current {
                 self.current_connection_id = self.pick_fallback_connection();
                 return vec![SessionOutput::Reset(self.build_view(now_ms))];
@@ -647,6 +900,11 @@ impl Ts6Session {
         }
 
         let was_existing = self.connections.contains_key(&id);
+        if !was_existing || event.status == ConnectionStatus::Connecting {
+            self.connection_order
+                .retain(|connected_id| *connected_id != id);
+            self.connection_order.push(id);
+        }
         let was_current = self.current_connection_id == Some(id);
         let mut outputs = Vec::new();
         if event.status == ConnectionStatus::Connecting || !was_existing {
@@ -735,6 +993,14 @@ impl Ts6Session {
             let new_phase = connection.compute_phase();
             if new_phase == connection.phase {
                 return;
+            }
+            if new_phase != Phase::Ready {
+                if let Some(client) = connection
+                    .self_client_id
+                    .and_then(|id| connection.clients.get_mut(&id))
+                {
+                    client.clear_mic_evidence();
+                }
             }
             connection.phase = new_phase;
             new_phase
@@ -930,6 +1196,9 @@ impl Ts6Session {
                 if existed {
                     if let Some(client) = connection.clients.get_mut(&event.client_id) {
                         client.channel_id = event.new_channel_id;
+                        if channel_changed && previous_channel.is_some() {
+                            client.clear_mic_evidence();
+                        }
                         if let Some(properties) = &event.properties {
                             client.apply_property_update(properties, now_ms);
                         }
@@ -1187,27 +1456,50 @@ impl Ts6Session {
             };
             let was_hw_disabled = client.input_hardware_disabled();
             let was_talking = client.talk_status != TalkStatus::Silent;
-            match event.flag {
-                SelfPropertyFlag::FlagTalking => client.set_talking(event.new_value, now_ms),
-                SelfPropertyFlag::InputMuted => client.input_muted = event.new_value,
-                SelfPropertyFlag::OutputMuted => client.output_muted = event.new_value,
-                SelfPropertyFlag::Away => client.away = event.new_value,
-                SelfPropertyFlag::InputDeactivated => {
-                    client.input_deactivated = Some(event.new_value);
+            if let Some(value) = event.new_value {
+                match event.flag {
+                    SelfPropertyFlag::FlagTalking => {
+                        client.set_talking(value, now_ms);
+                        if !value {
+                            client.confirmed_talk = false;
+                        }
+                    }
+                    SelfPropertyFlag::InputMuted => {
+                        client.input_muted = value;
+                        client.mic_input_muted = Some(value);
+                    }
+                    SelfPropertyFlag::OutputMuted => client.output_muted = value,
+                    SelfPropertyFlag::Away => client.away = value,
+                    SelfPropertyFlag::InputDeactivated => {
+                        client.input_deactivated = Some(value);
+                        client.deactivated_evidence = Some(value);
+                    }
+                    SelfPropertyFlag::InputHardware => {
+                        client.input_hardware = Some(value);
+                        client.hardware_evidence = Some(value);
+                    }
+                    SelfPropertyFlag::InputHardwareDisabled => {
+                        client.input_hardware = Some(!value);
+                        client.input_deactivated = Some(false);
+                        client.disabled_evidence = Some(value);
+                    }
+                    SelfPropertyFlag::OutputHardware => {}
+                    SelfPropertyFlag::IsRecording => client.is_recording = value,
+                    SelfPropertyFlag::PrioritySpeaker => {
+                        client.priority_speaker = value;
+                    }
                 }
-                SelfPropertyFlag::InputHardware => {
-                    client.input_hardware = Some(event.new_value);
-                }
-                SelfPropertyFlag::InputHardwareDisabled => {
-                    client.input_hardware = Some(!event.new_value);
-                    client.input_deactivated = Some(false);
-                }
-                SelfPropertyFlag::OutputHardware => {}
-                SelfPropertyFlag::IsRecording => client.is_recording = event.new_value,
-                SelfPropertyFlag::PrioritySpeaker => {
-                    client.priority_speaker = event.new_value;
+            } else {
+                match event.flag {
+                    SelfPropertyFlag::InputMuted => client.mic_input_muted = None,
+                    SelfPropertyFlag::InputDeactivated => client.deactivated_evidence = None,
+                    SelfPropertyFlag::InputHardware => client.hardware_evidence = None,
+                    SelfPropertyFlag::InputHardwareDisabled => client.disabled_evidence = None,
+                    SelfPropertyFlag::FlagTalking => client.confirmed_talk = false,
+                    _ => {}
                 }
             }
+            client.revoke_conflicting_talk();
             let now_hw_disabled = client.input_hardware_disabled();
             let now_talking = client.talk_status != TalkStatus::Silent;
             let after = if in_current {
@@ -1278,6 +1570,8 @@ impl Ts6Session {
             };
             if let Some(client) = connection.clients.get_mut(&event.client_id) {
                 client.set_talk_status(target, now_ms);
+                client.confirmed_talk =
+                    ready && target != TalkStatus::Silent && !client.input_blocked();
             }
             let after = connection
                 .clients

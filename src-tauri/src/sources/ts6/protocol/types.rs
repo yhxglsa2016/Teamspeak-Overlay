@@ -126,10 +126,20 @@ pub struct PropertyUpdate {
     pub input_hardware: Option<bool>,
     pub input_hardware_disabled: Option<bool>,
     pub input_muted: Option<bool>,
+    pub(crate) invalid_mic_fields: InvalidMicFields,
     pub output_hardware: Option<bool>,
     pub output_muted: Option<bool>,
     pub is_recording: Option<bool>,
     pub priority_speaker: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InvalidMicFields {
+    pub input_hardware: bool,
+    pub input_deactivated: bool,
+    pub input_hardware_disabled: bool,
+    pub input_muted: bool,
+    pub flag_talking: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,7 +184,7 @@ pub struct ClientPropertiesUpdated {
 pub struct ClientSelfPropertyUpdated {
     pub connection_id: u64,
     pub flag: SelfPropertyFlag,
-    pub new_value: bool,
+    pub new_value: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -8,6 +8,7 @@
 //! - 仲裁器派发的重同步请求以非阻塞通道命令方式回到本任务，避免回调重入死锁。
 
 use std::{
+    collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, AtomicU16, Ordering},
         Arc, Mutex,
@@ -22,18 +23,24 @@ use tokio::{
 };
 
 use crate::{
-    domain::{DataSourceKind, DecimalId, SyncState, TalkStatus, Ts6AuthState, Ts6Status},
+    domain::{
+        ConnectionKey, ConnectionSource, DataSourceKind, DecimalId, DecimalU64, MicEvidence,
+        SyncState, TalkStatus, Ts6AuthState, Ts6Status, VoiceGroupCursor,
+    },
     security::Ts6ApiKeyStore,
     sources::{
         arbiter::{SessionResetTrigger, SourceResyncRequest},
         coordinator::SourceCoordinator,
         status::is_actual_talk,
     },
+    voice::{
+        ActivityDelivery, ConnectionChange, ConnectionSnapshotInput, MemberChange, StoreError,
+    },
 };
 
 use super::{
     auth::{AuthError, AuthStatus, Ts6AuthClient, Ts6AuthConfig, Ts6AuthEvent, Ts6Frame},
-    session::{SessionOutput, Ts6Session},
+    session::{ConnectionOutput, FrameOutput, SessionOutput, Ts6Session},
 };
 
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -235,12 +242,26 @@ fn detect_self_talk_in_outputs(outputs: &[SessionOutput]) -> Option<TalkStatus> 
     detected
 }
 
+fn rekey_member(id: &mut String, key: &ConnectionKey) {
+    if let Some((_, client_id)) = id.rsplit_once(':') {
+        *id = format!("ts6:{}:{client_id}", key.connection_id.0);
+    }
+}
+
+struct PublishedConnection {
+    key: ConnectionKey,
+    cursor: VoiceGroupCursor,
+    mic: MicEvidence,
+}
+
 struct Driver {
     coordinator: Arc<SourceCoordinator>,
     key_store: Ts6ApiKeyStore,
     config: Ts6AuthConfig,
     applied_port: Arc<AtomicU16>,
     session: Ts6Session,
+    connections: BTreeMap<u64, PublishedConnection>,
+    projected_current: Option<ConnectionKey>,
     client: Option<Ts6AuthClient>,
     events_open: bool,
     auth_rx: Option<watch::Receiver<AuthStatus>>,
@@ -264,6 +285,8 @@ impl Driver {
             config,
             applied_port,
             session: Ts6Session::new(),
+            connections: BTreeMap::new(),
+            projected_current: None,
             client: None,
             events_open: false,
             auth_rx: None,
@@ -322,23 +345,19 @@ impl Driver {
 
     fn publish_status(&mut self) {
         let post_auth = is_post_auth_state(self.auth_state.state) && self.active_gen.is_some();
-        let ready = post_auth && self.session.is_ready();
-        let in_server = post_auth
-            && self.session.current_connection_id().is_some()
-            && (self.session.current_channel_id().is_some() || self.session.is_ready());
+        let ready_connection_count = if post_auth {
+            self.session.ready_count()
+        } else {
+            0
+        };
         let status = Ts6Status {
             auth_state: self.auth_state.state,
-            in_server,
-            ready,
-            ready_connection_count: u64::from(ready),
-            syncing: false,
+            in_server: post_auth && self.session.connection_ids().next().is_some(),
+            ready: ready_connection_count > 0,
+            ready_connection_count,
+            syncing: post_auth && self.session.any_syncing(),
             last_error: self.auth_state.last_error.clone(),
         };
-        if !post_auth || self.session.current_connection_id().is_none() {
-            if let Err(error) = self.coordinator.sync_current_ts6(None, self.now_ms()) {
-                tracing::warn!(%error, "清理 TS6 当前连接投影失败");
-            }
-        }
         if !status.ready {
             self.arbiter_session_id = None;
         }
@@ -359,7 +378,7 @@ impl Driver {
         if !is_post_auth_state(auth_state) {
             return;
         }
-        let session_ready = self.session.is_ready();
+        let session_ready = self.session.ready_count() > 0;
         if session_ready {
             if auth_state == Ts6AuthState::Authenticated {
                 let _ = client.begin_synchronizing_for(connection_gen);
@@ -513,9 +532,6 @@ impl Driver {
             source: None,
             server_label: None,
         };
-        if let Err(error) = self.coordinator.update_current_ts6(&delta, &reason) {
-            tracing::warn!(%error, "提交 TS6 当前连接增量失败");
-        }
         if session_id.is_none() {
             return;
         }
@@ -540,7 +556,7 @@ impl Driver {
         let before_ready = self.session.is_ready();
         let before_connection = self.session.current_connection_id();
         let before_channel = self.session.current_channel_id();
-        let outputs = self.session.handle_json(now, &frame.payload);
+        let output = self.session.handle_connection_json(now, &frame.payload);
 
         if self.session.is_protocol_incompatible() {
             if let Some(client) = &self.client {
@@ -560,6 +576,10 @@ impl Driver {
             return;
         }
 
+        let (outputs, connection_result) = self.submit_connections(output, now);
+        if let Err(error) = connection_result {
+            tracing::warn!(%error, "提交 TS6 连接状态失败");
+        }
         let after_connection = self.session.current_connection_id();
         let after_channel = self.session.current_channel_id();
         let had_reset = outputs
@@ -605,12 +625,6 @@ impl Driver {
             let is_reset = matches!(&output, SessionOutput::Reset(_));
             match output {
                 SessionOutput::Reset(view) | SessionOutput::Snapshot(view) => {
-                    if view.connection_id.is_some() {
-                        let baseline = view.clone().into_snapshot(DecimalId(0), 0);
-                        if let Err(error) = self.coordinator.sync_current_ts6(Some(baseline), now) {
-                            tracing::warn!(%error, "提交 TS6 当前连接基线失败");
-                        }
-                    }
                     if is_reset {
                         continue;
                     }
@@ -660,6 +674,189 @@ impl Driver {
         }
     }
 
+    fn submit_connections(
+        &mut self,
+        frame: FrameOutput,
+        now: u64,
+    ) -> (Vec<SessionOutput>, Result<(), StoreError>) {
+        let result =
+            self.apply_connection_output(frame.change, frame.reauthenticated, frame.replaced, now);
+        (frame.legacy, result)
+    }
+
+    fn apply_connection_output(
+        &mut self,
+        change: Option<(u64, ConnectionOutput)>,
+        reauthenticated: bool,
+        replaced: bool,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        if !self.coordinator.collection_configured()? {
+            return Ok(());
+        }
+        if reauthenticated {
+            self.disconnect_connections(now);
+            for id in self.session.connection_ids().collect::<Vec<_>>() {
+                self.submit_connection_baseline(id, now)?;
+            }
+        }
+        if let Some((id, change)) = change {
+            if replaced {
+                self.disconnect_connection(id, now)?;
+            }
+            match change {
+                ConnectionOutput::Baseline => self.submit_connection_baseline(id, now)?,
+                ConnectionOutput::Delta(output) => self.submit_connection_delta(id, output, now)?,
+            }
+        }
+
+        let store = self.coordinator.store();
+        let current = self
+            .session
+            .current_connection_id()
+            .and_then(|id| self.connections.get(&id))
+            .map(|connection| &connection.key);
+        if current != self.projected_current.as_ref() {
+            if let Some(key) = current {
+                store.set_current_voice_connection(key)?;
+            }
+            self.projected_current = current.cloned();
+        }
+        // A property update or removal on one connection can change another's evidence.
+        for (&id, connection) in &mut self.connections {
+            let evidence = self.session.mic_evidence(id);
+            if connection.mic != evidence {
+                if let Some(commit) = store.apply_connection_delta(
+                    &connection.key,
+                    connection.cursor,
+                    ConnectionChange::MicEvidence(evidence),
+                    now,
+                    ActivityDelivery::Silent,
+                )? {
+                    connection.cursor = commit.cursor;
+                    connection.mic = evidence;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn submit_connection_baseline(&mut self, id: u64, now: u64) -> Result<(), StoreError> {
+        if !self.session.connection_in_server(id) {
+            return self.disconnect_connection(id, now);
+        }
+        let view = self.session.connection_view(Some(id), now);
+        let evidence = self.session.mic_evidence(id);
+        let mut input = ConnectionSnapshotInput {
+            in_server: true,
+            server_name: view.server_name,
+            self_client_id: view.self_client_id.map(|id| DecimalU64(id.0)),
+            channel_id: view.channel_id.map(|id| DecimalU64(id.0)),
+            channel_name: view.channel_name,
+            sync_state: view.sync_state,
+            members: view.members,
+            mic_evidence: evidence,
+            timestamp_ms: now,
+        };
+        let store = self.coordinator.store();
+        let connection = match self.connections.entry(id) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                // Reserve the domain key while syncing so the first Ready baseline
+                // already carries the final member IDs.
+                let group = store.open_connection(
+                    ConnectionSource::Ts6,
+                    ConnectionSnapshotInput {
+                        in_server: true,
+                        server_name: input.server_name.clone(),
+                        self_client_id: input.self_client_id,
+                        channel_id: input.channel_id,
+                        channel_name: input.channel_name.clone(),
+                        sync_state: SyncState::Syncing,
+                        timestamp_ms: now,
+                        ..ConnectionSnapshotInput::default()
+                    },
+                )?;
+                let cursor = group.cursor();
+                let connection = entry.insert(PublishedConnection {
+                    key: group.key,
+                    cursor,
+                    mic: MicEvidence::None,
+                });
+                if input.sync_state == SyncState::Syncing {
+                    return Ok(());
+                }
+                connection
+            }
+        };
+        for member in &mut input.members {
+            rekey_member(&mut member.id, &connection.key);
+        }
+        if let Some(cursor) =
+            store.replace_connection_snapshot(&connection.key, connection.cursor, input)?
+        {
+            connection.cursor = cursor;
+            connection.mic = evidence;
+        }
+        Ok(())
+    }
+
+    fn submit_connection_delta(
+        &mut self,
+        id: u64,
+        output: SessionOutput,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let Some(connection) = self.connections.get_mut(&id) else {
+            return Ok(());
+        };
+        let change = match output {
+            SessionOutput::MemberJoined { mut member, reason }
+            | SessionOutput::MemberUpdated { mut member, reason } => {
+                rekey_member(&mut member.id, &connection.key);
+                MemberChange::Upsert { member, reason }
+            }
+            SessionOutput::MemberLeft {
+                mut member_id,
+                reason,
+            } => {
+                rekey_member(&mut member_id, &connection.key);
+                MemberChange::Remove { member_id, reason }
+            }
+            SessionOutput::Reset(_) | SessionOutput::Snapshot(_) => return Ok(()),
+        };
+        if let Some(commit) = self.coordinator.store().apply_connection_delta(
+            &connection.key,
+            connection.cursor,
+            ConnectionChange::Member(change),
+            now,
+            ActivityDelivery::Immediate,
+        )? {
+            connection.cursor = commit.cursor;
+        }
+        Ok(())
+    }
+
+    fn disconnect_connection(&mut self, id: u64, now: u64) -> Result<(), StoreError> {
+        if let Some(connection) = self.connections.get(&id) {
+            self.coordinator.store().disconnect_voice_connection(
+                &connection.key,
+                connection.cursor,
+                now,
+            )?;
+            self.connections.remove(&id);
+        }
+        Ok(())
+    }
+
+    fn disconnect_connections(&mut self, now: u64) {
+        for id in self.connections.keys().copied().collect::<Vec<_>>() {
+            if let Err(error) = self.disconnect_connection(id, now) {
+                tracing::warn!(%error, "移除 TS6 连接失败");
+            }
+        }
+    }
+
     fn handle_resync(&mut self, request: SourceResyncRequest) {
         if request.source != DataSourceKind::Ts6 {
             return;
@@ -684,6 +881,7 @@ impl Driver {
     fn reset_session_state(&mut self) {
         let now = self.now_ms();
         let _ = self.session.disconnect(now);
+        self.disconnect_connections(now);
         self.arbiter_session_id = None;
     }
 
@@ -1085,6 +1283,235 @@ mod tests {
             payload["apiKey"] = json!(key);
         }
         json!({"type": "auth", "status": {"code": 0, "message": "ok"}, "payload": payload})
+    }
+
+    #[test]
+    fn ms04_two_ready_ts6_connections_keep_members_activity_and_mic_evidence_isolated() {
+        use crate::domain::{MultiServerLayout, VoiceCollectionLayout};
+        use crate::voice::CollectionVoiceEvent;
+
+        let activity = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&activity);
+        let store = Arc::new(VoiceStateStore::with_collection_publisher(
+            |_| {},
+            move |event| {
+                if let CollectionVoiceEvent::Activity(event) = event {
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::to_value(event).unwrap());
+                }
+            },
+        ));
+        let coordinator = Arc::new(SourceCoordinator::new(Arc::clone(&store)));
+        coordinator.initialize().unwrap();
+        coordinator
+            .apply_voice_config(
+                DataSourceMode::Auto,
+                PreferredSource::Ts6,
+                VoiceCollectionLayout {
+                    multi_server: MultiServerLayout {
+                        enabled: true,
+                        ..MultiServerLayout::default()
+                    },
+                    ..VoiceCollectionLayout::default()
+                },
+            )
+            .unwrap();
+        let directory = TestDirectory::new().unwrap();
+        let mut driver = Driver::new(
+            Arc::clone(&coordinator),
+            test_auth_config(5899),
+            Ts6ApiKeyStore::in_directory(directory.path()),
+            Arc::new(AtomicU16::new(5899)),
+        );
+        driver.active_gen = Some(1);
+        driver.auth_state.state = Ts6AuthState::Authenticated;
+        let send = |driver: &mut Driver, frame: Value| {
+            driver.handle_frame(Ts6Frame {
+                connection_gen: 1,
+                payload: frame.to_string(),
+            });
+        };
+        let mut auth = auth_ready_frame(None, 41, (1, "Self A"), (2, "Peer A"), (4, "A"));
+        let mut second = auth_ready_frame(None, 17, (1, "Self B"), (2, "Peer B"), (4, "B"))
+            ["payload"]["connections"][0]
+            .take();
+        second["clientInfos"][0]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("inputDeactivated");
+        auth["payload"]["connections"]
+            .as_array_mut()
+            .unwrap()
+            .push(second);
+        send(&mut driver, auth);
+
+        let collection = store.collection_snapshot().unwrap();
+        assert_eq!(collection.groups.len(), 2);
+        let a = collection
+            .groups
+            .iter()
+            .find(|group| group.snapshot.channel_name.as_deref() == Some("A"))
+            .unwrap()
+            .key
+            .clone();
+        let b = collection
+            .groups
+            .iter()
+            .find(|group| group.snapshot.channel_name.as_deref() == Some("B"))
+            .unwrap()
+            .key
+            .clone();
+        let group = |key: &ConnectionKey| store.connection_baseline(key).unwrap().unwrap();
+        let peer = |key: &ConnectionKey| {
+            group(key)
+                .snapshot
+                .members
+                .into_iter()
+                .find(|member| !member.is_self)
+                .unwrap()
+        };
+        assert_eq!(peer(&a).nickname, "Peer A");
+        assert_eq!(peer(&b).nickname, "Peer B");
+        assert_ne!(peer(&a).id, peer(&b).id);
+        assert_eq!(peer(&b).id, format!("ts6:{}:2", b.connection_id.0));
+        assert_eq!(group(&a).mic_evidence, MicEvidence::None);
+        assert_eq!(group(&b).mic_evidence, MicEvidence::None);
+        assert_eq!(store.source_status().unwrap().ts6.ready_connection_count, 2);
+
+        send(
+            &mut driver,
+            json!({"type":"clientPropertiesUpdated","payload":{
+                "connectionId":17,"clientId":2,"properties":{"nickname":"Peer B renamed","inputMuted":false}
+            }}),
+        );
+        send(
+            &mut driver,
+            json!({"type":"talkStatusChanged","payload":{
+                "connectionId":17,"clientId":2,"status":1,"isWhisper":true
+            }}),
+        );
+        assert_eq!(driver.session.current_connection_id(), Some(41));
+        assert_eq!(peer(&a).talk_status, TalkStatus::Silent);
+        assert!(peer(&a).input_muted);
+        assert_eq!(peer(&b).nickname, "Peer B renamed");
+        assert!(!peer(&b).input_muted);
+        assert_eq!(peer(&b).talk_status, TalkStatus::Whispering);
+        assert_eq!(group(&b).mic_evidence, MicEvidence::None);
+
+        let self_flag = |driver: &mut Driver, flag: &str, value: Value| {
+            send(
+                driver,
+                json!({"type":"clientSelfPropertyUpdated","payload":{
+                    "connectionId":17,"flag":flag,"newValue":value
+                }}),
+            )
+        };
+        self_flag(&mut driver, "inputDeactivated", json!(false));
+        assert_eq!(group(&a).mic_evidence, MicEvidence::None);
+        assert_eq!(group(&b).mic_evidence, MicEvidence::None);
+        self_flag(&mut driver, "inputMuted", json!(true));
+        assert_eq!(group(&a).mic_evidence, MicEvidence::Medium);
+        self_flag(&mut driver, "inputMuted", Value::Null);
+        assert_eq!(group(&a).mic_evidence, MicEvidence::None);
+        send(
+            &mut driver,
+            json!({"type":"talkStatusChanged","payload":{
+                "connectionId":17,"clientId":1,"status":1,"isWhisper":true
+            }}),
+        );
+        assert_eq!(group(&b).mic_evidence, MicEvidence::High);
+        self_flag(&mut driver, "inputMuted", json!(true));
+        assert_eq!(group(&b).mic_evidence, MicEvidence::None);
+        assert_eq!(group(&a).mic_evidence, MicEvidence::None);
+        self_flag(&mut driver, "inputMuted", json!(false));
+        assert_eq!(group(&b).mic_evidence, MicEvidence::None);
+
+        send(
+            &mut driver,
+            json!({"type":"clientMoved","payload":{
+                "connectionId":17,"clientId":2,"newChannelId":"0"
+            }}),
+        );
+        send(
+            &mut driver,
+            json!({"type":"clientMoved","payload":{
+                "connectionId":17,"clientId":2,"newChannelId":"4","properties":{"nickname":"Peer B new"}
+            }}),
+        );
+        assert_eq!(peer(&a).nickname, "Peer A");
+        assert_eq!(peer(&b).nickname, "Peer B new");
+        assert_eq!(peer(&b).talk_status, TalkStatus::Silent);
+        let events = activity.lock().unwrap().clone();
+        assert_eq!(events.len(), 2);
+        for event in &events {
+            assert_eq!(event["key"], serde_json::to_value(&b).unwrap());
+        }
+
+        let a_cursor = group(&a).cursor();
+        let b_cursor = group(&b).cursor();
+        send(
+            &mut driver,
+            json!({"type":"clientMoved","payload":{
+                "connectionId":17,"clientId":1,"newChannelId":"5"
+            }}),
+        );
+        assert_eq!(group(&a).cursor(), a_cursor);
+        assert_ne!(group(&b).cursor().session_id, b_cursor.session_id);
+        assert_eq!(group(&b).mic_evidence, MicEvidence::None);
+        assert_eq!(activity.lock().unwrap().len(), 2);
+
+        send(
+            &mut driver,
+            json!({"type":"connectStatusChanged","payload":{
+                "connectionId":17,"status":0
+            }}),
+        );
+        assert!(group(&b).reconnecting);
+        assert_eq!(group(&a).cursor().session_id, a_cursor.session_id);
+        assert_eq!(peer(&a).nickname, "Peer A");
+        assert_eq!(group(&a).mic_evidence, MicEvidence::Medium);
+        assert_eq!(store.source_status().unwrap().ts6.ready_connection_count, 1);
+
+        send(
+            &mut driver,
+            json!({"type":"connectStatusChanged","payload":{
+                "connectionId":17,"status":2,"info":{"clientId":1}
+            }}),
+        );
+        let status = store.source_status().unwrap().ts6;
+        assert!(status.ready && status.syncing);
+        assert_eq!(status.ready_connection_count, 1);
+        assert_eq!(group(&a).mic_evidence, MicEvidence::None);
+    }
+
+    #[test]
+    fn ms_t08_replays_synthetic_double_server_frames_through_scoped_output() {
+        let fixture = include_str!(
+            "../../../../docs/fixtures/ts6/v1.1-probe/synthetic-multiserver-probe.ndjson"
+        );
+        let mut session = Ts6Session::new_for_synthetic_fixture_replay();
+        let mut background_updates = 0;
+        for line in fixture.lines() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            if row["kind"] != "receive" {
+                continue;
+            }
+            let output = session.handle_connection_json(
+                row["elapsedMs"].as_u64().unwrap(),
+                &row["frame"].to_string(),
+            );
+            if output.reauthenticated {
+                assert_eq!(session.ready_count(), 2);
+                assert_eq!(session.mic_evidence(1), MicEvidence::Medium);
+            }
+            if let Some((5, ConnectionOutput::Delta(_))) = output.change {
+                background_updates += 1;
+            }
+        }
+        assert!(background_updates >= 3);
+        assert_eq!(session.ready_count(), 2);
     }
 
     async fn wait_until(mut condition: impl FnMut() -> bool, what: &str) {
