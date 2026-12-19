@@ -91,7 +91,7 @@
 
 ### 5.1 GitHub Actions
 
-- [持续集成](../.github/workflows/ci.yml)在 `main`、`dev` 的推送与拉取请求上运行。使用 `windows-latest` 和 `windows-2022` 双环境验证前端、Rust、性能脚本、TS6 脱敏夹具与 TS3 插件。插件门禁运行 `.\scripts\release\build-release.ps1 -PluginOnly`，自动选择与当前 Visual Studio 兼容的 CMake 生成器，构建 MSVC x64 Release 后执行 CTest 与插件打包校验。
+- [持续集成](../.github/workflows/ci.yml)在 `main`、`dev` 的推送与拉取请求上运行。使用 `windows-latest` 和 `windows-2022` 双环境验证前端、Rust、性能脚本、TS6 脱敏夹具与 TS3 插件。插件门禁运行 `.\scripts\release\build-release.ps1 -PluginOnly`，自动选择与当前 Visual Studio 兼容的 CMake 生成器，构建 MSVC x64 Release 后执行 CTest，并在临时目录生成与校验插件包。
 - [发布构建](../.github/workflows/release.yml)复用同一门禁，并在 `windows-latest` 运行完整发布脚本。与项目版本一致的 `v*` 标签触发 Release 草稿及三件资产上传。手动触发可从 Actions 下载打包产物。干净机安装和 TeamSpeak 客户端实机验收依照 M4 门禁另外执行。
 
 ---

@@ -1,5 +1,7 @@
 [CmdletBinding()]
-param()
+param(
+    [switch]$ValidateOnly
+)
 
 $ErrorActionPreference = 'Stop'
 
@@ -171,12 +173,14 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw 'The packaged DLL metadata failed validation.'
     }
+    Write-Host "Package validated: UTF-8 without BOM, root package.ini and $dllEntryName."
+    if ($ValidateOnly) { return }
+
     if ([IO.File]::Exists($packagePath)) {
         [IO.File]::Replace($stagedPackage, $packagePath, [NullString]::Value)
     } else {
         [IO.File]::Move($stagedPackage, $packagePath)
     }
-    Write-Host "Package validated: UTF-8 without BOM, root package.ini and $dllEntryName."
     Write-Host "Created $packagePath"
 } finally {
     Remove-Item -LiteralPath $stagedPackage, $stagedDll -ErrorAction SilentlyContinue
