@@ -1567,7 +1567,7 @@ void testExportedCallbacksAndExceptionGuard() {
     runtime.setClock([&clock]() { return clock; });
 
     check(std::string(ts3plugin_name()) == "TeamSpeak Overlay Bridge", "插件名称不应变化");
-    check(std::string(ts3plugin_version()) == "1.0.0", "插件版本应与 v1.0.0 清单一致");
+    check(std::string(ts3plugin_version()) == "1.1.0", "插件版本应与 v1.1.0 清单一致");
     check(ts3plugin_apiVersion() == 26, "插件 API 版本应为 26");
     check(std::string(ts3plugin_author()) == "yhxglsa2016", "作者应为 yhxglsa2016");
     check(std::string(ts3plugin_description()).find("语音悬浮窗") != std::string::npos,

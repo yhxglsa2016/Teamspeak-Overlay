@@ -404,7 +404,7 @@ protocol::SnapshotPayload snapshotWith(std::size_t count = 1, std::size_t repeti
 
 protocol::Hello challenge(Peer& peer, const std::vector<std::uint8_t>& key, bool valid = true) {
     const auto hello = peer.expect<protocol::Hello>();
-    check(hello.ts3ApiVersion == 26 && hello.pluginVersion == "1.0.0" && hello.tsMs > 0,
+    check(hello.ts3ApiVersion == 26 && hello.pluginVersion == "1.1.0" && hello.tsMs > 0,
           "插件 hello 元数据错误");
     const std::string nonce(32, 'a');
     auto proof = protocol::serverProof(key, hello.clientNonce, nonce);
@@ -560,7 +560,7 @@ void testLifecycle() {
     auto second = snapshotWith(95, 160);
     second.connectionId = 4;
     queue.publishSnapshot(second);
-    BridgeWorker worker(queue.source(), "1.0.0", 26, ini.path());
+    BridgeWorker worker(queue.source(), "1.1.0", 26, ini.path());
     check(worker.start(), "工作线程启动失败");
     auto peer = listener.acceptPeer();
     challenge(peer, kFirstKey);
@@ -671,7 +671,7 @@ void testBatchLifecycleCut() {
         }
         return capture(id);
     };
-    BridgeWorker worker(std::move(source), "1.0.0", 26, ini.path());
+    BridgeWorker worker(std::move(source), "1.1.0", 26, ini.path());
     check(worker.start(), "工作线程启动失败");
     auto peer = listener.acceptPeer();
     challenge(peer, kFirstKey);
@@ -696,7 +696,7 @@ void testEmptyBatchAndLegacyRejection() {
     Listener listener;
     ini.replace(listener.port(), kFirstKey);
     CachedQueue queue;
-    BridgeWorker worker(queue.source(), "1.0.0", 26, ini.path());
+    BridgeWorker worker(queue.source(), "1.1.0", 26, ini.path());
     check(worker.start(), "工作线程启动失败");
     {
         auto legacy = listener.acceptPeer();
@@ -725,7 +725,7 @@ void testBadProofAndBackoff() {
     WorkerTiming timing;
     timing.retryInitial = 10s;
     timing.retryMax = 10s;
-    BridgeWorker worker(queue.source(), "1.0.0", 26, ini.path(), timing);
+    BridgeWorker worker(queue.source(), "1.1.0", 26, ini.path(), timing);
     check(worker.start(), "B02 工作线程启动失败");
     auto peer = listener.acceptPeer();
     challenge(peer, kFirstKey, false);
@@ -746,7 +746,7 @@ void testReconnect() {
     WorkerTiming timing;
     timing.retryInitial = 150ms;
     timing.retryMax = 400ms;
-    BridgeWorker worker(queue.source(), "1.0.0", 26, ini.path(), timing);
+    BridgeWorker worker(queue.source(), "1.1.0", 26, ini.path(), timing);
     check(worker.start(), "C02 工作线程启动失败");
 
     std::string firstNonce;
@@ -799,7 +799,7 @@ void testHeartbeat() {
     timing.idleTimeout = 350ms;
     timing.retryInitial = 5s;
     timing.retryMax = 5s;
-    BridgeWorker worker(queue.source(), "1.0.0", 26, ini.path(), timing);
+    BridgeWorker worker(queue.source(), "1.1.0", 26, ini.path(), timing);
     check(worker.start(), "心跳工作线程启动失败");
     auto peer = listener.acceptPeer();
     challenge(peer, kFirstKey);
@@ -891,7 +891,7 @@ void testStopDuringTraffic() {
     auto second = large;
     second.connectionId = 4;
     queue.publishSnapshot(second);
-    BridgeWorker worker(queue.source(), "1.0.0", 26, ini.path());
+    BridgeWorker worker(queue.source(), "1.1.0", 26, ini.path());
     check(worker.start(), "高频发送工作线程启动失败");
     auto peer = listener.acceptPeer();
     challenge(peer, kFirstKey);
