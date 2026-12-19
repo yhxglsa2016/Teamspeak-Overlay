@@ -414,6 +414,7 @@ pub fn run() -> Result<(), StartupError> {
             let bridge_runtime = if config_ready {
                 let driver = std::sync::Mutex::new(sources::ts3::runtime::Ts3Runtime::new(
                     Arc::clone(&coordinator),
+                    Arc::clone(&app.state::<Arc<avatar::AvatarService>>()),
                 ));
                 let bridge = config::bridge::BridgeRuntime::for_app_data(move |event| {
                     if let Ok(mut driver) = driver.lock() {

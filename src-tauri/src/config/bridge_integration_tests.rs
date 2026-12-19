@@ -35,6 +35,7 @@ fn sample_member(client_id: u64) -> wire::SnapshotMember {
         priority_speaker: false,
         talk_started_at_ms: None,
         last_talk_ended_at_ms: None,
+        avatar_cache_hint: None,
     }
 }
 
@@ -136,7 +137,7 @@ fn start_bridge(
     config: &AppConfig,
     coordinator: &Arc<SourceCoordinator>,
 ) -> BridgeRuntime {
-    let driver = Mutex::new(Ts3Runtime::new(Arc::clone(coordinator)));
+    let driver = Mutex::new(Ts3Runtime::new(Arc::clone(coordinator), Arc::default()));
     BridgeRuntime::initialize_in(directory, config, move |event| {
         driver.lock().unwrap().consume(event);
     })
@@ -161,7 +162,7 @@ fn timed_dual_source() -> (Arc<SourceCoordinator>, Arc<AtomicU64>) {
 
 fn timed_ts3_runtime(coordinator: &Arc<SourceCoordinator>) -> Ts3Runtime {
     use crate::sources::ts3::BridgeEvent;
-    let mut driver = Ts3Runtime::new(Arc::clone(coordinator));
+    let mut driver = Ts3Runtime::new(Arc::clone(coordinator), Arc::default());
     driver.consume(BridgeEvent::Authenticated {
         bridge_session_id: "test".into(),
         plugin_version: "1.0.0".into(),
@@ -247,7 +248,7 @@ async fn ts3_busy_handshake_during_chunk_sync_preserves_original_talk_deadline()
     let directory = TestDirectory::new().unwrap();
     let port = allocate_test_port(&[5899]).unwrap();
     let (coordinator, clock) = timed_dual_source();
-    let driver = Mutex::new(Ts3Runtime::new(Arc::clone(&coordinator)));
+    let driver = Mutex::new(Ts3Runtime::new(Arc::clone(&coordinator), Arc::default()));
     let finished = Arc::new(AtomicU64::new(0));
     let observed = Arc::clone(&finished);
     let bridge = BridgeRuntime::initialize_in(

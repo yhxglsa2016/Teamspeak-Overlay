@@ -300,6 +300,17 @@ extern "C" __declspec(dllexport) void ts3plugin_onUpdateChannelEditedEvent(
     }
 }
 
+extern "C" __declspec(dllexport) void ts3plugin_onAvatarUpdated(
+    uint64 serverConnectionHandlerID, anyID clientID, const char* avatarPath) {
+    try {
+        globalRuntime().state().runHostCallback([&](auto& state) {
+            state.onAvatarUpdated(static_cast<std::uint64_t>(serverConnectionHandlerID),
+                                  toClientId(clientID), avatarPath);
+        });
+    } catch (...) {
+    }
+}
+
 extern "C" __declspec(dllexport) void ts3plugin_onUpdateClientEvent(
     uint64 serverConnectionHandlerID, anyID clientID, anyID invokerID, const char* invokerName,
     const char* invokerUniqueIdentifier) noexcept {

@@ -171,18 +171,13 @@ fn placement(
     }
 }
 
-fn reflow(app: &AppHandle) -> Result<(), String> {
-    let config = config(app)?;
-    let monitors = enumerate_monitors();
-    let target = config
-        .monitor_id
-        .as_ref()
-        .and_then(|id| monitors.iter().find(|m| &m.id == id));
-    let Some(monitor) = target.or_else(|| primary_monitor(&monitors)) else {
-        return Ok(());
-    };
+fn reflow_bounds(
+    config: &LyricsOverlayConfig,
+    monitor: &MonitorInfo,
+    has_saved_monitor: bool,
+) -> PhysicalRect {
     let dpi = monitor.effective_dpi();
-    let saved = (target.is_some()
+    let saved = (has_saved_monitor
         || (config.monitor_id.is_none() && (config.x, config.y) != (24, 320)))
         .then(|| {
             (
@@ -196,11 +191,24 @@ fn reflow(app: &AppHandle) -> Result<(), String> {
                     .saturating_add(logical_to_physical(f64::from(config.y), dpi)),
             )
         });
+    placement(config, monitor, saved)
+}
+
+fn reflow(app: &AppHandle) -> Result<(), String> {
+    let config = config(app)?;
+    let monitors = enumerate_monitors();
+    let target = config
+        .monitor_id
+        .as_ref()
+        .and_then(|id| monitors.iter().find(|m| &m.id == id));
+    let Some(monitor) = target.or_else(|| primary_monitor(&monitors)) else {
+        return Ok(());
+    };
+    let bounds = reflow_bounds(&config, monitor, target.is_some());
     native::for_lyrics(|| {
         if native::has_pending_drag() {
             return Ok(());
         }
-        let bounds = placement(&config, monitor, saved);
         let current = native::snapshot()?;
         if (current.x, current.y, current.width, current.height)
             == (bounds.x, bounds.y, bounds.width, bounds.height)
@@ -424,8 +432,39 @@ pub(crate) fn voice_lock_changed(app: &AppHandle, locked: bool) {
     log_result(set_locked(app, next));
 }
 
+fn flush_drag() -> bool {
+    native::for_lyrics(native::flush_completed_drag_save)
+}
+
+fn before_hiding<T>(hiding: bool, flush: impl FnOnce() -> bool, save: impl FnOnce(bool) -> T) -> T {
+    let flushed = hiding && flush();
+    save(flushed)
+}
+
+pub(crate) async fn commit_before_hiding(
+    app: &AppHandle,
+    commit: impl FnOnce(&crate::config::ConfigStore, bool) -> Result<(crate::config::AppConfig, u64), String>
+        + Send
+        + 'static,
+) -> Result<(crate::config::AppConfig, u64), String> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let result = store(&handle).and_then(|state| {
+            let state = state.as_ref();
+            let config_store = state.as_ref().map_err(ToString::to_string)?;
+            before_hiding(true, flush_drag, |flushed| commit(config_store, flushed))
+        });
+        let _ = send.send(result);
+    })
+    .map_err(|error| error.to_string())?;
+    receive.await.map_err(|error| error.to_string())?
+}
+
 pub(crate) fn set_visible(app: &AppHandle, visible: bool) -> Result<(), String> {
-    save(app, |config| config.visible = visible)?;
+    before_hiding(!visible, flush_drag, |_| {
+        save(app, |config| config.visible = visible)
+    })?;
     publish(app)
 }
 
@@ -530,6 +569,36 @@ mod tests {
     use crate::{config::AppConfig, sources::lyrics::Phase, window_auth::WindowRole};
 
     #[test]
+    fn visibility_commit_consumes_completed_drag_first() {
+        let mut config = AppConfig::default().overlays.lyrics;
+        config.enabled = true;
+        config.visible = true;
+        let config = std::cell::RefCell::new(config);
+        for disable in [false, true] {
+            config.borrow_mut().visible = true;
+            before_hiding(
+                true,
+                || {
+                    let mut config = config.borrow_mut();
+                    assert!(config.enabled && config.visible);
+                    config.x = 180;
+                    true
+                },
+                |flushed| {
+                    assert!(flushed);
+                    let mut config = config.borrow_mut();
+                    if disable {
+                        config.enabled = false;
+                    } else {
+                        config.visible = false;
+                    }
+                    assert_eq!(config.x, 180);
+                },
+            );
+        }
+    }
+
+    #[test]
     fn lyrics_capability_grants_only_its_own_projection_ready_position_and_lock() {
         let capability: serde_json::Value =
             serde_json::from_str(include_str!("../../capabilities/overlay-lyrics.json")).unwrap();
@@ -606,6 +675,36 @@ mod tests {
         let wire = serde_json::to_value(projected).unwrap();
         for field in ["serviceUrl", "botId", "hasCredential", "authMode"] {
             assert!(wire.get(field).is_none());
+        }
+    }
+
+    #[test]
+    fn lyrics_reflow_uses_new_dpi_and_saved_monitor_relative_coordinates() {
+        use crate::overlay::layout::MonitorRect;
+
+        let mut config = AppConfig::default().overlays.lyrics;
+        config.x = 80;
+        config.y = 60;
+        config.monitor_id = Some("secondary".into());
+        let mut monitor = MonitorInfo {
+            id: "secondary".into(),
+            dpi: 96,
+            work_area: MonitorRect {
+                left: -2200,
+                top: -100,
+                right: 0,
+                bottom: 1200,
+            },
+            is_primary: false,
+        };
+        for (dpi, offset_x, offset_y) in [(96, 80, 60), (144, 120, 90), (192, 160, 120)] {
+            monitor.dpi = dpi;
+            let bounds = reflow_bounds(&config, &monitor, true);
+            assert_eq!((bounds.x, bounds.y), (-2200 + offset_x, -100 + offset_y));
+            assert_eq!(
+                bounds.width,
+                logical_to_physical(f64::from(config.max_width), dpi)
+            );
         }
     }
 

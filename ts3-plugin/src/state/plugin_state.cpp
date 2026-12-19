@@ -1,5 +1,7 @@
 #include "state/plugin_state.h"
 
+#include <Windows.h>
+
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -20,6 +22,50 @@ std::uint64_t systemNowMs() {
         return 0;
     }
     return static_cast<std::uint64_t>(ms);
+}
+
+std::optional<std::string> relativeAvatarHint(const char* path) {
+    // The SDK reports an existing cache file. Validate its spelling without opening it.
+    constexpr std::size_t hintLength = 96;
+    std::size_t size = 0;
+    while (size < 4096 && path[size] != '\0') {
+        ++size;
+    }
+    if (size <= hintLength || size == 4096) {
+        return {};
+    }
+    std::string normalized(path, size);
+    std::replace(normalized.begin(), normalized.end(), '/', '\\');
+    const std::string_view hint(normalized.data() + size - hintLength, hintLength);
+    const auto asciiServerName = [](char ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+               (ch >= '0' && ch <= '9') || ch == '+' || ch == '=';
+    };
+    if (!std::all_of(hint.begin(), hint.begin() + 40, asciiServerName) ||
+        hint.substr(40, 16) != R"(\clients\avatar_)" ||
+        !std::all_of(hint.begin() + 56, hint.end(), [](char ch) { return ch >= 'a' && ch <= 'p'; })) {
+        return {};
+    }
+
+    wchar_t appData[2048];
+    const auto length = GetEnvironmentVariableW(L"APPDATA", appData, ARRAYSIZE(appData));
+    if (!length || length >= ARRAYSIZE(appData)) {
+        return {};
+    }
+    std::wstring root(appData, length);
+    std::replace(root.begin(), root.end(), L'/', L'\\');
+    if (root.back() != L'\\') {
+        root += L'\\';
+    }
+    root += LR"(TS3Client\cache\)";
+    wchar_t supplied[2048];
+    const auto prefix = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, normalized.data(),
+        static_cast<int>(size - hintLength), supplied, ARRAYSIZE(supplied));
+    if (prefix != static_cast<int>(root.size()) ||
+        CompareStringOrdinal(supplied, prefix, root.data(), static_cast<int>(root.size()), TRUE) != CSTR_EQUAL) {
+        return {};
+    }
+    return std::string(hint);
 }
 
 bool parseInteger(const char* text, long long& value) {
@@ -175,7 +221,10 @@ bool PluginState::addConnection(std::uint64_t handler, std::shared_ptr<const Cac
         return false;
     }
     const auto id = lastConnectionId_ + 1;
-    connections_.emplace(handler, Connection{id, 1, 0, 0, true, std::move(initial)});
+    Connection connection;
+    connection.id = id;
+    connection.cache = std::move(initial);
+    connections_.emplace(handler, std::move(connection));
     lastConnectionId_ = id;
     mark(id, StateEvent::Kind::Snapshot, dropped);
     return true;
@@ -483,6 +532,7 @@ PluginState::Cache PluginState::captureSnapshot(std::uint64_t handler, const Cac
             const auto old = std::lower_bound(members.begin(), members.end(), id,
                 [](const auto& candidate, auto key) { return candidate.clientId < key; });
             if (old != members.end() && old->clientId == id) {
+                member.avatarCacheHint = old->avatarCacheHint;
                 if (member.isSelf && old->talkStatus == protocol::TalkStatus::Whispering &&
                     attributes.talking.value_or(true)) {
                     member.talkStatus = protocol::TalkStatus::Whispering;
@@ -512,60 +562,95 @@ PluginState::Cache PluginState::captureSnapshot(std::uint64_t handler, const Cac
     return result;
 }
 
-void PluginState::rebuildSnapshot(std::uint64_t handler, bool newVoice, std::uint64_t channelFilter) {
+void PluginState::rebuildSnapshot(std::uint64_t handler, std::uint64_t newChannel,
+                                  std::uint64_t channelFilter) {
     HostCall lease(*this);
     if (!lease) {
         return;
     }
-    Connection before;
-    {
-        std::lock_guard<std::mutex> lock(stateMutex_);
-        const auto it = connections_.find(handler);
-        if (it == connections_.end()) {
-            return;
-        }
-        before = it->second;
-        const auto& snapshot = before.cache->snapshot;
-        if (channelFilter && snapshot.syncState == protocol::SyncState::Ready &&
-            snapshot.channelId != channelFilter && !before.dirty) {
-            return;
-        }
-    }
-    std::shared_ptr<Cache> captured;
-    try {
-        captured = std::make_shared<Cache>(captureSnapshot(handler, newVoice ? nullptr : before.cache.get()));
-    } catch (...) {
-        captured = std::make_shared<Cache>();
-    }
-    captured->snapshot.connectionId = before.id;
-    StateEvent observed;
-    queue::RetiredEvents dropped;
-    {
-        std::lock_guard<std::mutex> lock(stateMutex_);
-        const auto it = connections_.find(handler);
-        if (!active_ || it == connections_.end() || it->second.id != before.id) {
-            return;
-        }
-        auto& current = it->second;
-        if (current.cache != before.cache || current.captureVersion != before.captureVersion) {
-            current.dirty = true;
-            return;
-        }
-        const bool resetVoice = newVoice || (before.cache->snapshot.channelId != 0 &&
-            before.cache->snapshot.channelId != captured->snapshot.channelId);
-        if (resetVoice) {
-            if (current.voice == (std::numeric_limits<std::uint64_t>::max)()) {
-                throw std::overflow_error("TS3 voice session exhausted");
+    auto invalidated = newChannel ? std::make_shared<Cache>() : nullptr;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto captured = std::make_shared<Cache>();
+        Connection before;
+        std::shared_ptr<const Cache> retired;
+        queue::RetiredEvents dropped;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            const auto it = connections_.find(handler);
+            if (!active_ || it == connections_.end()) {
+                return;
             }
-            ++current.voice;
-            current.revision = 0;
+            auto& current = it->second;
+            if (invalidated) {
+                if (current.voice == (std::numeric_limits<std::uint64_t>::max)()) {
+                    throw std::overflow_error("TS3 voice session exhausted");
+                }
+                invalidated->snapshot.connectionId = current.id;
+                invalidated->reason = protocol::InvalidationReason::Syncing;
+                retired = std::exchange(current.cache, std::move(invalidated));
+                ++current.voice;
+                current.revision = 0;
+                current.expectedChannel = newChannel;
+                current.dirty = true;
+                mark(current.id, StateEvent::Kind::Snapshot, dropped);
+            }
+            const auto& snapshot = current.cache->snapshot;
+            if (channelFilter && snapshot.syncState == protocol::SyncState::Ready &&
+                snapshot.channelId != channelFilter && !current.dirty) {
+                return;
+            }
+            if (current.capturing) {
+                ++current.captureVersion;
+                current.dirty = true;
+                return;
+            }
+            current.capturing = true;
+            before = current;
         }
-        mark(current.id, StateEvent::Kind::Snapshot, dropped);
-        current.cache = std::move(captured);
-        current.dirty = current.cache->snapshot.syncState != protocol::SyncState::Ready;
-        observed = makeEvent(handler, current, StateEvent::Kind::Snapshot);
+        try {
+            *captured = captureSnapshot(handler, before.cache.get());
+        } catch (...) {
+            // An SDK exception leaves the draft invalidated.
+        }
+        StateEvent observed;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            const auto it = connections_.find(handler);
+            if (!active_ || it == connections_.end() || it->second.id != before.id) {
+                return;
+            }
+            auto& current = it->second;
+            current.capturing = false;
+            if (current.voice != before.voice || current.cache != before.cache ||
+                current.captureVersion != before.captureVersion) {
+                current.dirty = true;
+                continue;
+            }
+            if (current.expectedChannel && captured->snapshot.channelId != current.expectedChannel) {
+                current.dirty = true;
+                continue;
+            }
+            captured->snapshot.connectionId = current.id;
+            if (before.cache->snapshot.channelId != 0 &&
+                before.cache->snapshot.channelId != captured->snapshot.channelId) {
+                if (current.voice == (std::numeric_limits<std::uint64_t>::max)()) {
+                    throw std::overflow_error("TS3 voice session exhausted");
+                }
+                ++current.voice;
+                current.revision = 0;
+            }
+            mark(current.id, StateEvent::Kind::Snapshot, dropped);
+            current.cache = std::move(captured);
+            current.dirty = current.cache->snapshot.syncState != protocol::SyncState::Ready;
+            if (!current.dirty) {
+                current.expectedChannel = 0;
+                current.selfClient = current.cache->snapshot.selfClientId;
+            }
+            observed = makeEvent(handler, current, StateEvent::Kind::Snapshot);
+        }
+        notify(observed);
+        return;
     }
-    notify(observed);
 }
 
 void PluginState::onCurrentServerConnectionChanged(std::uint64_t handler) {
@@ -655,79 +740,67 @@ void PluginState::edit(std::uint64_t handler, const Edit& change) {
         return;
     }
 
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        auto draft = std::make_shared<Cache>(*before.cache);
-        const auto now = nowMs();
-        auto delta = change(*draft, now);
-        const auto textSizes = delta ? std::optional(protocol::measureDeltaText(*delta)) : std::nullopt;
-        const bool micChanged = draft->mic != before.cache->mic;
-        const bool changed = delta || micChanged || draft->outgoingWhisper != before.cache->outgoingWhisper;
-        draft->snapshot.updatedAtMs = now;
+    auto draft = std::make_shared<Cache>(*before.cache);
+    const auto now = nowMs();
+    auto delta = change(*draft, now);
+    const auto textSizes = delta ? std::optional(protocol::measureDeltaText(*delta)) : std::nullopt;
+    const bool micChanged = draft->mic != before.cache->mic;
+    const bool changed = delta || micChanged || draft->outgoingWhisper != before.cache->outgoingWhisper;
+    draft->snapshot.updatedAtMs = now;
 
-        const auto& snapshot = draft->snapshot;
-        std::size_t textBytes = (snapshot.serverName ? snapshot.serverName->size() : 0) +
-                                (snapshot.channelName ? snapshot.channelName->size() : 0);
-        for (const auto& member : snapshot.members) {
-            textBytes += member.nickname.size();
+    const auto& snapshot = draft->snapshot;
+    std::size_t textBytes = (snapshot.serverName ? snapshot.serverName->size() : 0) +
+                            (snapshot.channelName ? snapshot.channelName->size() : 0);
+    for (const auto& member : snapshot.members) {
+        textBytes += member.nickname.size();
+    }
+    const bool limited = textBytes > protocol::kMaxSnapshotBytes || snapshot.members.size() > 4096;
+    if (limited) {
+        draft = std::make_shared<Cache>();
+        draft->snapshot.connectionId = before.id;
+        draft->reason = protocol::InvalidationReason::ResourceLimit;
+    }
+    std::optional<StateEvent> observed;
+    queue::RetiredEvents dropped;
+    bool conflicted = false;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        const auto it = connections_.find(handler);
+        if (!active_ || it == connections_.end() || it->second.id != before.id ||
+            it->second.voice != before.voice) {
+            return;
         }
-        const bool limited = textBytes > protocol::kMaxSnapshotBytes || snapshot.members.size() > 4096;
-        if (limited) {
-            draft = std::make_shared<Cache>();
-            draft->snapshot.connectionId = before.id;
-            draft->reason = protocol::InvalidationReason::ResourceLimit;
-        }
-        std::optional<StateEvent> observed;
-        queue::RetiredEvents dropped;
-        std::optional<Connection> retry;
-        {
-            std::lock_guard<std::mutex> lock(stateMutex_);
-            const auto it = connections_.find(handler);
-            if (!active_ || it == connections_.end() || it->second.id != before.id ||
-                it->second.voice != before.voice) {
-                return;
+        auto& current = it->second;
+        if (current.cache != before.cache || current.captureVersion != before.captureVersion) {
+            current.dirty = true;
+            conflicted = true;
+        } else if (limited) {
+            mark(current.id, StateEvent::Kind::Snapshot, dropped);
+            current.cache = std::move(draft);
+            current.dirty = true;
+            observed = makeEvent(handler, current, StateEvent::Kind::Snapshot);
+        } else if (changed) {
+            if (delta) {
+                auto event = makeEvent(handler, current, StateEvent::Kind::Delta);
+                event.delta = std::move(delta);
+                event.textSizes = textSizes;
+                // The observer is only installed by the SDK harness.
+                if (eventHandler_) {
+                    observed = event;
+                }
+                queue_.push(std::move(event), dropped);
             }
-            auto& current = it->second;
-            if (current.cache != before.cache) {
-                current.dirty = true;
-                // A newer callback owns its updates. If this is still the
-                // newest edit, reapply it once to the newly committed cache.
-                if (attempt != 0 || current.captureVersion != before.captureVersion) {
-                    return;
-                }
-                retry = current;
-            } else if (limited) {
-                mark(current.id, StateEvent::Kind::Snapshot, dropped);
-                current.cache = std::move(draft);
-                current.dirty = true;
-                observed = makeEvent(handler, current, StateEvent::Kind::Snapshot);
-            } else if (changed) {
-                if (delta) {
-                    auto event = makeEvent(handler, current, StateEvent::Kind::Delta);
-                    event.delta = std::move(delta);
-                    event.textSizes = textSizes;
-                    // The observer is only installed by the SDK harness.
-                    if (eventHandler_) {
-                        observed = event;
-                    }
-                    queue_.push(std::move(event), dropped);
-                }
-                if (micChanged) {
-                    mark(current.id, StateEvent::Kind::Hints, dropped);
-                }
-                current.cache = std::move(draft);
+            if (micChanged) {
+                mark(current.id, StateEvent::Kind::Hints, dropped);
             }
+            current.cache = std::move(draft);
         }
-        if (retry) {
-            before = std::move(*retry);
-            continue;
-        }
-        if (observed) {
-            notify(*observed);
-        }
-        if (before.dirty && !limited) {
-            rebuildSnapshot(handler);
-        }
-        return;
+    }
+    if (observed) {
+        notify(*observed);
+    }
+    if (conflicted || (before.dirty && !limited)) {
+        rebuildSnapshot(handler);
     }
 }
 
@@ -781,14 +854,14 @@ void PluginState::handleClientMove(std::uint64_t handler, std::uint32_t clientId
             return;
         }
         const auto& snapshot = it->second.cache->snapshot;
-        selfMove = snapshot.selfClientId == clientId;
+        selfMove = it->second.selfClient == clientId;
         rebuild = selfMove || snapshot.syncState != protocol::SyncState::Ready;
     }
     if (rebuild) {
         if (selfMove && newChannel == 0) {
             onServerStop(handler, nullptr);
         } else {
-            rebuildSnapshot(handler, selfMove);
+            rebuildSnapshot(handler, selfMove ? newChannel : 0);
         }
         return;
     }
@@ -891,11 +964,43 @@ void PluginState::onChannelUnsubscribe(std::uint64_t handler, std::uint64_t) {
 
 void PluginState::onUpdateChannel(std::uint64_t handler, std::uint64_t channelId) {
     enumerate();
-    rebuildSnapshot(handler, false, channelId);
+    rebuildSnapshot(handler, 0, channelId);
 }
 
 void PluginState::onUpdateChannelEdited(std::uint64_t handler, std::uint64_t channelId) {
     onUpdateChannel(handler, channelId);
+}
+
+void PluginState::onAvatarUpdated(std::uint64_t handler, std::uint32_t clientId, const char* path) {
+    const auto now = nowMs();
+    queue::RetiredEvents dropped;
+    std::shared_ptr<const Cache> retired;
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    const auto it = connections_.find(handler);
+    if (!active_ || it == connections_.end() ||
+        it->second.cache->snapshot.syncState != protocol::SyncState::Ready) {
+        return;
+    }
+    auto& connection = it->second;
+    auto draft = std::make_shared<Cache>(*connection.cache);
+    auto* member = findMember(*draft, clientId);
+    if (!member) {
+        return;
+    }
+    member->avatarCacheHint = path && *path ? relativeAvatarHint(path) : std::nullopt;
+    protocol::MemberPatch patch;
+    patch.avatarCacheHint = member->avatarCacheHint;
+    protocol::DeltaPayload delta;
+    delta.kind = protocol::DeltaKind::MemberUpdate;
+    delta.clientId = clientId;
+    delta.timestampMs = now;
+    delta.properties = std::move(patch);
+    auto event = makeEvent(handler, connection, StateEvent::Kind::Delta);
+    event.delta = std::move(delta);
+    queue_.push(std::move(event), dropped);
+    ++connection.captureVersion;
+    draft->snapshot.updatedAtMs = now;
+    retired = std::exchange(connection.cache, std::move(draft));
 }
 
 void PluginState::onUpdateClient(std::uint64_t handler, std::uint32_t clientId) {

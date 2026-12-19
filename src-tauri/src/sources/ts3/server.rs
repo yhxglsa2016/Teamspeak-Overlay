@@ -687,6 +687,7 @@ mod tests {
                     priority_speaker: true,
                     talk_started_at_ms: Some(100),
                     last_talk_ended_at_ms: None,
+                    avatar_cache_hint: None,
                 },
                 SnapshotMember {
                     client_id: 1001,
@@ -701,6 +702,7 @@ mod tests {
                     priority_speaker: false,
                     talk_started_at_ms: None,
                     last_talk_ended_at_ms: Some(200),
+                    avatar_cache_hint: None,
                 },
             ],
         }

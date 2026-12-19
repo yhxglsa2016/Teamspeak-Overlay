@@ -78,6 +78,7 @@ public:
     void onChannelUnsubscribe(std::uint64_t handler, std::uint64_t channelId);
     void onUpdateChannel(std::uint64_t handler, std::uint64_t channelId);
     void onUpdateChannelEdited(std::uint64_t handler, std::uint64_t channelId);
+    void onAvatarUpdated(std::uint64_t handler, std::uint32_t clientId, const char* path);
     void onUpdateClient(std::uint64_t handler, std::uint32_t clientId);
     void onClientSelfVariableUpdate(std::uint64_t handler, int flag, const char* oldValue,
                                     const char* newValue);
@@ -102,6 +103,9 @@ private:
         std::uint64_t revision = 0;
         std::uint64_t captureVersion = 0;
         bool dirty = true;
+        bool capturing = false;
+        std::uint64_t expectedChannel = 0;
+        std::uint64_t selfClient = 0;
         std::shared_ptr<const Cache> cache;
     };
 
@@ -128,7 +132,7 @@ private:
                          StateEvent::Kind kind) const;
     StateEvent prepareBaseline(std::uint64_t handler, Connection& connection,
                                queue::RetiredEvents& dropped);
-    void rebuildSnapshot(std::uint64_t handler, bool newVoice = false,
+    void rebuildSnapshot(std::uint64_t handler, std::uint64_t newChannel = 0,
                          std::uint64_t channelFilter = 0);
     Cache captureSnapshot(std::uint64_t handler, const Cache* previous);
     void edit(std::uint64_t handler, const Edit& change);

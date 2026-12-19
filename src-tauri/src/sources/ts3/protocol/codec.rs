@@ -106,7 +106,7 @@ fn write_header(out: &mut String, kind: &str, header: &DataFrameHeader) {
     );
 }
 
-fn write_snapshot_member(out: &mut String, member: &SnapshotMember) {
+fn write_snapshot_member(out: &mut String, member: &SnapshotMember, with_avatar: bool) {
     out.push_str("{\"clientId\":\"");
     let _ = write!(out, "{}", member.client_id);
     out.push_str("\",\"nickname\":");
@@ -127,6 +127,9 @@ fn write_snapshot_member(out: &mut String, member: &SnapshotMember) {
     write_nullable_u64(out, member.talk_started_at_ms);
     out.push_str(",\"lastTalkEndedAtMs\":");
     write_nullable_u64(out, member.last_talk_ended_at_ms);
+    if with_avatar {
+        write_optional_string(out, "avatarCacheHint", &member.avatar_cache_hint);
+    }
     out.push('}');
 }
 
@@ -146,7 +149,7 @@ fn write_optional_string(out: &mut String, key: &str, value: &Option<String>) {
     }
 }
 
-fn write_member_patch(out: &mut String, patch: &MemberPatch) {
+fn write_member_patch(out: &mut String, patch: &MemberPatch, with_avatar: bool) {
     out.push('{');
     let mut needs_comma = false;
     let mut field = |out: &mut String, name: &str| {
@@ -196,10 +199,27 @@ fn write_member_patch(out: &mut String, patch: &MemberPatch) {
         field(out, "lastTalkEndedAtMs");
         write_nullable_u64(out, value);
     }
+    if with_avatar {
+        if let Some(hint) = &patch.avatar_cache_hint {
+            field(out, "avatarCacheHint");
+            if let Some(hint) = hint {
+                write_json_string(out, hint);
+            } else {
+                out.push_str("null");
+            }
+        }
+    }
     out.push('}');
 }
 
 pub fn encode_snapshot_payload(payload: &SnapshotPayload) -> String {
+    encode_snapshot_payload_version(payload, false)
+}
+
+pub(super) fn encode_snapshot_payload_version(
+    payload: &SnapshotPayload,
+    with_avatar: bool,
+) -> String {
     let mut out = String::new();
     out.push_str("{\"connectionId\":\"");
     let _ = write!(out, "{}", payload.connection_id);
@@ -231,13 +251,13 @@ pub fn encode_snapshot_payload(payload: &SnapshotPayload) -> String {
         if index > 0 {
             out.push(',');
         }
-        write_snapshot_member(&mut out, member);
+        write_snapshot_member(&mut out, member, with_avatar);
     }
     out.push_str("]}");
     out
 }
 
-pub(super) fn encode_delta_payload(payload: &DeltaPayload) -> String {
+pub(super) fn encode_delta_payload(payload: &DeltaPayload, with_avatar: bool) -> String {
     let mut out = String::new();
     let _ = write!(
         out,
@@ -251,11 +271,11 @@ pub(super) fn encode_delta_payload(payload: &DeltaPayload) -> String {
     }
     if let Some(properties) = &payload.properties {
         out.push_str(",\"properties\":");
-        write_member_patch(&mut out, properties);
+        write_member_patch(&mut out, properties, with_avatar);
     }
     if let Some(member) = &payload.member {
         out.push_str(",\"member\":");
-        write_snapshot_member(&mut out, member);
+        write_snapshot_member(&mut out, member, with_avatar);
     }
     write_optional_string(&mut out, "reason", &payload.reason);
     out.push('}');
@@ -351,7 +371,7 @@ pub(super) fn encode_message_version(message: &Message, version: u64) -> String 
         Message::Delta(delta) => {
             write_header(&mut out, "delta", &delta.header);
             out.push_str(",\"payload\":");
-            out.push_str(&encode_delta_payload(&delta.payload));
+            out.push_str(&encode_delta_payload(&delta.payload, false));
             out.push('}');
         }
         Message::ResyncReq(resync) => {
@@ -531,7 +551,10 @@ fn decode_header(object: &Map<String, Value>) -> Result<DataFrameHeader, Protoco
     })
 }
 
-fn decode_snapshot_member(value: &Value) -> Result<SnapshotMember, ProtocolError> {
+fn decode_snapshot_member(
+    value: &Value,
+    with_avatar: bool,
+) -> Result<SnapshotMember, ProtocolError> {
     let object = value
         .as_object()
         .ok_or(ProtocolError::InvalidField("member"))?;
@@ -551,11 +574,16 @@ fn decode_snapshot_member(value: &Value) -> Result<SnapshotMember, ProtocolError
         priority_speaker: bool_field(object, "prioritySpeaker")?,
         talk_started_at_ms: nullable_u64_field(object, "talkStartedAtMs")?,
         last_talk_ended_at_ms: nullable_u64_field(object, "lastTalkEndedAtMs")?,
+        avatar_cache_hint: object
+            .get("avatarCacheHint")
+            .filter(|_| with_avatar)
+            .and_then(avatar_hint),
     })
 }
 
 pub(super) fn decode_snapshot_payload_value(
     value: &Value,
+    with_avatar: bool,
 ) -> Result<SnapshotPayload, ProtocolError> {
     let object = value
         .as_object()
@@ -569,7 +597,7 @@ pub(super) fn decode_snapshot_payload_value(
         .ok_or(ProtocolError::InvalidField("members"))?;
     let mut members = Vec::with_capacity(members_array.len());
     for member in members_array {
-        members.push(decode_snapshot_member(member)?);
+        members.push(decode_snapshot_member(member, with_avatar)?);
     }
     Ok(SnapshotPayload {
         connection_id: decimal_id(string_field(object, "connectionId")?, "connectionId")?,
@@ -585,7 +613,7 @@ pub(super) fn decode_snapshot_payload_value(
 }
 
 pub(crate) fn parse_snapshot_payload(text: &str) -> Result<SnapshotPayload, ProtocolError> {
-    decode_snapshot_payload_value(&decode_snapshot_json(text)?)
+    decode_snapshot_payload_value(&decode_snapshot_json(text)?, false)
         .map_err(|_| ProtocolError::InvalidSnapshot)
 }
 
@@ -595,7 +623,17 @@ pub(super) fn decode_snapshot_json(text: &str) -> Result<Value, ProtocolError> {
     Ok(value)
 }
 
-fn decode_member_patch(object: &Map<String, Value>) -> Result<MemberPatch, ProtocolError> {
+fn avatar_hint(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|path| path.len() == 96)
+        .map(str::to_owned)
+}
+
+fn decode_member_patch(
+    object: &Map<String, Value>,
+    with_avatar: bool,
+) -> Result<MemberPatch, ProtocolError> {
     let mut patch = MemberPatch::default();
     if let Some(value) = object.get("nickname") {
         patch.nickname = Some(
@@ -639,10 +677,17 @@ fn decode_member_patch(object: &Map<String, Value>) -> Result<MemberPatch, Proto
     };
     read_timestamp("talkStartedAtMs", &mut patch.talk_started_at_ms)?;
     read_timestamp("lastTalkEndedAtMs", &mut patch.last_talk_ended_at_ms)?;
+    patch.avatar_cache_hint = object
+        .get("avatarCacheHint")
+        .filter(|_| with_avatar)
+        .map(avatar_hint);
     Ok(patch)
 }
 
-pub(super) fn decode_delta_payload(value: &Value) -> Result<DeltaPayload, ProtocolError> {
+pub(super) fn decode_delta_payload(
+    value: &Value,
+    with_avatar: bool,
+) -> Result<DeltaPayload, ProtocolError> {
     let object = value
         .as_object()
         .ok_or(ProtocolError::InvalidField("payload"))?;
@@ -662,11 +707,11 @@ pub(super) fn decode_delta_payload(value: &Value) -> Result<DeltaPayload, Protoc
     };
     let properties = match optional_object(object, "properties")? {
         None => None,
-        Some(patch) => Some(decode_member_patch(patch)?),
+        Some(patch) => Some(decode_member_patch(patch, with_avatar)?),
     };
     let member = match object.get("member") {
         None => None,
-        Some(value) => Some(decode_snapshot_member(value)?),
+        Some(value) => Some(decode_snapshot_member(value, with_avatar)?),
     };
     let reason = optional_string(object, "reason")?;
     if let Some(reason) = &reason {
@@ -787,7 +832,7 @@ pub(super) fn decode_message_object(
         })),
         "snapshot" => {
             let header = decode_header(object)?;
-            let payload = decode_snapshot_payload_value(field(object, "payload")?)?;
+            let payload = decode_snapshot_payload_value(field(object, "payload")?, false)?;
             Ok(Message::Snapshot(SnapshotFrame { header, payload }))
         }
         "snapshot_chunk" => {
@@ -803,7 +848,7 @@ pub(super) fn decode_message_object(
         "delta" => {
             let header = decode_header(object)?;
             let payload_value = field(object, "payload")?;
-            let payload = decode_delta_payload(payload_value)?;
+            let payload = decode_delta_payload(payload_value, false)?;
             Ok(Message::Delta(DeltaFrame { header, payload }))
         }
         "resync_req" => {

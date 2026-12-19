@@ -73,6 +73,10 @@ fn deserialize_bot_patch<'de, D: Deserializer<'de>>(
 }
 
 impl LyricsOverlayPatch {
+    pub(crate) fn disables_window(&self) -> bool {
+        self.enabled == Some(false)
+    }
+
     pub(super) fn apply_to(&self, target: &mut LyricsOverlayConfig) {
         target.enabled = self.enabled.unwrap_or(target.enabled);
         target.bg_opacity = self.bg_opacity.unwrap_or(target.bg_opacity);

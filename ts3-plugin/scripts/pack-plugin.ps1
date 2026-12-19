@@ -67,6 +67,7 @@ function Test-PluginDll([string]$Path) {
         'ts3plugin_onChannelUnsubscribeEvent'
         'ts3plugin_onUpdateChannelEvent'
         'ts3plugin_onUpdateChannelEditedEvent'
+        'ts3plugin_onAvatarUpdated'
         'ts3plugin_onUpdateClientEvent'
         'ts3plugin_onClientSelfVariableUpdateEvent'
     )

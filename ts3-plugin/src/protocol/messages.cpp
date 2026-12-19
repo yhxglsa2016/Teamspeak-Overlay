@@ -375,7 +375,15 @@ bool decodeHeader(const JsonValue& object, DataFrameHeader& out, ProtocolError& 
     return true;
 }
 
-bool decodeSnapshotMember(const JsonValue& value, SnapshotMember& out, ProtocolError& error) {
+std::optional<std::string> readAvatarHint(const JsonValue* value) {
+    if (value && value->type == JsonType::String && value->text.size() == 96) {
+        return value->text;
+    }
+    return {};
+}
+
+bool decodeSnapshotMember(const JsonValue& value, SnapshotMember& out, ProtocolError& error,
+                          bool withAvatar) {
     if (value.type != JsonType::Object) {
         error = ProtocolError::InvalidField;
         return false;
@@ -408,11 +416,14 @@ bool decodeSnapshotMember(const JsonValue& value, SnapshotMember& out, ProtocolE
         !readRequiredNullableU64(value, "lastTalkEndedAtMs", out.lastTalkEndedAtMs, error)) {
         return false;
     }
+    if (withAvatar) {
+        out.avatarCacheHint = readAvatarHint(value.find("avatarCacheHint"));
+    }
     return true;
 }
 
 bool decodeSnapshotPayloadObject(const JsonValue& object, SnapshotPayload& out,
-                                 ProtocolError& error) {
+                                 ProtocolError& error, bool withAvatar = false) {
     if (object.type != JsonType::Object) {
         error = ProtocolError::InvalidField;
         return false;
@@ -470,7 +481,7 @@ bool decodeSnapshotPayloadObject(const JsonValue& object, SnapshotPayload& out,
     out.members.reserve(membersValue->array.size());
     for (const JsonValue& memberValue : membersValue->array) {
         SnapshotMember member;
-        if (!decodeSnapshotMember(memberValue, member, error)) {
+        if (!decodeSnapshotMember(memberValue, member, error, withAvatar)) {
             return false;
         }
         out.members.push_back(std::move(member));
@@ -478,7 +489,8 @@ bool decodeSnapshotPayloadObject(const JsonValue& object, SnapshotPayload& out,
     return true;
 }
 
-bool decodeMemberPatch(const JsonValue& object, MemberPatch& out, ProtocolError& error) {
+bool decodeMemberPatch(const JsonValue& object, MemberPatch& out, ProtocolError& error,
+                       bool withAvatar) {
     if (object.type != JsonType::Object) {
         error = ProtocolError::InvalidField;
         return false;
@@ -551,10 +563,14 @@ bool decodeMemberPatch(const JsonValue& object, MemberPatch& out, ProtocolError&
         !readOptionalTimestamp("lastTalkEndedAtMs", out.lastTalkEndedAtMs)) {
         return false;
     }
+    if (const auto* hint = withAvatar ? object.find("avatarCacheHint") : nullptr) {
+        out.avatarCacheHint = readAvatarHint(hint);
+    }
     return true;
 }
 
-bool decodeDeltaPayload(const JsonValue& value, DeltaPayload& out, ProtocolError& error) {
+bool decodeDeltaPayload(const JsonValue& value, DeltaPayload& out, ProtocolError& error,
+                        bool withAvatar = false) {
     if (value.type != JsonType::Object) {
         error = ProtocolError::InvalidField;
         return false;
@@ -597,14 +613,14 @@ bool decodeDeltaPayload(const JsonValue& value, DeltaPayload& out, ProtocolError
             return false;
         }
         MemberPatch patch;
-        if (!decodeMemberPatch(*properties, patch, error)) {
+        if (!decodeMemberPatch(*properties, patch, error, withAvatar)) {
             return false;
         }
         out.properties = std::move(patch);
     }
     if (const JsonValue* member = value.find("member")) {
         SnapshotMember parsed;
-        if (!decodeSnapshotMember(*member, parsed, error)) {
+        if (!decodeSnapshotMember(*member, parsed, error, withAvatar)) {
             return false;
         }
         out.member = std::move(parsed);
@@ -671,7 +687,7 @@ void appendNullableU64(Output& out, const std::optional<std::uint64_t>& value) {
 }
 
 template <typename Output>
-void appendSnapshotMember(Output& out, const SnapshotMember& member) {
+void appendSnapshotMember(Output& out, const SnapshotMember& member, bool withAvatar) {
     out += "{\"clientId\":\"";
     appendU64(out, member.clientId);
     out += "\",\"nickname\":";
@@ -696,11 +712,15 @@ void appendSnapshotMember(Output& out, const SnapshotMember& member) {
     appendNullableU64(out, member.talkStartedAtMs);
     out += ",\"lastTalkEndedAtMs\":";
     appendNullableU64(out, member.lastTalkEndedAtMs);
+    if (withAvatar && member.avatarCacheHint) {
+        out += ",\"avatarCacheHint\":";
+        appendSizedString(out, *member.avatarCacheHint, &DeltaTextSizes::memberAvatar);
+    }
     out += "}";
 }
 
 template <typename Output>
-void appendMemberPatch(Output& out, const MemberPatch& patch) {
+void appendMemberPatch(Output& out, const MemberPatch& patch, bool withAvatar) {
     out += "{";
     bool needsComma = false;
     auto separator = [&out, &needsComma]() {
@@ -748,6 +768,15 @@ void appendMemberPatch(Output& out, const MemberPatch& patch) {
         };
     appendTimestamp("talkStartedAtMs", patch.talkStartedAtMs);
     appendTimestamp("lastTalkEndedAtMs", patch.lastTalkEndedAtMs);
+    if (withAvatar && patch.avatarCacheHint) {
+        separator();
+        out += "\"avatarCacheHint\":";
+        if (*patch.avatarCacheHint) {
+            appendSizedString(out, **patch.avatarCacheHint, &DeltaTextSizes::patchAvatar);
+        } else {
+            out += "null";
+        }
+    }
     out += "}";
 }
 
@@ -765,7 +794,7 @@ void appendHeader(std::string& out, const char* kind, const DataFrameHeader& hea
 }
 
 template <typename Output>
-void encodeDeltaPayloadInto(Output& out, const DeltaPayload& payload) {
+void encodeDeltaPayloadInto(Output& out, const DeltaPayload& payload, bool withAvatar = false) {
     out += "{\"kind\":\"";
     out += deltaKindText(payload.kind);
     out += "\",\"clientId\":\"";
@@ -779,11 +808,11 @@ void encodeDeltaPayloadInto(Output& out, const DeltaPayload& payload) {
     }
     if (payload.properties) {
         out += ",\"properties\":";
-        appendMemberPatch(out, *payload.properties);
+        appendMemberPatch(out, *payload.properties, withAvatar);
     }
     if (payload.member) {
         out += ",\"member\":";
-        appendSnapshotMember(out, *payload.member);
+        appendSnapshotMember(out, *payload.member, withAvatar);
     }
     if (payload.reason) {
         out += ",\"reason\":";
@@ -837,7 +866,7 @@ const char* errorCode(ProtocolError error) {
 }
 
 std::string encodeSnapshotPayload(const SnapshotPayload& payload,
-                                  std::optional<std::uint64_t> revision) {
+                                  std::optional<std::uint64_t> revision, bool withAvatar) {
     std::string out;
     out += "{\"connectionId\":\"";
     appendU64(out, payload.connectionId);
@@ -868,7 +897,7 @@ std::string encodeSnapshotPayload(const SnapshotPayload& payload,
         if (i > 0U) {
             out += ",";
         }
-        appendSnapshotMember(out, payload.members[i]);
+        appendSnapshotMember(out, payload.members[i], withAvatar);
     }
     out += "]}";
     return out;
@@ -1337,7 +1366,7 @@ bool decodeConnectionData(const JsonValue& root, const std::string& kind,
         std::uint64_t connectionId = 0;
         if (!readObject(root, "payload", object, error) ||
             !readId(*object, "connectionId", connectionId, error) ||
-            !decodeSnapshotPayloadObject(*object, payload, error)) {
+            !decodeSnapshotPayloadObject(*object, payload, error, true)) {
             return false;
         }
         if (connectionId != frame.header.connectionId || payload.revision != frame.header.revision ||
@@ -1355,7 +1384,7 @@ bool decodeConnectionData(const JsonValue& root, const std::string& kind,
     } else if (kind == "delta") {
         const JsonValue* object = nullptr;
         DeltaPayload payload;
-        if (!readObject(root, "payload", object, error) || !decodeDeltaPayload(*object, payload, error)) {
+        if (!readObject(root, "payload", object, error) || !decodeDeltaPayload(*object, payload, error, true)) {
             return false;
         }
         frame.data = std::move(payload);
@@ -1570,7 +1599,7 @@ void encodeConnection(std::string& out, const ConnectionFrame& frame) {
             if constexpr (std::is_same_v<T, SnapshotPayload>) {
                 appendConnection(out, "snapshot", frame.header);
                 out += R"(,"payload":)";
-                out += encodeSnapshotPayload(data);
+                out += encodeSnapshotPayload(data, {}, true);
             } else if constexpr (std::is_same_v<T, ChunkData>) {
                 appendConnection(out, "snapshot_chunk", frame.header);
                 out += R"(,"chunkIndex":)";
@@ -1582,7 +1611,7 @@ void encodeConnection(std::string& out, const ConnectionFrame& frame) {
             } else if constexpr (std::is_same_v<T, DeltaPayload>) {
                 appendConnection(out, "delta", frame.header);
                 out += R"(,"payload":)";
-                encodeDeltaPayloadInto(out, data);
+                encodeDeltaPayloadInto(out, data, true);
             } else if constexpr (std::is_same_v<T, ConnectionRemoved>) {
                 appendConnection(out, "connection_removed", frame.header);
             } else if constexpr (std::is_same_v<T, ConnectionInvalidated>) {
@@ -1735,6 +1764,9 @@ DeltaTextSizes measureDeltaText(const DeltaPayload& payload) {
         payload.properties && payload.properties->nickname ? size(*payload.properties->nickname) : 0,
         payload.member ? size(payload.member->nickname) : 0,
         payload.reason ? size(*payload.reason) : 0,
+        payload.member && payload.member->avatarCacheHint ? size(*payload.member->avatarCacheHint) : 0,
+        payload.properties && payload.properties->avatarCacheHint && *payload.properties->avatarCacheHint
+            ? size(**payload.properties->avatarCacheHint) : 0,
     };
 }
 
@@ -1746,7 +1778,7 @@ std::size_t deltaJsonBytes(std::size_t sessionLength, std::uint64_t connectionId
                                      (std::numeric_limits<std::uint64_t>::max)(), {}});
     out.bytes += sessionLength;
     out += R"(,"payload":)";
-    encodeDeltaPayloadInto(out, payload);
+    encodeDeltaPayloadInto(out, payload, true);
     return out.bytes + 1;
 }
 
@@ -1802,7 +1834,7 @@ bool parseV2SnapshotPayloadText(const std::string& text, SnapshotPayload& out) {
     std::uint64_t connectionId = 0;
     ProtocolError error{};
     return parseJson(text, root) && readId(root, "connectionId", connectionId, error) &&
-           decodeSnapshotPayloadObject(root, out, error);
+           decodeSnapshotPayloadObject(root, out, error, true);
 }
 
 Negotiation::Negotiation(std::optional<Version> version) : version_(version) {}

@@ -26,6 +26,7 @@ void mergePatch(protocol::MemberPatch& previous, protocol::MemberPatch& next) {
     mergeField(previous.prioritySpeaker, next.prioritySpeaker);
     mergeField(previous.talkStartedAtMs, next.talkStartedAtMs);
     mergeField(previous.lastTalkEndedAtMs, next.lastTalkEndedAtMs);
+    mergeField(previous.avatarCacheHint, next.avatarCacheHint);
 }
 
 bool mergeDelta(protocol::DeltaPayload& previous, protocol::DeltaPayload& next) {
@@ -99,11 +100,17 @@ void EventQueue::push(state::StateEvent event, RetiredEvents& retired) {
         } else if (event.delta && !lane.baseline) {
             if (!lane.deltas.empty()) {
                 auto& tail = lane.deltas.back();
+                const bool replacesAvatar = event.delta->properties &&
+                                            event.delta->properties->avatarCacheHint.has_value();
                 if (tail.voiceSessionId == event.voiceSessionId &&
                     tail.revision == event.revision && mergeDelta(*tail.delta, *event.delta)) {
                     if (event.textSizes->patchNickname == 0) {
                         event.textSizes->patchNickname = tail.textSizes->patchNickname;
                     }
+                    if (!replacesAvatar) {
+                        event.textSizes->patchAvatar = tail.textSizes->patchAvatar;
+                    }
+                    event.textSizes->memberAvatar = tail.textSizes->memberAvatar;
                     event.textSizes->memberNickname = tail.textSizes->memberNickname;
                     event.textSizes->reason = tail.textSizes->reason;
                     event.delta.swap(tail.delta);

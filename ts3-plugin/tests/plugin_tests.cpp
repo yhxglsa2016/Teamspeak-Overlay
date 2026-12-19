@@ -118,6 +118,7 @@ public:
     std::uint64_t currentHandler = 0;
 
     std::function<void()> duringTalkQuery;
+    std::function<void()> duringWhisperQuery;
     bool failEnumeration = false;
     bool failConnectionStatus = false;
     bool failSelfClientId = false;
@@ -418,6 +419,9 @@ private:
             return ERROR_parameter_invalid;
         }
         *result = clientIt->second.whispering;
+        if (auto hook = std::move(fake->duringWhisperQuery)) {
+            hook();
+        }
         return ERROR_ok;
     }
 
@@ -1050,10 +1054,9 @@ void testCaptureCannotOverwriteNewerCallback() {
     };
     harness.state.onChannelSubscribeFinished(7);
     const auto stop = harness.state.tryNextEvent();
-    check(stop && stop->delta && stop->delta->talkStatus == protocol::TalkStatus::Silent &&
-              memberById(harness.state.snapshot(), 2).talkStatus == protocol::TalkStatus::Silent,
+    check(stop && stop->snapshot &&
+              memberById(*stop->snapshot, 2).talkStatus == protocol::TalkStatus::Silent,
           "重入的停止发言必须领先于过期采集结果");
-    harness.state.release(stop->deltaBytes);
 
     harness.fake.duringTalkQuery = [&] {
         harness.state.onServerStop(7, nullptr);
@@ -1067,6 +1070,116 @@ void testCaptureCannotOverwriteNewerCallback() {
               reconnected->connectionId > initial->connectionId && !harness.state.tryNextEvent(),
           "过期采集不得向复用同一 Handler 的新世代提交");
     harness.checkMemory("重入 SDK 采集");
+}
+
+void testSilentReentryRejectsOlderTalkEdit() {
+    Harness harness;
+    configureStandardHandler(harness.fake);
+    harness.state.initialize();
+    harness.state.tryNextEvent();
+    harness.fake.handlers[7].clients[2].talking = 1;
+    // onUpdateClient reads the flag before it reenters the SDK callback.
+    harness.fake.duringTalkQuery = [&] {
+        harness.fake.handlers[7].clients[2].talking = 0;
+        harness.state.onTalkStatusChange(7, STATUS_NOT_TALKING, 0, 2);
+    };
+    harness.state.onUpdateClient(7, 2);
+    check(memberById(harness.state.snapshot(), 2).talkStatus == protocol::TalkStatus::Silent,
+          "no-op newer callback must disqualify the captured talking value");
+
+    harness.fake.duringWhisperQuery = [&] {
+        harness.state.onTalkStatusChange(7, STATUS_NOT_TALKING, 0, 5);
+    };
+    harness.state.onTalkStatusChange(7, STATUS_TALKING, 0, 5);
+    check(memberById(harness.state.snapshot(), 5).talkStatus == protocol::TalkStatus::Silent &&
+              harness.state.baseline(1)->mic == protocol::MicEvidence::None,
+          "self-talk must discard its whisper getter result after a newer no-op stop");
+}
+
+void testSelfMoveInvalidatesBeforeCapture() {
+    Harness harness;
+    configureStandardHandler(harness.fake);
+    harness.state.initialize();
+    const auto initial = harness.state.tryNextEvent();
+    auto& handler = harness.fake.handlers[7];
+    handler.clientChannels[5] = 200;
+    handler.clientChannels[2] = 200;
+    harness.fake.duringTalkQuery = [&] {
+        handler.clients[2].talking = 1;
+        harness.state.onTalkStatusChange(7, STATUS_TALKING, 0, 2);
+        const auto during = harness.state.baseline(initial->connectionId);
+        check(during && during->voiceSessionId > initial->voiceSessionId &&
+                  during->snapshot->syncState != protocol::SyncState::Ready,
+              "the worker must never rebase the old channel during a self move");
+    };
+    harness.state.onClientMove(7, 5, 100, 200, 0, nullptr);
+    const auto recovered = harness.state.tryNextEvent();
+    check(recovered && recovered->snapshot &&
+              recovered->snapshot->syncState == protocol::SyncState::Ready &&
+              recovered->snapshot->channelId == 200 &&
+              memberById(*recovered->snapshot, 2).talkStatus == protocol::TalkStatus::Talking,
+          "capture must recover the new channel before the host goes quiet");
+
+    handler.clientChannels[5] = 100;
+    // The SDK still reports the wrong channel for self on both attempts.
+    harness.fake.failChannelOfClient = true;
+    harness.state.onClientMove(7, 5, 200, 100, 0, nullptr);
+    harness.state.requestResync(initial->connectionId);
+    const auto invalid = harness.state.tryNextEvent();
+    check(invalid && invalid->voiceSessionId > recovered->voiceSessionId &&
+              invalid->snapshot->syncState != protocol::SyncState::Ready,
+          "a resync cannot resurrect the previous Ready snapshot");
+}
+
+void testPassiveAvatarLifecycle() {
+    Harness harness;
+    configureStandardHandler(harness.fake);
+    harness.state.initialize();
+    const auto initial = harness.state.tryNextEvent();
+    const std::string hint = std::string(40, 'S') + R"(\clients\avatar_)" + std::string(40, 'a');
+    const auto& report = [&](const char* path) { harness.state.onAvatarUpdated(7, 2, path); };
+    // The callback uses UTF-8 even when the Windows account name is non-ASCII.
+    wchar_t wide[2048];
+    const auto length = GetEnvironmentVariableW(L"APPDATA", wide, ARRAYSIZE(wide));
+    check(length > 0 && length < ARRAYSIZE(wide), "SDK harness needs an APPDATA root");
+    char utf8[4096];
+    const auto bytes = WideCharToMultiByte(CP_UTF8, 0, wide, static_cast<int>(length),
+                                          utf8, ARRAYSIZE(utf8), nullptr, nullptr);
+    check(bytes > 0, "encode synthetic cache path");
+    const std::string path = std::string(utf8, bytes) + R"(\TS3Client\cache\)" + hint;
+    report(path.c_str());
+    check(memberById(harness.state.snapshot(), 2).avatarCacheHint == hint,
+          "the callback cache should retain the recognized relative hint");
+    auto event = harness.state.tryNextEvent();
+    check(event && event->delta && event->delta->properties->avatarCacheHint == hint,
+          "passive callback publishes only its controlled relative hint");
+    report(path.c_str()); // The host can overwrite the same path.
+    event = harness.state.tryNextEvent();
+    check(event && event->delta && event->delta->properties->avatarCacheHint == hint,
+          "same-name replacement triggers another refresh");
+    report(nullptr);
+    event = harness.state.tryNextEvent();
+    check(event && event->delta && event->delta->properties->avatarCacheHint &&
+              !*event->delta->properties->avatarCacheHint,
+          "null path is an explicit clear");
+    report(path.c_str());
+    harness.state.onChannelSubscribeFinished(7);
+    check(memberById(*harness.state.baseline(initial->connectionId)->snapshot, 2).avatarCacheHint == hint,
+          "same-channel baseline retains the host's mapping");
+    auto& handler = harness.fake.handlers[7];
+    handler.clientChannels[2] = 200;
+    harness.state.onClientMove(7, 2, 100, 200, 0, nullptr);
+    handler.clientChannels[2] = 100;
+    harness.state.onClientMove(7, 2, 200, 100, 0, nullptr);
+    check(!memberById(harness.state.snapshot(), 2).avatarCacheHint, "reused ID starts without a hint");
+    report(path.c_str());
+    handler.clientChannels[5] = 200;
+    handler.clientChannels[2] = 200;
+    harness.state.onClientMove(7, 5, 100, 200, 0, nullptr);
+    check(!memberById(harness.state.snapshot(), 2).avatarCacheHint, "channel change clears old mappings");
+
+    report(("C:\\untrusted\\" + hint).c_str());
+    check(!memberById(harness.state.snapshot(), 2).avatarCacheHint, "reject foreign cache roots");
 }
 
 void testShutdownDrainsHostCapture() {
@@ -1230,7 +1343,7 @@ void testRequiredQueryRecovery() {
         check(recovered && recovered->snapshot && harness.state.isReady() &&
                   recovered->snapshot->channelId == newChannel &&
                   memberById(*recovered->snapshot, 5).isSelf &&
-                  recovered->revision > invalidated->revision &&
+                  recovered->voiceSessionId > invalidated->voiceSessionId &&
                   !harness.state.tryNextEvent(),
               "自身移动应静默恢复目标频道并开启新会话");
     }
@@ -1578,6 +1691,9 @@ int main() {
         &testMultiHandlerIsolation,
         &testEnumerationFailure,
         &testCaptureCannotOverwriteNewerCallback,
+        &testSilentReentryRejectsOlderTalkEdit,
+        &testSelfMoveInvalidatesBeforeCapture,
+        &testPassiveAvatarLifecycle,
         &testShutdownDrainsHostCapture,
         &testSdkFailureToleranceAndBoundaries,
         &testRequiredQueryRecovery,

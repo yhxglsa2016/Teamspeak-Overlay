@@ -6,6 +6,7 @@ mod tests;
 
 use std::{
     collections::{HashMap, VecDeque},
+    future::Future,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -40,10 +41,15 @@ impl AvatarScope {
     }
 
     fn is_current(&self, store: &VoiceStateStore, version: Option<&str>) -> bool {
-        let Ok(reply) = store.group_snapshot(&self.connection) else {
-            return false;
+        let group = if version.is_some() {
+            store
+                .group_snapshot(&self.connection)
+                .map(|reply| reply.group)
+        } else {
+            store.connection_baseline(&self.connection)
         };
-        if let Some(group) = reply.group {
+        let Ok(group) = group else { return false };
+        if let Some(group) = group {
             return group.is_ready()
                 && group.snapshot.session_id.0 == self.session
                 && self.member_matches(&group.snapshot.members, version);
@@ -115,6 +121,9 @@ pub(crate) struct AvatarService {
     cache: Mutex<Cache>,
     queued: Arc<Semaphore>,
     workers: Arc<Semaphore>,
+    publication: Arc<Mutex<()>>,
+    #[cfg(test)]
+    ts3_root: Option<std::path::PathBuf>,
 }
 
 impl Default for AvatarService {
@@ -123,36 +132,78 @@ impl Default for AvatarService {
             cache: Mutex::default(),
             queued: Arc::new(Semaphore::new(32)),
             workers: Arc::new(Semaphore::new(2)),
+            publication: Arc::default(),
+            #[cfg(test)]
+            ts3_root: None,
         }
     }
 }
 
-// The legacy Bridge does not provide trusted hints. Only a future authenticated
-// producer may call this boundary, and must invalidate on member lifecycle changes.
-#[allow(dead_code)]
 impl AvatarService {
+    #[cfg(test)]
+    pub(crate) fn with_test_root(ts3_root: std::path::PathBuf) -> Self {
+        Self {
+            ts3_root: Some(ts3_root),
+            ..Self::default()
+        }
+    }
+
+    // Serializes source lifecycle changes with decoded-version publication.
+    pub(crate) fn publication(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.publication)
+    }
+
     pub(crate) fn invalidate(&self, scope: &AvatarScope) {
         if let Ok(mut cache) = self.cache.lock() {
             cache.invalidate(scope);
         }
     }
 
-    pub(crate) async fn refresh(
+    pub(crate) fn invalidate_connection(&self, connection: Option<&ConnectionKey>) {
+        let Ok(mut cache) = self.cache.lock() else {
+            return;
+        };
+        let matches = |scope: &AvatarScope| connection.is_none_or(|key| scope.connection == *key);
+        cache.pending.retain(|scope, _| !matches(scope));
+        cache.entries.retain(|entry| !matches(&entry.scope));
+        cache.bytes = cache.entries.iter().map(|entry| entry.png.capacity()).sum();
+    }
+
+    pub(crate) fn has_version(&self, scope: &AvatarScope, version: &str) -> bool {
+        self.cache.lock().is_ok_and(|cache| {
+            cache
+                .entries
+                .iter()
+                .any(|entry| entry.scope == *scope && entry.version == version)
+        })
+    }
+
+    pub(crate) fn refresh(
         self: &Arc<Self>,
         store: Arc<VoiceStateStore>,
         scope: AvatarScope,
         relative_hint: String,
-    ) -> Option<String> {
-        if scope.connection.source != ConnectionSource::Ts3 || !scope.is_current(&store, None) {
+    ) -> Option<impl Future<Output = Option<String>> + 'static> {
+        if scope.connection.source != ConnectionSource::Ts3 {
             return None;
         }
-        let permit = Arc::clone(self).reserve(scope)?;
         local::RelativeHint::parse(&relative_hint)?;
-        let root_and_file = move || {
-            let root = local::ts3_root()?;
-            local::read_hint(&root, &local::RelativeHint::parse(&relative_hint)?)
-        };
-        self.load_hint(permit, store, root_and_file).await
+        let pending = Arc::clone(self).reserve(scope)?;
+        let service = Arc::clone(self);
+        #[cfg(test)]
+        let pending_root = service.ts3_root.clone();
+        Some(async move {
+            service
+                .load_hint(pending, store, move || {
+                    #[cfg(not(test))]
+                    let root = local::ts3_root;
+                    #[cfg(test)]
+                    let root = || pending_root.clone().or_else(local::ts3_root);
+                    let root = root()?;
+                    local::read_hint(&root, &local::RelativeHint::parse(&relative_hint)?)
+                })
+                .await
+        })
     }
 
     fn reserve(self: Arc<Self>, scope: AvatarScope) -> Option<Pending> {

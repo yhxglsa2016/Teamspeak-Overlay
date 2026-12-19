@@ -48,6 +48,7 @@ struct Recovery {
     failures: u8,
     reason: ScopedReason,
     phase: RecoveryPhase,
+    not_before: Instant,
 }
 
 enum RecoveryPhase {
@@ -242,6 +243,7 @@ impl V2Session {
             for (&id, connection) in &mut self.connections {
                 if let Some(recovery) = &mut connection.recovery {
                     if matches!(recovery.phase, RecoveryPhase::RetryAt(at) if now >= at) {
+                        recovery.not_before = now + RETRY_DELAY;
                         recovery.phase = RecoveryPhase::ResponseBy(now + RESPONSE_TIMEOUT);
                         requests.push(ResyncScope::Connection {
                             connection_id: id,
@@ -259,7 +261,8 @@ impl V2Session {
 
     fn fail_attempt(recovery: &mut Recovery, now: Instant) {
         recovery.failures += 1;
-        recovery.phase = RecoveryPhase::RetryAt(now + RETRY_DELAY);
+        recovery.not_before = now + RETRY_DELAY;
+        recovery.phase = RecoveryPhase::RetryAt(recovery.not_before);
     }
 
     fn cover_local_requests(&mut self) {
@@ -431,9 +434,10 @@ impl V2Session {
                     failures: 0,
                     reason: ScopedReason::InvalidSnapshot,
                     phase: RecoveryPhase::Covered,
+                    not_before: now,
                 });
                 if matches!(recovery.phase, RecoveryPhase::Covered) {
-                    recovery.phase = RecoveryPhase::RetryAt(now);
+                    recovery.phase = RecoveryPhase::RetryAt(now.max(recovery.not_before));
                 }
             } else {
                 self.install(id, entry.baseline, &entry.result);
@@ -973,6 +977,7 @@ impl V2Session {
             connection.recovery = Some(Recovery {
                 failures: 0,
                 reason,
+                not_before: now,
                 phase: if covered {
                     RecoveryPhase::Covered
                 } else {

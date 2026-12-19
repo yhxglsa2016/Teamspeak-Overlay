@@ -208,7 +208,7 @@ fn validate_snapshot(
 }
 
 fn decode_v2_snapshot(value: &Value) -> Result<SnapshotPayload, ProtocolError> {
-    let payload = decode_snapshot_payload_value(value)?;
+    let payload = decode_snapshot_payload_value(value, true)?;
     let object = value.as_object().ok_or(ProtocolError::InvalidSnapshot)?;
     canonical_id(field(object, "connectionId")?, "connectionId")?;
     Ok(payload)
@@ -233,7 +233,7 @@ fn decode_connection_data(
                 data,
             }
         }
-        "delta" => ConnectionData::Delta(decode_delta_payload(field(object, "payload")?)?),
+        "delta" => ConnectionData::Delta(decode_delta_payload(field(object, "payload")?, true)?),
         "connection_removed" => ConnectionData::Removed,
         "connection_invalidated" => ConnectionData::Invalidated(InvalidationReason::parse(
             string_field(object, "reason")?,
@@ -446,7 +446,7 @@ fn encode_connection(out: &mut String, frame: &ConnectionFrame) {
     match &frame.data {
         ConnectionData::Snapshot(payload) => {
             out.push_str(",\"payload\":");
-            out.push_str(&encode_snapshot_payload(payload));
+            out.push_str(&encode_snapshot_payload_version(payload, true));
         }
         ConnectionData::SnapshotChunk {
             chunk_index,
@@ -461,7 +461,7 @@ fn encode_connection(out: &mut String, frame: &ConnectionFrame) {
         }
         ConnectionData::Delta(payload) => {
             out.push_str(",\"payload\":");
-            out.push_str(&encode_delta_payload(payload));
+            out.push_str(&encode_delta_payload(payload, true));
         }
         ConnectionData::Removed => {}
         ConnectionData::Invalidated(reason) => {

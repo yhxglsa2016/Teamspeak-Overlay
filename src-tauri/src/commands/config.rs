@@ -193,11 +193,30 @@ pub async fn update_config(
     config: Value,
 ) -> Result<(), String> {
     require_full_config_access(window.label())?;
-    let config = AppConfig::from_wire(config)
+    let mut config = AppConfig::from_wire(config)
         .map_err(|error| crate::errors::report_error("配置字段无效", error))?;
-    let (committed, revision) = available(&store)?
-        .update(config)
-        .map_err(|error| crate::errors::report_error("保存配置失败", error))?;
+    let (committed, revision) = if !config.overlays.lyrics.enabled
+        || !config.overlays.lyrics.visible
+    {
+        crate::overlay::lyrics::commit_before_hiding(window.app_handle(), move |store, flushed| {
+            if flushed {
+                let saved = store
+                    .get()
+                    .map_err(|error| error.to_string())?
+                    .overlays
+                    .lyrics;
+                config.overlays.lyrics.x = saved.x;
+                config.overlays.lyrics.y = saved.y;
+                config.overlays.lyrics.monitor_id = saved.monitor_id;
+            }
+            store.update(config).map_err(|error| error.to_string())
+        })
+        .await?
+    } else {
+        available(&store)?
+            .update(config)
+            .map_err(|error| crate::errors::report_error("保存配置失败", error))?
+    };
     window
         .state::<Arc<crate::sources::lyrics::LyricsRuntime>>()
         .sync_config(revision, &committed.overlays.lyrics);
@@ -226,9 +245,21 @@ pub async fn patch_config(
     require_full_config_access(window.label())?;
     let patch = AppConfigPatch::from_wire(patch)
         .map_err(|error| crate::errors::report_error("配置补丁无效", error))?;
-    let (merged, revision) = available(&store)?
-        .apply_patch(patch)
-        .map_err(|error| crate::errors::report_error("保存配置失败", error))?;
+    let (merged, revision) = if patch
+        .overlays
+        .as_ref()
+        .and_then(|overlays| overlays.lyrics.as_ref())
+        .is_some_and(|lyrics| lyrics.disables_window())
+    {
+        crate::overlay::lyrics::commit_before_hiding(window.app_handle(), move |store, _| {
+            store.apply_patch(patch).map_err(|error| error.to_string())
+        })
+        .await?
+    } else {
+        available(&store)?
+            .apply_patch(patch)
+            .map_err(|error| crate::errors::report_error("保存配置失败", error))?
+    };
     window
         .state::<Arc<crate::sources::lyrics::LyricsRuntime>>()
         .sync_config(revision, &merged.overlays.lyrics);

@@ -61,6 +61,14 @@ enum Recovery {
     Manual,
 }
 
+fn needs_reflow(reason: Recovery, lyrics: bool, multi_layout: bool, dragging: bool) -> bool {
+    if lyrics && dragging {
+        return false;
+    }
+    matches!(reason, Recovery::Display)
+        || ((lyrics || multi_layout) && matches!(reason, Recovery::Dpi | Recovery::Resume))
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Recoveries {
@@ -422,6 +430,13 @@ pub fn cancel_pending_drag_save() {
         unsafe { KillTimer(state.hwnd, DRAG_SAVE_TIMER_ID) };
         update(|s| s.drag_save.clear_pending_save());
     }
+}
+
+pub(crate) fn flush_completed_drag_save() -> bool {
+    native_state()
+        .get()
+        .is_some_and(|state| state.drag_offset.is_none())
+        && flush_pending_drag_save()
 }
 
 pub fn flush_pending_drag_save() -> bool {
@@ -993,10 +1008,12 @@ fn overlay_message(
     };
     if let (Some(reason), Some(state)) = (reason, native_state().get()) {
         if state.ready && state.hwnd == hwnd {
-            if matches!(reason, Recovery::Display)
-                || (state.multi_layout_enabled
-                    && matches!(reason, Recovery::Dpi | Recovery::Resume))
-            {
+            if needs_reflow(
+                reason,
+                LYRICS_ACTIVE.get(),
+                state.multi_layout_enabled,
+                state.drag_offset.is_some() || state.drag_save.has_pending_save,
+            ) {
                 native_callbacks().with(|slot| {
                     if let Some(callbacks) = slot.borrow().as_ref() {
                         (callbacks.on_display_change)();
@@ -1361,6 +1378,15 @@ mod tests {
         assert!(interaction.on_lbutton_down(rect, inside_btn, 96, 1.0, 30.0));
         interaction.cancel();
         assert!(!interaction.on_lbutton_up(rect, inside_btn, 96, 1.0, 30.0));
+    }
+
+    #[test]
+    fn lyrics_dpi_and_resume_reflow_without_voice_layout_or_display_change() {
+        for reason in [Recovery::Dpi, Recovery::Resume] {
+            assert!(needs_reflow(reason, true, false, false));
+            assert!(!needs_reflow(reason, true, false, true));
+            assert!(!needs_reflow(reason, false, false, false));
+        }
     }
 
     #[test]

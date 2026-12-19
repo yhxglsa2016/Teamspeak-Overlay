@@ -129,6 +129,18 @@
       "line": "{\"v\":2,\"type\":\"delta\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"10\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":14,\"batchId\":null,\"payload\":{\"kind\":\"member_update\",\"clientId\":\"7\",\"timestampMs\":131,\"properties\":{\"outputMuted\":false,\"talkStartedAtMs\":null}}}"
     },
     {
+      "name": "avatar_snapshot",
+      "line": "{\"v\":2,\"type\":\"snapshot\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"2\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":11,\"batchId\":null,\"payload\":{\"connectionId\":\"2\",\"selfClientId\":\"7\",\"syncState\":\"ready\",\"revision\":1,\"serverName\":\"合成 \\\"频道\\\"\\\\\",\"channelId\":\"12\",\"channelName\":null,\"updatedAtMs\":120,\"members\":[{\"clientId\":\"7\",\"nickname\":\"合成甲\",\"isSelf\":true,\"talkStatus\":\"silent\",\"inputMuted\":false,\"outputMuted\":false,\"inputHardwareDisabled\":false,\"away\":false,\"isRecording\":false,\"prioritySpeaker\":false,\"talkStartedAtMs\":null,\"lastTalkEndedAtMs\":null,\"avatarCacheHint\":\"SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS\\\\clients\\\\avatar_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]}}"
+    },
+    {
+      "name": "avatar_update",
+      "line": "{\"v\":2,\"type\":\"delta\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"10\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":14,\"batchId\":null,\"payload\":{\"kind\":\"member_update\",\"clientId\":\"7\",\"timestampMs\":131,\"properties\":{\"avatarCacheHint\":\"SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS\\\\clients\\\\avatar_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}}"
+    },
+    {
+      "name": "avatar_clear",
+      "line": "{\"v\":2,\"type\":\"delta\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"10\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":15,\"batchId\":null,\"payload\":{\"kind\":\"member_update\",\"clientId\":\"7\",\"timestampMs\":131,\"properties\":{\"avatarCacheHint\":null}}}"
+    },
+    {
       "name": "removed",
       "line": "{\"v\":2,\"type\":\"connection_removed\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"2\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":15,\"batchId\":null}"
     },

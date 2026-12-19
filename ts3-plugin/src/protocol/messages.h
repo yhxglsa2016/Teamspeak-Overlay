@@ -122,6 +122,7 @@ struct SnapshotMember {
     bool prioritySpeaker = false;
     std::optional<std::uint64_t> talkStartedAtMs;
     std::optional<std::uint64_t> lastTalkEndedAtMs;
+    std::optional<std::string> avatarCacheHint;
 };
 
 struct SnapshotPayload {
@@ -159,6 +160,7 @@ struct MemberPatch {
     std::optional<bool> prioritySpeaker;
     std::optional<std::optional<std::uint64_t>> talkStartedAtMs;
     std::optional<std::optional<std::uint64_t>> lastTalkEndedAtMs;
+    std::optional<std::optional<std::string>> avatarCacheHint;
 };
 
 struct DeltaPayload {
@@ -196,7 +198,7 @@ using Message = std::variant<Hello,
 bool decodeMessage(const std::string& line, Message& out, ProtocolError& error);
 std::string encodeMessage(const Message& message);
 std::string encodeSnapshotPayload(const SnapshotPayload& payload,
-                                  std::optional<std::uint64_t> revision = {});
+                                  std::optional<std::uint64_t> revision = {}, bool withAvatar = false);
 bool parseSnapshotPayloadText(const std::string& text, SnapshotPayload& out);
 
 
@@ -293,6 +295,8 @@ struct DeltaTextSizes {
     std::size_t patchNickname = 0;
     std::size_t memberNickname = 0;
     std::size_t reason = 0;
+    std::size_t memberAvatar = 0;
+    std::size_t patchAvatar = 0;
 };
 DeltaTextSizes measureDeltaText(const DeltaPayload& payload);
 std::size_t deltaJsonBytes(std::size_t sessionLength, std::uint64_t connectionId,

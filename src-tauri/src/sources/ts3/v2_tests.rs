@@ -62,6 +62,7 @@ fn payload(id: u64, revision: u64) -> SnapshotPayload {
             priority_speaker: false,
             talk_started_at_ms: None,
             last_talk_ended_at_ms: None,
+            avatar_cache_hint: None,
         }],
     }
 }
@@ -351,6 +352,40 @@ fn failed_batch_baseline_consumes_hints_without_mutating_the_other_handler() {
 }
 
 #[test]
+fn failed_batch_preserves_local_retry_floor() {
+    let (mut session, mut frames, now) = install_pair();
+    assert_eq!(
+        scopes(&session.receive(frames.frame(1, 2, delta()), now)).len(),
+        1
+    );
+    let timed_out = now + Duration::from_secs(5);
+    assert!(scopes(&session.tick(timed_out)).is_empty());
+    assert_eq!(
+        scopes(&session.request_full_sync(timed_out)),
+        vec![ResyncScope::All]
+    );
+    assert!(!session.receive(frames.begin(&[1, 2]), timed_out).close);
+    let ReceivedFrame::Frame(BridgeFrame::V2(V2Message::Connection(frame))) = frames.ready(1, 2)
+    else {
+        unreachable!()
+    };
+    let invalid = ReceivedFrame::InvalidConnectionData {
+        header: frame.header,
+        kind: v2::ConnectionKind::Snapshot,
+        chunk_position: None,
+        error: wire::ProtocolError::InvalidSnapshot,
+    };
+    assert!(!session.receive(invalid, timed_out).close);
+    assert!(!session.receive(frames.ready(2, 2), timed_out).close);
+    assert!(scopes(&session.receive(frames.end(), timed_out)).is_empty());
+    assert!(scopes(&session.tick(timed_out + Duration::from_millis(999))).is_empty());
+    assert_eq!(
+        scopes(&session.tick(timed_out + Duration::from_secs(1))).len(),
+        1
+    );
+}
+
+#[test]
 fn recovery_ends_on_invalidation_removal_and_batch_coverage() {
     for terminal in ["invalidate", "remove", "batch", "replacement"] {
         let (mut session, mut frames, now) = install_pair();
@@ -436,6 +471,10 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_avatars(Arc::default())
+    }
+
+    fn with_avatars(avatars: Arc<crate::avatar::AvatarService>) -> Self {
         let collections = Arc::new(Mutex::new(Vec::new()));
         let observed = Arc::clone(&collections);
         let store = Arc::new(VoiceStateStore::with_collection_publisher(
@@ -456,7 +495,7 @@ impl Harness {
         coordinator
             .apply_voice_config(DataSourceMode::Auto, PreferredSource::Ts6, layout)
             .unwrap();
-        let runtime = Mutex::new(Ts3Runtime::new(Arc::clone(&coordinator)));
+        let runtime = Mutex::new(Ts3Runtime::new(Arc::clone(&coordinator), avatars));
         runtime
             .lock()
             .unwrap()
@@ -758,6 +797,180 @@ async fn v1_socket_is_single_handler_while_ts6_stays_multi_server() {
     );
     assert_eq!(source.ts3.ready_connection_count, 1);
     assert_eq!(source.ts6.ready_connection_count, 2);
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn v1_self_mic_tracks_ordinary_talk_from_baseline_through_deltas() {
+    let h = Harness::new();
+    let mut plugin = Peer::connect(&h.server, Version::V1).await;
+    let session_id = plugin.auth().await;
+    let header = |seq| wire::DataFrameHeader {
+        bridge_session_id: session_id.clone(),
+        voice_session_id: 1,
+        seq,
+    };
+    let mut snapshot = payload(11, 1);
+    snapshot.members[0].talk_status = TalkStatus::Talking;
+    snapshot.members[0].talk_started_at_ms = Some(999);
+    plugin
+        .send(BridgeFrame::V1(Message::Snapshot(wire::SnapshotFrame {
+            header: header(1),
+            payload: snapshot,
+        })))
+        .await;
+    h.ready(1).await;
+    let mic = || h.store.collection_snapshot().unwrap().groups[0].mic_evidence;
+    assert_eq!(mic(), DomainMic::High);
+    for (seq, talk_status, expected) in [
+        (2, TalkStatus::Silent, DomainMic::None),
+        (3, TalkStatus::Talking, DomainMic::High),
+        (4, TalkStatus::Whispering, DomainMic::None),
+        (5, TalkStatus::Silent, DomainMic::None),
+    ] {
+        plugin
+            .send(BridgeFrame::V1(Message::Delta(wire::DeltaFrame {
+                header: header(seq),
+                payload: DeltaPayload {
+                    kind: DeltaKind::Talk,
+                    client_id: 1,
+                    timestamp_ms: 1_000 + seq,
+                    talk_status: Some(talk_status),
+                    member: None,
+                    properties: None,
+                    reason: None,
+                },
+            })))
+            .await;
+        plugin
+            .send(plugin.control(Message::Ping(Ping { ts_ms: seq })))
+            .await;
+        assert!(matches!(
+            plugin.read().await,
+            Some(BridgeFrame::V1(Message::Pong(_)))
+        ));
+        assert_eq!(mic(), expected);
+    }
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn v2_local_avatar_changes_clear_leave_and_do_not_survive_id_or_session_reuse() {
+    let root = tempfile::tempdir().unwrap();
+    let server = "S".repeat(40);
+    let file = format!("avatar_{}", "a".repeat(40));
+    let hint = format!(r"{server}\clients\{file}");
+    let clients = root.path().join(&server).join("clients");
+    std::fs::create_dir_all(&clients).unwrap();
+    let write_avatar = |color| {
+        let file = std::fs::File::create(clients.join(&file)).unwrap();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb(color)))
+            .write_to(&mut std::io::BufWriter::new(file), image::ImageFormat::Png)
+            .unwrap();
+    };
+    write_avatar([20, 25, 50]);
+    let h = Harness::with_avatars(Arc::new(crate::avatar::AvatarService::with_test_root(
+        root.path().to_owned(),
+    )));
+    let mut plugin = Peer::connect(&h.server, Version::V2).await;
+    let session_id = plugin.auth().await;
+    let mut frames = Frames::new(&session_id);
+    let mut baseline = payload(11, 1);
+    let mut remote = baseline.members[0].clone();
+    remote.client_id = 2;
+    remote.is_self = false;
+    remote.avatar_cache_hint = Some(hint.clone());
+    baseline.members.push(remote.clone());
+    for frame in [
+        frames.begin(&[11]),
+        frames.frame(11, 1, ConnectionData::Snapshot(baseline)),
+        frames.end(),
+    ] {
+        plugin.send_v2(frame).await;
+    }
+    let group = || h.store.ts3_connection_baseline(11).unwrap();
+    let avatar = || {
+        group()?
+            .snapshot
+            .members
+            .into_iter()
+            .find(|member| !member.is_self)?
+            .avatar_hash
+    };
+    h.wait(|| avatar().is_some()).await;
+    let first = avatar().unwrap();
+    assert!(first.starts_with("av-"));
+    write_avatar([10, 100, 5]);
+    let update = |hint| {
+        ConnectionData::Delta(DeltaPayload {
+            kind: DeltaKind::MemberUpdate,
+            client_id: 2,
+            timestamp_ms: 1_100,
+            talk_status: None,
+            properties: Some(MemberPatch {
+                avatar_cache_hint: Some(hint),
+                ..MemberPatch::default()
+            }),
+            member: None,
+            reason: None,
+        })
+    };
+    plugin
+        .send_v2(frames.frame(11, 1, update(Some(hint.clone()))))
+        .await;
+    h.wait(|| avatar().is_some_and(|version| version != first))
+        .await;
+    plugin.send_v2(frames.frame(11, 1, update(None))).await;
+    h.wait(|| avatar().is_none()).await;
+
+    let movement = |kind, member| {
+        ConnectionData::Delta(DeltaPayload {
+            kind,
+            client_id: 2,
+            timestamp_ms: 1_200,
+            talk_status: None,
+            properties: None,
+            member,
+            reason: None,
+        })
+    };
+    remote.avatar_cache_hint = None;
+    for data in [
+        update(Some(hint.clone())),
+        movement(DeltaKind::MemberLeft, None),
+        movement(DeltaKind::MemberJoined, Some(remote.clone())),
+    ] {
+        plugin.send_v2(frames.frame(11, 1, data)).await;
+    }
+    plugin
+        .send(plugin.control(Message::Ping(Ping { ts_ms: 6 })))
+        .await;
+    assert!(matches!(
+        plugin.read().await,
+        Some(BridgeFrame::V2(V2Message::Control(Message::Pong(_))))
+    ));
+    assert!(avatar().is_none());
+    assert_eq!(group().unwrap().snapshot.members.len(), 2);
+
+    let old = group().unwrap().snapshot.session_id;
+    plugin
+        .send_v2(frames.frame(11, 1, update(Some(hint))))
+        .await;
+    let mut next = payload(11, 1);
+    next.channel_id = 10;
+    next.members.push(remote);
+    let ReceivedFrame::Frame(BridgeFrame::V2(V2Message::Connection(mut frame))) =
+        frames.frame(11, 1, ConnectionData::Snapshot(next))
+    else {
+        unreachable!()
+    };
+    frame.header.voice_session_id = 2;
+    plugin
+        .send(BridgeFrame::V2(V2Message::Connection(frame)))
+        .await;
+    h.wait(|| group().is_some_and(|group| group.snapshot.session_id != old))
+        .await;
+    assert!(avatar().is_none());
     h.server.shutdown().await;
 }
 

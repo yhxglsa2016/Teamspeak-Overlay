@@ -280,7 +280,7 @@ SendResult BridgeSession::sendSnapshot(protocol::ConnectionHeader& header, const
     if (!event.snapshot || event.snapshot->syncState != protocol::SyncState::Ready) {
         return invalidate(event.reason);
     }
-    const auto payload = protocol::encodeSnapshotPayload(*event.snapshot, header.revision);
+    const auto payload = protocol::encodeSnapshotPayload(*event.snapshot, header.revision, true);
     if (payload.size() > protocol::kMaxSnapshotBytes) {
         return invalidate(protocol::InvalidationReason::ResourceLimit);
     }

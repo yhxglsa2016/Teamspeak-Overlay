@@ -291,6 +291,7 @@ pub struct SnapshotMember {
     pub priority_speaker: bool,
     pub talk_started_at_ms: Option<u64>,
     pub last_talk_ended_at_ms: Option<u64>,
+    pub avatar_cache_hint: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -333,6 +334,7 @@ pub struct MemberPatch {
     /// Outer `None` means absent; `Some(None)` is an explicit JSON `null`.
     pub talk_started_at_ms: Option<Option<u64>>,
     pub last_talk_ended_at_ms: Option<Option<u64>>,
+    pub avatar_cache_hint: Option<Option<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -223,6 +223,23 @@ fn replacement(
     Ok(next)
 }
 
+fn legacy_ts3_mic(
+    source: ConnectionSource,
+    sync: SyncState,
+    members: &[ChannelMember],
+) -> MicEvidence {
+    if source == ConnectionSource::Ts3
+        && sync == SyncState::Ready
+        && members.iter().any(|member| {
+            member.is_self && member.talk_status == crate::domain::TalkStatus::Talking
+        })
+    {
+        MicEvidence::High
+    } else {
+        MicEvidence::None
+    }
+}
+
 fn self_talking(members: &[ChannelMember]) -> Option<&ChannelMember> {
     members
         .iter()
@@ -718,6 +735,7 @@ impl VoiceStateStore {
             _ => (increment(book.last_session)?, DecimalU64(1)),
         };
         let timestamp_ms = snapshot.updated_at_ms;
+        let mic_evidence = legacy_ts3_mic(source, snapshot.sync_state, &snapshot.members);
         let mut entry = Connection::from_input(
             key.clone(),
             session,
@@ -731,7 +749,7 @@ impl VoiceStateStore {
                 sync_state: snapshot.sync_state,
                 members: snapshot.members,
                 timestamp_ms,
-                ..ConnectionSnapshotInput::default()
+                mic_evidence,
             },
         );
         if let Some(old) = old {
@@ -816,13 +834,29 @@ impl VoiceStateStore {
                 };
                 rekey_legacy_member(id, wire_id, &key);
             }
-            self.apply_connection_delta(
+            let committed = self.apply_connection_delta(
                 &key,
                 cursor,
                 ConnectionChange::Member(change),
                 now,
                 ActivityDelivery::Immediate,
             )?;
+            if source == ConnectionSource::Ts3 {
+                if let (Some(committed), Some(group)) = (committed, self.connection_baseline(&key)?)
+                {
+                    self.apply_connection_delta(
+                        &key,
+                        committed.cursor,
+                        ConnectionChange::MicEvidence(legacy_ts3_mic(
+                            source,
+                            group.snapshot.sync_state,
+                            &group.snapshot.members,
+                        )),
+                        now,
+                        ActivityDelivery::Silent,
+                    )?;
+                }
+            }
         }
         Ok(())
     }
