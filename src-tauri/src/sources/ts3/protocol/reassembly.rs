@@ -42,6 +42,14 @@ impl SnapshotReassembler {
         &mut self,
         chunk: &SnapshotChunk,
     ) -> Result<Option<ReassembledSnapshot>, ProtocolError> {
+        self.push_with(chunk, parse_snapshot_payload)
+    }
+
+    pub(super) fn push_with(
+        &mut self,
+        chunk: &SnapshotChunk,
+        parse: impl FnOnce(&str) -> Result<SnapshotPayload, ProtocolError>,
+    ) -> Result<Option<ReassembledSnapshot>, ProtocolError> {
         let header = &chunk.header;
         if self.state.is_none() {
             if chunk.chunk_index != 0 {
@@ -58,7 +66,7 @@ impl SnapshotReassembler {
                 data: chunk.data.clone(),
             });
             if chunk.total_chunks == 1 {
-                return self.complete();
+                return self.complete(parse);
             }
             return Ok(None);
         }
@@ -89,7 +97,7 @@ impl SnapshotReassembler {
         state.data.push_str(&chunk.data);
         state.next_index += 1;
         if state.next_index == state.total_chunks {
-            self.complete()
+            self.complete(parse)
         } else {
             Ok(None)
         }
@@ -103,9 +111,12 @@ impl SnapshotReassembler {
         }
     }
 
-    fn complete(&mut self) -> Result<Option<ReassembledSnapshot>, ProtocolError> {
+    fn complete(
+        &mut self,
+        parse: impl FnOnce(&str) -> Result<SnapshotPayload, ProtocolError>,
+    ) -> Result<Option<ReassembledSnapshot>, ProtocolError> {
         let state = self.state.take().expect("in-progress state exists");
-        match parse_snapshot_payload(&state.data) {
+        match parse(&state.data) {
             Ok(payload) => Ok(Some(ReassembledSnapshot {
                 bridge_session_id: state.bridge_session_id,
                 voice_session_id: state.voice_session_id,

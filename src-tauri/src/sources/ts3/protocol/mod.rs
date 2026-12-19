@@ -3,6 +3,7 @@ pub mod auth;
 pub mod codec;
 pub mod reassembly;
 pub mod types;
+pub mod v2;
 
 #[cfg(test)]
 mod tests;

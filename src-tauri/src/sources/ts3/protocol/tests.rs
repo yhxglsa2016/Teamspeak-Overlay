@@ -294,3 +294,254 @@ fn auth_fixture_matches_sha256_hmac_and_bidirectional_proofs() {
         );
     }
 }
+
+#[test]
+fn v2_shared_frames_and_negotiation() {
+    use super::v2::*;
+
+    let vectors = fixture("v2_protocol.json");
+    let frames = v2_fixture_frames(&vectors);
+    for (name, line) in &frames {
+        let frame = decode(line.as_bytes(), None).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(encode(&frame).unwrap(), *line, "{name}");
+        assert_eq!(encode_line(&frame).unwrap(), format!("{line}\n"), "{name}");
+    }
+    for case in vectors["invalid"].as_array().unwrap() {
+        let line = case["line"].as_str().unwrap().as_bytes();
+        let error = decode(line, None).unwrap_err();
+        assert_eq!(error.code(), case["error"], "{}", case["name"]);
+        assert_eq!(
+            matches!(
+                decode_received(line, None),
+                Ok(ReceivedFrame::InvalidConnectionData { .. })
+            ),
+            case["local"].as_bool().unwrap(),
+            "{}",
+            case["name"],
+        );
+    }
+
+    let auth = fixture("b02_auth_vectors.json");
+    let token: [u8; 32] = hex_bytes(auth["handshakeVectors"][0]["tokenHex"].as_str().unwrap())
+        .try_into()
+        .unwrap();
+    for case in vectors["handshake"].as_array().unwrap() {
+        let mut state = if case["role"] == "server" {
+            Negotiation::server()
+        } else {
+            Negotiation::v2_plugin()
+        };
+        let mut result = Ok(None);
+        for name in string_array(case, "frames") {
+            result = state.observe_line(frames[name.as_str()].as_bytes(), &token);
+            if result.is_err() {
+                break;
+            }
+        }
+        if let Some(name) = case["invalidLast"].as_str() {
+            assert!(result.is_ok());
+            let invalid = vectors["invalid"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["name"] == name)
+                .unwrap();
+            result = state.observe_line(invalid["line"].as_str().unwrap().as_bytes(), &token);
+        }
+        if let Some(expected) = case["error"].as_str() {
+            assert_eq!(result.unwrap_err().code(), expected, "{}", case["name"]);
+            for name in ["hello_v1", "hello_v2"] {
+                assert!(
+                    state.observe_line(frames[name].as_bytes(), &token).is_err(),
+                    "failed handshake accepted a retry"
+                );
+            }
+        } else {
+            let negotiated = result.unwrap().unwrap();
+            assert_eq!(
+                negotiated.protocol_version as u64,
+                case["version"].as_u64().unwrap()
+            );
+            assert_eq!(negotiated.plugin_version, case["pluginVersion"]);
+            assert_eq!(negotiated.bridge_session_id, "synthetic");
+        }
+    }
+    assert_eq!(
+        decode(frames["hello_v1"].as_bytes(), Some(Version::V2)),
+        Err(ProtocolError::UnsupportedVersion)
+    );
+}
+
+fn v2_fixture_frames(vectors: &Value) -> std::collections::BTreeMap<&str, &str> {
+    vectors["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["name"].as_str().unwrap(),
+                entry["line"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn v2_shared_reassembly_and_connection_identity() {
+    use super::v2::*;
+
+    let vectors = fixture("v2_protocol.json");
+    let frames = v2_fixture_frames(&vectors);
+    let connection = |name: &str| {
+        let BridgeFrame::V2(V2Message::Connection(frame)) =
+            decode(frames[name].as_bytes(), Some(Version::V2)).unwrap()
+        else {
+            panic!("{name}: expected connection frame")
+        };
+        frame
+    };
+    for case in vectors["reassembly"].as_array().unwrap() {
+        let mut assembler = ChunkAssembler::default();
+        let mut completed = Vec::new();
+        let mut run = || {
+            for name in string_array(case, "frames") {
+                let frame = connection(&name);
+                if frame.data == ConnectionData::Removed {
+                    assembler.discard_connection(
+                        &frame.header.bridge_session_id,
+                        frame.header.connection_id,
+                    );
+                } else if let Some(payload) = assembler.push(&frame)? {
+                    assert_eq!(payload.members[0].client_id, 7);
+                    completed.push(payload.connection_id.to_string());
+                }
+            }
+            assembler.finish()
+        };
+        assert_eq!(
+            run().err().as_ref().map(ProtocolError::code),
+            case["error"].as_str(),
+            "{}",
+            case["name"],
+        );
+        assert_eq!(completed, string_array(case, "complete"));
+    }
+
+    let names = string_array(&vectors, "sameClientDeltas");
+    let [a, b] = [connection(&names[0]), connection(&names[1])];
+    let (ConnectionData::Delta(left), ConnectionData::Delta(right)) = (a.data, b.data) else {
+        panic!("expected deltas")
+    };
+    assert_eq!(left.client_id, right.client_id);
+    assert_ne!(a.header.connection_id, b.header.connection_id);
+}
+
+#[test]
+fn v2_shared_wire_and_snapshot_budgets() {
+    use super::v2::*;
+
+    let vectors = fixture("v2_protocol.json");
+    let frames = v2_fixture_frames(&vectors);
+    let stream = &vectors["stream"];
+    let template = stream["template"].as_str().unwrap();
+    let escaped = stream["escapedUnit"].as_str().unwrap();
+    let prefix = stream["utf8Prefix"].as_str().unwrap();
+    let filler = stream["filler"].as_str().unwrap();
+    for size in stream["jsonBytes"].as_array().unwrap() {
+        let size = usize::try_from(size.as_u64().unwrap()).unwrap();
+        let room = size - template.len() - prefix.len();
+        let (start, end) = template.split_at(template.len() - 2);
+        let json = format!(
+            "{start}{prefix}{}{filler_tail}{end}",
+            escaped.repeat(room / escaped.len()),
+            filler_tail = filler.repeat(room % escaped.len())
+        );
+        assert_eq!(json.len(), size);
+        let utf8_split = start.len() + 1;
+        let mut decoder = BridgeFrameDecoder::default();
+        assert!(decoder
+            .feed(&json.as_bytes()[..utf8_split], Some(Version::V2))
+            .unwrap()
+            .is_empty());
+        if size == MAX_FRAME_BYTES {
+            let sticky = frames[stream["sticky"].as_str().unwrap()];
+            // Preserve the continuation bytes at the TCP split.
+            let mut rest_bytes = json.as_bytes()[utf8_split..].to_vec();
+            rest_bytes.extend_from_slice(format!("\n{sticky}\n").as_bytes());
+            let decoded = decoder.feed(&rest_bytes, Some(Version::V2)).unwrap();
+            assert_eq!(decoded.len(), 2);
+            assert_eq!(decoder.pending_bytes(), 0);
+            let ReceivedFrame::Frame(mut frame) = decoded[0].clone() else {
+                panic!("expected frame")
+            };
+            assert_eq!(encode_line(&frame).unwrap().len(), MAX_WIRE_BYTES);
+            let BridgeFrame::V2(V2Message::Connection(ConnectionFrame {
+                data: ConnectionData::SnapshotChunk { data, .. },
+                ..
+            })) = &mut frame
+            else {
+                panic!("expected chunk")
+            };
+            data.push_str(stream["dataUnit"].as_str().unwrap());
+            assert_eq!(encode(&frame), Err(ProtocolError::FrameTooLarge));
+            decoder.finish().unwrap();
+        } else {
+            assert_eq!(
+                decoder.feed(&json.as_bytes()[utf8_split..], Some(Version::V2)),
+                Err(ProtocolError::FrameTooLarge)
+            );
+            assert_eq!(decoder.finish(), Err(ProtocolError::DecoderFailed));
+        }
+    }
+
+    let budget = &vectors["snapshotBudget"];
+    let template = budget["payload"].as_str().unwrap();
+    let insertion = template
+        .find(budget["insertBefore"].as_str().unwrap())
+        .unwrap();
+    let count = u32::try_from(budget["chunkCount"].as_u64().unwrap()).unwrap();
+    for size in budget["bytes"].as_array().unwrap() {
+        let size = usize::try_from(size.as_u64().unwrap()).unwrap();
+        let mut payload = template.to_owned();
+        payload.insert_str(insertion, &"z".repeat(size - template.len()));
+        let mut assembler = ChunkAssembler::default();
+        let mut start = 0;
+        for index in 0..count {
+            let mut end = (index as usize + 1) * size / count as usize;
+            while !payload.is_char_boundary(end) {
+                end += 1;
+            }
+            let frame = ConnectionFrame {
+                header: ConnectionHeader {
+                    bridge_session_id: "synthetic".into(),
+                    connection_id: 2,
+                    voice_session_id: 1,
+                    revision: 1,
+                    seq: u64::from(index) + 1,
+                    batch_id: None,
+                },
+                data: ConnectionData::SnapshotChunk {
+                    chunk_index: index,
+                    total_chunks: count,
+                    data: payload[start..end].to_owned(),
+                },
+            };
+            start = end;
+            let line = encode(&BridgeFrame::V2(V2Message::Connection(frame))).unwrap();
+            let BridgeFrame::V2(V2Message::Connection(frame)) =
+                decode(line.as_bytes(), Some(Version::V2)).unwrap()
+            else {
+                panic!("expected chunk")
+            };
+            let result = assembler.push(&frame);
+            if index + 1 < count {
+                assert_eq!(result, Ok(None));
+            } else if size == MAX_SNAPSHOT_BYTES {
+                assert_eq!(encode_snapshot_payload(&result.unwrap().unwrap()), payload);
+            } else {
+                assert_eq!(result, Err(ProtocolError::SnapshotTooLarge));
+            }
+        }
+        assembler.finish().unwrap();
+    }
+}

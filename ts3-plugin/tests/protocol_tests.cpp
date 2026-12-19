@@ -1,6 +1,9 @@
 #include "protocol/protocol.h"
 
+#include <algorithm>
 #include <cstdio>
+#include <map>
+#include <utility>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -327,6 +330,241 @@ void testAuthFixture() {
     }
 }
 
+
+using FixtureFrames = std::map<std::string, std::string>;
+
+FixtureFrames v2Frames(const JsonValue& fixture) {
+    FixtureFrames frames;
+    for (const auto& entry : arrayField(fixture, "frames").array) {
+        check(frames.emplace(stringField(entry, "name"), stringField(entry, "line")).second,
+              "duplicate fixture frame name");
+    }
+    return frames;
+}
+
+ConnectionFrame v2Connection(const std::string& line) {
+    BridgeFrame frame;
+    ProtocolError error{};
+    check(decodeBridgeFrame(line, Version::V2, frame, error), "expected valid connection frame");
+    const auto* message = std::get_if<V2Message>(&frame);
+    check(message && std::holds_alternative<ConnectionFrame>(*message), "expected connection type");
+    return std::move(std::get<ConnectionFrame>(*message));
+}
+
+void testV2FramesAndNegotiation() {
+    const auto fixture = loadFixture("v2_protocol.json");
+    const auto frames = v2Frames(fixture);
+    for (const auto& [name, line] : frames) {
+        BridgeFrame frame;
+        ProtocolError error{};
+        std::string encoded;
+        check(decodeBridgeFrame(line, std::nullopt, frame, error), name + ": invalid frame");
+        check(encodeBridgeFrame(frame, encoded, error) && encoded == line, name + ": encoding");
+        check(encodeBridgeLine(frame, encoded, error) && encoded == line + '\n', name + ": LF");
+    }
+    for (const auto& entry : arrayField(fixture, "invalid").array) {
+        const auto line = stringField(entry, "line");
+        const auto name = stringField(entry, "name");
+        const auto expected = stringField(entry, "error");
+        ProtocolError error{};
+        BridgeFrame frame;
+        check(!decodeBridgeFrame(line, std::nullopt, frame, error), name + ": must reject");
+        check(errorCode(error) == expected, name + ": got " + errorCode(error) + ", expected " + expected);
+        ReceivedFrame received;
+        const bool local = decodeReceived(line, std::nullopt, received, error) &&
+                           std::holds_alternative<InvalidConnectionData>(received);
+        check(local == optionalBoolField(entry, "local", false), name + ": invalid local classification");
+    }
+
+    const auto auth = loadFixture("b02_auth_vectors.json");
+    const auto& vector = arrayField(auth, "handshakeVectors").array.front();
+    std::vector<std::uint8_t> token;
+    check(decodeHexLower(stringField(vector, "tokenHex"), token), "bad fixture token");
+    for (const auto& entry : arrayField(fixture, "handshake").array) {
+        const auto name = stringField(entry, "name");
+        auto negotiation = stringField(entry, "role") == "server" ? Negotiation::server()
+                                                                : Negotiation::v2Plugin();
+        std::optional<Negotiated> negotiated;
+        ProtocolError error{};
+        bool ok = false;
+        for (const auto& frameName : arrayField(entry, "frames").array) {
+            ok = negotiation.observeLine(frames.at(frameName.text), token, negotiated, error);
+            if (!ok) {
+                break;
+            }
+        }
+        if (const auto invalidLast = optionalStringField(entry, "invalidLast")) {
+            check(ok, name + ": premature failure");
+            const auto& invalid = arrayField(fixture, "invalid").array;
+            const auto target = std::find_if(invalid.begin(), invalid.end(), [&](const auto& item) {
+                return stringField(item, "name") == *invalidLast;
+            });
+            check(target != invalid.end(), name + ": missing invalid fixture");
+            ok = negotiation.observeLine(stringField(*target, "line"), token, negotiated, error);
+        }
+        if (const auto expected = optionalStringField(entry, "error")) {
+            check(!ok && errorCode(error) == *expected, name + ": expected handshake rejection");
+            for (const auto* retry : {"hello_v1", "hello_v2"}) {
+                check(!negotiation.observeLine(frames.at(retry), token, negotiated, error),
+                      name + ": failed handshake accepted a retry");
+            }
+        } else {
+            check(ok && negotiated, name + ": expected negotiated session");
+            check(static_cast<std::uint64_t>(negotiated->protocolVersion) ==
+                      optionalU64Field(entry, "version").value(),
+                  name + ": wrong protocol version");
+            check(negotiated->pluginVersion == stringField(entry, "pluginVersion") &&
+                      negotiated->bridgeSessionId == "synthetic",
+                  name + ": wrong negotiated metadata");
+        }
+    }
+    BridgeFrame frame;
+    ProtocolError error{};
+    check(!decodeBridgeFrame(frames.at("hello_v1"), Version::V2, frame, error) &&
+              error == ProtocolError::UnsupportedVersion,
+          "wrong fixed version was accepted");
+}
+
+void testV2ReassemblyAndConnectionIdentity() {
+    const auto fixture = loadFixture("v2_protocol.json");
+    const auto frames = v2Frames(fixture);
+    for (const auto& entry : arrayField(fixture, "reassembly").array) {
+        const auto name = stringField(entry, "name");
+        ChunkAssembler assembler;
+        std::vector<std::string> completed;
+        ProtocolError error{};
+        bool ok = true;
+        for (const auto& frameName : arrayField(entry, "frames").array) {
+            const auto frame = v2Connection(frames.at(frameName.text));
+            if (std::holds_alternative<ConnectionRemoved>(frame.data)) {
+                assembler.discardConnection(frame.header.bridgeSessionId, frame.header.connectionId);
+                continue;
+            }
+            std::optional<SnapshotPayload> snapshot;
+            ok = assembler.push(frame, snapshot, error);
+            if (!ok) {
+                break;
+            }
+            if (snapshot) {
+                check(snapshot->members.size() == 1U && snapshot->members.front().clientId == 7U,
+                      name + ": missing synthetic client");
+                completed.push_back(std::to_string(snapshot->connectionId));
+            }
+        }
+        if (ok) {
+            ok = assembler.finish(error);
+        }
+        const auto& expected = arrayField(entry, "complete").array;
+        check(completed.size() == expected.size(), name + ": wrong completed count");
+        for (std::size_t index = 0; index < expected.size(); ++index) {
+            check(completed[index] == expected[index].text, name + ": wrong snapshot connection");
+        }
+        if (const auto expectedError = optionalStringField(entry, "error")) {
+            check(!ok && errorCode(error) == *expectedError, name + ": wrong reassembly error");
+        } else {
+            check(ok, name + ": failed to assemble");
+        }
+    }
+
+    const auto& names = arrayField(fixture, "sameClientDeltas").array;
+    const auto a = v2Connection(frames.at(names.at(0).text));
+    const auto b = v2Connection(frames.at(names.at(1).text));
+    check(std::get<DeltaPayload>(a.data).clientId == std::get<DeltaPayload>(b.data).clientId &&
+              a.header.connectionId != b.header.connectionId, "client identity must be connection scoped");
+}
+
+void testV2WireBudget(const JsonValue& fixture) {
+    const auto frames = v2Frames(fixture);
+    const auto& stream = *fixture.find("stream");
+    const auto lineTemplate = stringField(stream, "template");
+    const auto escaped = stringField(stream, "escapedUnit");
+    const auto prefix = stringField(stream, "utf8Prefix");
+    const auto filler = stringField(stream, "filler");
+    for (const auto& value : arrayField(stream, "jsonBytes").array) {
+        std::uint64_t size = 0;
+        check(parseU64Number(value.text, size), "invalid frame size fixture");
+        const auto room = static_cast<std::size_t>(size) - lineTemplate.size() - prefix.size();
+        const auto start = lineTemplate.size() - 2U;
+        auto line = lineTemplate.substr(0, start) + prefix;
+        for (std::size_t index = 0; index < room / escaped.size(); ++index) {
+            line += escaped;
+        }
+        check(filler.size() == 1U, "invalid filler");
+        line += std::string(room % escaped.size(), filler.front());
+        line += lineTemplate.substr(start);
+        check(line.size() == size, "incorrect boundary fixture size");
+        const auto split = start + 1U;
+        FrameDecoder decoder;
+        std::vector<ReceivedFrame> decoded;
+        ProtocolError error{};
+        const auto* bytes = reinterpret_cast<const std::uint8_t*>(line.data());
+        check(decoder.feedReceived(bytes, split, Version::V2, decoded, error) && decoded.empty(),
+              "split UTF-8 accepted prematurely");
+        if (size == kMaxFrameBytes) {
+            const auto rest = line.substr(split) + '\n' + frames.at(stringField(stream, "sticky")) + '\n';
+            check(decoder.feedReceived(reinterpret_cast<const std::uint8_t*>(rest.data()),
+                                       rest.size(), Version::V2, decoded, error),
+                  "exact boundary or sticky frame rejected");
+            check(decoded.size() == 2U && decoder.pendingBytes() == 0U, "expected two complete frames");
+            auto frame = std::get<BridgeFrame>(std::move(decoded.front()));
+            std::string encoded;
+            check(encodeBridgeLine(frame, encoded, error) && encoded.size() == kMaxWireBytes,
+                  "expected exact 65,537-byte wire line");
+            auto& chunk = std::get<ChunkData>(std::get<ConnectionFrame>(std::get<V2Message>(frame)).data);
+            chunk.data += stringField(stream, "dataUnit");
+            check(!encodeBridgeFrame(frame, encoded, error) && error == ProtocolError::FrameTooLarge,
+                  "encoding oversized escaped chunk succeeded");
+            check(decoder.finish(error), "complete stream did not finish cleanly");
+        } else {
+            check(!decoder.feedReceived(bytes + split, line.size() - split, Version::V2, decoded, error) &&
+                      error == ProtocolError::FrameTooLarge, "oversized line accepted without LF");
+            check(!decoder.finish(error) && error == ProtocolError::DecoderFailed,
+                  "decoder accepted data after failing");
+        }
+    }
+}
+
+void testV2SnapshotBudget(const JsonValue& fixture) {
+    const auto& budget = *fixture.find("snapshotBudget");
+    const auto payloadTemplate = stringField(budget, "payload");
+    const auto insertion = payloadTemplate.find(stringField(budget, "insertBefore"));
+    const auto count = static_cast<std::uint32_t>(optionalU64Field(budget, "chunkCount").value());
+    for (const auto& value : arrayField(budget, "bytes").array) {
+        std::uint64_t size = 0;
+        check(parseU64Number(value.text, size), "invalid snapshot size fixture");
+        auto payload = payloadTemplate;
+        payload.insert(insertion, static_cast<std::size_t>(size) - payload.size(), 'z');
+        ChunkAssembler assembler;
+        std::size_t start = 0;
+        ProtocolError error{};
+        for (std::uint32_t index = 0; index < count; ++index) {
+            auto end = static_cast<std::size_t>((index + 1U) * size / count);
+            while (end < payload.size() && (static_cast<unsigned char>(payload[end]) & 0xC0U) == 0x80U) {
+                ++end;
+            }
+            const BridgeFrame frame = V2Message{ConnectionFrame{
+                {"synthetic", 2, 1, 1, index + 1U, std::nullopt},
+                ChunkData{index, count, payload.substr(start, end - start)},
+            }};
+            start = end;
+            std::string line;
+            check(encodeBridgeFrame(frame, line, error), "failed to encode budget test chunk");
+            std::optional<SnapshotPayload> snapshot;
+            const bool ok = assembler.push(v2Connection(line), snapshot, error);
+            if (index + 1U < count) {
+                check(ok && !snapshot, "snapshot rejected or completed early");
+            } else if (size == kMaxSnapshotBytes) {
+                check(ok && snapshot && encodeSnapshotPayload(*snapshot) == payload,
+                      "exact snapshot boundary was not reconstructed");
+            } else {
+                check(!ok && error == ProtocolError::SnapshotTooLarge,
+                      "oversized snapshot was not rejected");
+            }
+        }
+        check(assembler.finish(error), "reassembly must clear completed or failed snapshot");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -335,6 +573,11 @@ int main() {
         testStreamFixture();
         testSnapshotFixture();
         testAuthFixture();
+        testV2FramesAndNegotiation();
+        testV2ReassemblyAndConnectionIdentity();
+        const auto v2Fixture = loadFixture("v2_protocol.json");
+        testV2WireBudget(v2Fixture);
+        testV2SnapshotBudget(v2Fixture);
         std::printf("All bridge protocol fixture tests passed.\n");
         return 0;
     } catch (const std::exception& error) {

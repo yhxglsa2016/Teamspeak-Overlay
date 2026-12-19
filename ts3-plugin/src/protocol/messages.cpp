@@ -1,5 +1,10 @@
 #include "messages.h"
 
+#include "sha256.h"
+
+#include <algorithm>
+#include <array>
+
 #include "json.h"
 
 #include <limits>
@@ -781,6 +786,10 @@ const char* errorCode(ProtocolError error) {
             return "unsupported_version";
         case ProtocolError::UnknownType:
             return "unknown_type";
+        case ProtocolError::UnsupportedCapabilities:
+            return "unsupported_capabilities";
+        case ProtocolError::InvalidHandshake:
+            return "invalid_handshake";
         case ProtocolError::ChunkMetadataMismatch:
             return "chunk_metadata_mismatch";
         case ProtocolError::ChunkOutOfOrder:
@@ -834,14 +843,14 @@ std::string encodeSnapshotPayload(const SnapshotPayload& payload) {
     return out;
 }
 
-std::string encodeMessage(const Message& message) {
+static std::string encodeMessageVersion(const Message& message, std::uint64_t version) {
     std::string out;
     std::visit(
-        [&out](const auto& msg) {
+        [&out, version](const auto& msg) {
             using T = std::decay_t<decltype(msg)>;
             if constexpr (std::is_same_v<T, Hello>) {
                 out += "{\"v\":";
-                appendU64(out, kProtocolVersion);
+                appendU64(out, version);
                 out += ",\"type\":\"hello\",\"pluginVersion\":";
                 appendJsonString(out, msg.pluginVersion);
                 out += ",\"ts3ApiVersion\":";
@@ -853,7 +862,7 @@ std::string encodeMessage(const Message& message) {
                 out += "}";
             } else if constexpr (std::is_same_v<T, Challenge>) {
                 out += "{\"v\":";
-                appendU64(out, kProtocolVersion);
+                appendU64(out, version);
                 out += ",\"type\":\"challenge\",\"serverNonce\":";
                 appendJsonString(out, msg.serverNonce);
                 out += ",\"serverProof\":";
@@ -861,19 +870,19 @@ std::string encodeMessage(const Message& message) {
                 out += "}";
             } else if constexpr (std::is_same_v<T, Auth>) {
                 out += "{\"v\":";
-                appendU64(out, kProtocolVersion);
+                appendU64(out, version);
                 out += ",\"type\":\"auth\",\"clientProof\":";
                 appendJsonString(out, msg.clientProof);
                 out += "}";
             } else if constexpr (std::is_same_v<T, AuthOk>) {
                 out += "{\"v\":";
-                appendU64(out, kProtocolVersion);
+                appendU64(out, version);
                 out += ",\"type\":\"auth_ok\",\"bridgeSessionId\":";
                 appendJsonString(out, msg.bridgeSessionId);
                 out += "}";
             } else if constexpr (std::is_same_v<T, AuthErr>) {
                 out += "{\"v\":";
-                appendU64(out, kProtocolVersion);
+                appendU64(out, version);
                 out += ",\"type\":\"auth_err\",\"code\":\"";
                 out += authErrorCodeText(msg.code);
                 out += "\"";
@@ -884,13 +893,13 @@ std::string encodeMessage(const Message& message) {
                 out += "}";
             } else if constexpr (std::is_same_v<T, Ping>) {
                 out += "{\"v\":";
-                appendU64(out, kProtocolVersion);
+                appendU64(out, version);
                 out += ",\"type\":\"ping\",\"tsMs\":";
                 appendU64(out, msg.tsMs);
                 out += "}";
             } else if constexpr (std::is_same_v<T, Pong>) {
                 out += "{\"v\":";
-                appendU64(out, kProtocolVersion);
+                appendU64(out, version);
                 out += ",\"type\":\"pong\",\"tsMs\":";
                 appendU64(out, msg.tsMs);
                 out += "}";
@@ -915,7 +924,7 @@ std::string encodeMessage(const Message& message) {
                 out += "}";
             } else if constexpr (std::is_same_v<T, ResyncReq>) {
                 out += "{\"v\":";
-                appendU64(out, kProtocolVersion);
+                appendU64(out, version);
                 out += ",\"type\":\"resync_req\",\"bridgeSessionId\":";
                 appendJsonString(out, msg.bridgeSessionId);
                 out += ",\"reason\":\"";
@@ -927,13 +936,20 @@ std::string encodeMessage(const Message& message) {
     return out;
 }
 
-bool decodeMessage(const std::string& line, Message& out, ProtocolError& error) {
+std::string encodeMessage(const Message& message) {
+    return encodeMessageVersion(message, kProtocolVersion);
+}
+
+static bool decodeObject(const std::string& line, JsonValue& root, ProtocolError& error) {
+    if (line.size() > kMaxFrameBytes) {
+        error = ProtocolError::FrameTooLarge;
+        return false;
+    }
     error = ProtocolError::InvalidField;
     if (!isValidUtf8(line)) {
         error = ProtocolError::InvalidUtf8;
         return false;
     }
-    JsonValue root;
     if (!parseJson(line, root)) {
         error = ProtocolError::MalformedJson;
         return false;
@@ -943,19 +959,24 @@ bool decodeMessage(const std::string& line, Message& out, ProtocolError& error) 
         return false;
     }
 
-    std::uint64_t version = 0;
-    if (!readU64(root, "v", version, error)) {
-        return false;
-    }
-    if (version != kProtocolVersion) {
-        error = ProtocolError::UnsupportedVersion;
-        return false;
-    }
-    std::string kind;
-    if (!readString(root, "type", kind, error)) {
-        return false;
-    }
+    return true;
+}
 
+static bool decodeChunkFields(const JsonValue& root, std::uint32_t& index,
+                              std::uint32_t& count, std::string& data, ProtocolError& error) {
+    if (!readU32(root, "chunkIndex", index, error) ||
+        !readU32(root, "totalChunks", count, error)) {
+        return false;
+    }
+    if (count == 0U || count > kMaxSnapshotChunks || index >= count) {
+        error = ProtocolError::InvalidField;
+        return false;
+    }
+    return readString(root, "data", data, error);
+}
+
+static bool decodeMessageObject(const JsonValue& root, const std::string& kind,
+                                Message& out, ProtocolError& error) {
     if (kind == "hello") {
         Hello hello;
         if (!readString(root, "pluginVersion", hello.pluginVersion, error)) {
@@ -1067,16 +1088,7 @@ bool decodeMessage(const std::string& line, Message& out, ProtocolError& error) 
     if (kind == "snapshot_chunk") {
         SnapshotChunk chunk;
         if (!decodeHeader(root, chunk.header, error) ||
-            !readU32(root, "chunkIndex", chunk.chunkIndex, error) ||
-            !readU32(root, "totalChunks", chunk.totalChunks, error)) {
-            return false;
-        }
-        if (chunk.totalChunks == 0U || chunk.totalChunks > kMaxSnapshotChunks ||
-            chunk.chunkIndex >= chunk.totalChunks) {
-            error = ProtocolError::InvalidField;
-            return false;
-        }
-        if (!readString(root, "data", chunk.data, error)) {
+            !decodeChunkFields(root, chunk.chunkIndex, chunk.totalChunks, chunk.data, error)) {
             return false;
         }
         out = std::move(chunk);
@@ -1121,6 +1133,20 @@ bool decodeMessage(const std::string& line, Message& out, ProtocolError& error) 
     return false;
 }
 
+bool decodeMessage(const std::string& line, Message& out, ProtocolError& error) {
+    JsonValue root;
+    std::uint64_t version = 0;
+    if (!decodeObject(line, root, error) || !readU64(root, "v", version, error)) {
+        return false;
+    }
+    if (version != kProtocolVersion) {
+        error = ProtocolError::UnsupportedVersion;
+        return false;
+    }
+    std::string kind;
+    return readString(root, "type", kind, error) && decodeMessageObject(root, kind, out, error);
+}
+
 bool parseSnapshotPayloadText(const std::string& text, SnapshotPayload& out) {
     if (!isValidUtf8(text)) {
         return false;
@@ -1136,6 +1162,631 @@ bool parseSnapshotPayloadText(const std::string& text, SnapshotPayload& out) {
     }
     out = std::move(parsed);
     return true;
+}
+
+
+namespace {
+
+constexpr std::array kCapabilities{"connection_batch", "multi_connection", "scoped_resync"};
+constexpr char kCapabilitiesField[] =
+    R"json(,"capabilities":["connection_batch","multi_connection","scoped_resync"])json";
+
+constexpr std::array kConnectionKinds{
+    std::pair{ConnectionKind::Snapshot, "snapshot"},
+    std::pair{ConnectionKind::SnapshotChunk, "snapshot_chunk"},
+    std::pair{ConnectionKind::Delta, "delta"},
+    std::pair{ConnectionKind::Removed, "connection_removed"},
+    std::pair{ConnectionKind::Invalidated, "connection_invalidated"},
+    std::pair{ConnectionKind::Mic, "connection_mic"},
+    std::pair{ConnectionKind::Focus, "connection_focus"},
+};
+constexpr std::array kInvalidationReasons{
+    std::pair{InvalidationReason::Syncing, "syncing"},
+    std::pair{InvalidationReason::CaptureFailed, "capture_failed"},
+    std::pair{InvalidationReason::ResourceLimit, "resource_limit"},
+};
+constexpr std::array kMicEvidence{
+    std::pair{MicEvidence::High, "high"},
+    std::pair{MicEvidence::Medium, "medium"},
+    std::pair{MicEvidence::None, "none"},
+};
+constexpr std::array kScopedReasons{
+    std::pair{ScopedReason::ServerRequest, "server_request"},
+    std::pair{ScopedReason::InvalidSnapshot, "invalid_snapshot"},
+    std::pair{ScopedReason::ChunkTimeout, "chunk_timeout"},
+    std::pair{ScopedReason::BaseMismatch, "base_mismatch"},
+};
+
+template <typename Enum, std::size_t N>
+bool readEnum(const JsonValue& object, const char* field,
+              const std::array<std::pair<Enum, const char*>, N>& names, Enum& out,
+              ProtocolError& error) {
+    std::string text;
+    if (!readString(object, field, text, error)) {
+        return false;
+    }
+    for (const auto& [value, name] : names) {
+        if (text == name) {
+            out = value;
+            return true;
+        }
+    }
+    error = ProtocolError::InvalidField;
+    return false;
+}
+
+template <typename Enum, std::size_t N>
+const char* enumText(Enum value, const std::array<std::pair<Enum, const char*>, N>& names) {
+    for (const auto& [entry, name] : names) {
+        if (value == entry) {
+            return name;
+        }
+    }
+    return "";
+}
+
+bool canonicalId(const JsonValue& value, std::uint64_t& id) {
+    return value.type == JsonType::String && !value.text.empty() && value.text.front() != '0' &&
+           decimalId(value.text, id) && id != 0U;
+}
+
+bool readId(const JsonValue& object, const char* name, std::uint64_t& id, ProtocolError& error) {
+    const JsonValue* value = object.find(name);
+    if (!value) {
+        error = ProtocolError::MissingField;
+        return false;
+    }
+    if (!canonicalId(*value, id)) {
+        error = ProtocolError::InvalidField;
+        return false;
+    }
+    return true;
+}
+
+bool readSession(const JsonValue& root, std::string& session, ProtocolError& error) {
+    if (!readString(root, "bridgeSessionId", session, error)) {
+        return false;
+    }
+    if (!validateBridgeSessionId(session)) {
+        error = ProtocolError::InvalidField;
+        return false;
+    }
+    return true;
+}
+
+bool readSeq(const JsonValue& root, std::uint64_t& seq, ProtocolError& error) {
+    if (!readU64(root, "seq", seq, error)) {
+        return false;
+    }
+    if (seq == 0U) {
+        error = ProtocolError::InvalidField;
+        return false;
+    }
+    return true;
+}
+
+bool decodeBatchHeader(const JsonValue& root, BatchHeader& out, ProtocolError& error) {
+    return readSession(root, out.bridgeSessionId, error) && readSeq(root, out.seq, error) &&
+           readId(root, "batchId", out.batchId, error);
+}
+
+bool decodeConnectionHeader(const JsonValue& root, const std::string& kind, ConnectionHeader& out,
+                            ProtocolError& error) {
+    if (!readSession(root, out.bridgeSessionId, error) ||
+        !readId(root, "connectionId", out.connectionId, error) ||
+        !readId(root, "voiceSessionId", out.voiceSessionId, error) ||
+        !readU64(root, "revision", out.revision, error) || !readSeq(root, out.seq, error)) {
+        return false;
+    }
+    if (out.revision == 0U && kind != "connection_removed") {
+        error = ProtocolError::InvalidField;
+        return false;
+    }
+    const auto* batchId = root.find("batchId");
+    if (!batchId) {
+        error = ProtocolError::MissingField;
+        return false;
+    }
+    if (batchId->type != JsonType::Null) {
+        std::uint64_t id = 0;
+        if (!canonicalId(*batchId, id) || kind == "delta") {
+            error = ProtocolError::InvalidField;
+            return false;
+        }
+        out.batchId = id;
+    }
+    return true;
+}
+
+bool decodeConnectionData(const JsonValue& root, const std::string& kind,
+                          ConnectionFrame& frame, ProtocolError& error) {
+    if (kind == "snapshot") {
+        const JsonValue* object = nullptr;
+        SnapshotPayload payload;
+        std::uint64_t connectionId = 0;
+        if (!readObject(root, "payload", object, error) ||
+            !readId(*object, "connectionId", connectionId, error) ||
+            !decodeSnapshotPayloadObject(*object, payload, error)) {
+            return false;
+        }
+        if (connectionId != frame.header.connectionId || payload.revision != frame.header.revision ||
+            payload.syncState != SyncState::Ready) {
+            error = ProtocolError::InvalidSnapshot;
+            return false;
+        }
+        frame.data = std::move(payload);
+    } else if (kind == "snapshot_chunk") {
+        ChunkData chunk;
+        if (!decodeChunkFields(root, chunk.chunkIndex, chunk.totalChunks, chunk.data, error)) {
+            return false;
+        }
+        frame.data = std::move(chunk);
+    } else if (kind == "delta") {
+        const JsonValue* object = nullptr;
+        DeltaPayload payload;
+        if (!readObject(root, "payload", object, error) || !decodeDeltaPayload(*object, payload, error)) {
+            return false;
+        }
+        frame.data = std::move(payload);
+    } else if (kind == "connection_removed") {
+        frame.data = ConnectionRemoved{};
+    } else if (kind == "connection_invalidated") {
+        ConnectionInvalidated event{};
+        if (!readEnum(root, "reason", kInvalidationReasons, event.reason, error)) {
+            return false;
+        }
+        frame.data = event;
+    } else if (kind == "connection_mic") {
+        ConnectionMic event{};
+        if (!readEnum(root, "evidence", kMicEvidence, event.evidence, error)) {
+            return false;
+        }
+        frame.data = event;
+    } else if (kind == "connection_focus") {
+        ConnectionFocus event{};
+        if (!readBool(root, "current", event.current, error)) {
+            return false;
+        }
+        frame.data = event;
+    } else {
+        error = ProtocolError::UnknownType;
+        return false;
+    }
+    return true;
+}
+
+bool readCapabilities(const JsonValue& root) {
+    const auto* list = root.find("capabilities");
+    return list && list->type == JsonType::Array && list->array.size() == kCapabilities.size() &&
+           std::equal(list->array.begin(), list->array.end(), kCapabilities.begin(),
+                      [](const JsonValue& value, const char* expected) {
+                          return value.type == JsonType::String && value.text == expected;
+                      });
+}
+
+bool decodeSyncBegin(const JsonValue& root, SyncBegin& batch, ProtocolError& error) {
+    if (!decodeBatchHeader(root, batch.header, error)) {
+        return false;
+    }
+    const auto* ids = root.find("connectionIds");
+    if (!ids) {
+        error = ProtocolError::MissingField;
+        return false;
+    }
+    if (ids->type != JsonType::Array) {
+        error = ProtocolError::InvalidField;
+        return false;
+    }
+    std::uint64_t previous = 0;
+    for (const auto& value : ids->array) {
+        std::uint64_t id = 0;
+        if (!canonicalId(value, id) || id <= previous) {
+            error = ProtocolError::InvalidField;
+            return false;
+        }
+        batch.connectionIds.push_back(id);
+        previous = id;
+    }
+    return true;
+}
+
+bool decodeScopedResync(const JsonValue& root, ScopedResync& resync, ProtocolError& error) {
+    std::string scope;
+    ScopedReason reason{};
+    if (!readSession(root, resync.bridgeSessionId, error) ||
+        !readEnum(root, "reason", kScopedReasons, reason, error) ||
+        !readString(root, "scope", scope, error)) {
+        return false;
+    }
+    if (scope == "connection") {
+        ResyncConnection connection;
+        connection.reason = reason;
+        if (!readId(root, "connectionId", connection.connectionId, error)) {
+            return false;
+        }
+        resync.scope = connection;
+    } else if (scope != "all" || root.find("connectionId") || reason != ScopedReason::ServerRequest) {
+        error = ProtocolError::InvalidField;
+        return false;
+    }
+    return true;
+}
+
+bool decodeV2(const JsonValue& root, const std::string& kind, ReceivedFrame& out, ProtocolError& error) {
+    V2Message message;
+    const auto connectionKind = std::find_if(kConnectionKinds.begin(), kConnectionKinds.end(),
+                                            [&](const auto& entry) { return kind == entry.second; });
+    if (kind == "hello" || kind == "challenge" || kind == "auth" || kind == "auth_ok") {
+        if (!readCapabilities(root)) {
+            error = ProtocolError::UnsupportedCapabilities;
+            return false;
+        }
+        Message control;
+        if (!decodeMessageObject(root, kind, control, error)) {
+            return false;
+        }
+        message = std::move(control);
+    } else if (kind == "auth_err" || kind == "ping" || kind == "pong") {
+        Message control;
+        const auto* code = root.find("code");
+        if (kind == "auth_err" && code && code->type == JsonType::String &&
+            code->text == "unsupported_capabilities") {
+            UnsupportedCapabilities rejected;
+            if (const auto* text = root.find("message")) {
+                if (text->type != JsonType::String || !validateTextLength(text->text)) {
+                    error = ProtocolError::InvalidField;
+                    return false;
+                }
+                rejected.message = text->text;
+            }
+            message = std::move(rejected);
+        } else {
+            if (!decodeMessageObject(root, kind, control, error)) {
+                return false;
+            }
+            message = std::move(control);
+        }
+    } else if (kind == "sync_begin") {
+        SyncBegin batch;
+        if (!decodeSyncBegin(root, batch, error)) {
+            return false;
+        }
+        message = std::move(batch);
+    } else if (kind == "sync_end") {
+        SyncEnd batch;
+        if (!decodeBatchHeader(root, batch.header, error)) {
+            return false;
+        }
+        message = std::move(batch);
+    } else if (kind == "resync_req") {
+        ScopedResync resync;
+        if (!decodeScopedResync(root, resync, error)) {
+            return false;
+        }
+        message = std::move(resync);
+    } else if (connectionKind != kConnectionKinds.end()) {
+        ConnectionFrame frame;
+        if (!decodeConnectionHeader(root, kind, frame.header, error)) {
+            return false;
+        }
+        if (!decodeConnectionData(root, kind, frame, error)) {
+            out = InvalidConnectionData{std::move(frame.header), connectionKind->first, error};
+            return true;
+        }
+        message = std::move(frame);
+    } else {
+        error = ProtocolError::UnknownType;
+        return false;
+    }
+    out = BridgeFrame{std::move(message)};
+    return true;
+}
+
+void appendV2Prefix(std::string& out, const char* kind, const std::string& session) {
+    out = R"({"v":2,"type":")";
+    out += kind;
+    out += R"(","bridgeSessionId":)";
+    appendJsonString(out, session);
+}
+
+void appendId(std::string& out, std::uint64_t id) {
+    out += '"';
+    appendU64(out, id);
+    out += '"';
+}
+
+void appendBatch(std::string& out, const char* kind, const BatchHeader& header) {
+    appendV2Prefix(out, kind, header.bridgeSessionId);
+    out += R"(,"seq":)";
+    appendU64(out, header.seq);
+    out += R"(,"batchId":)";
+    appendId(out, header.batchId);
+}
+
+void appendConnection(std::string& out, const char* kind, const ConnectionHeader& header) {
+    appendV2Prefix(out, kind, header.bridgeSessionId);
+    out += R"(,"connectionId":)";
+    appendId(out, header.connectionId);
+    out += R"(,"voiceSessionId":)";
+    appendId(out, header.voiceSessionId);
+    out += R"(,"revision":)";
+    appendU64(out, header.revision);
+    out += R"(,"seq":)";
+    appendU64(out, header.seq);
+    out += R"(,"batchId":)";
+    if (header.batchId) {
+        appendId(out, *header.batchId);
+    } else {
+        out += "null";
+    }
+}
+
+void encodeConnection(std::string& out, const ConnectionFrame& frame) {
+    std::visit(
+        [&](const auto& data) {
+            using T = std::decay_t<decltype(data)>;
+            if constexpr (std::is_same_v<T, SnapshotPayload>) {
+                appendConnection(out, "snapshot", frame.header);
+                out += R"(,"payload":)";
+                out += encodeSnapshotPayload(data);
+            } else if constexpr (std::is_same_v<T, ChunkData>) {
+                appendConnection(out, "snapshot_chunk", frame.header);
+                out += R"(,"chunkIndex":)";
+                appendU64(out, data.chunkIndex);
+                out += R"(,"totalChunks":)";
+                appendU64(out, data.totalChunks);
+                out += R"(,"data":)";
+                appendJsonString(out, data.data);
+            } else if constexpr (std::is_same_v<T, DeltaPayload>) {
+                appendConnection(out, "delta", frame.header);
+                out += R"(,"payload":)";
+                encodeDeltaPayloadInto(out, data);
+            } else if constexpr (std::is_same_v<T, ConnectionRemoved>) {
+                appendConnection(out, "connection_removed", frame.header);
+            } else if constexpr (std::is_same_v<T, ConnectionInvalidated>) {
+                appendConnection(out, "connection_invalidated", frame.header);
+                out += R"(,"reason":)";
+                appendJsonString(out, enumText(data.reason, kInvalidationReasons));
+            } else if constexpr (std::is_same_v<T, ConnectionMic>) {
+                appendConnection(out, "connection_mic", frame.header);
+                out += R"(,"evidence":)";
+                appendJsonString(out, enumText(data.evidence, kMicEvidence));
+            } else if constexpr (std::is_same_v<T, ConnectionFocus>) {
+                appendConnection(out, "connection_focus", frame.header);
+                out += R"(,"current":)";
+                out += data.current ? "true" : "false";
+            }
+        },
+        frame.data);
+}
+
+std::string encodeV2(const V2Message& message) {
+    return std::visit(
+        [](const auto& msg) -> std::string {
+            using T = std::decay_t<decltype(msg)>;
+            std::string out;
+            if constexpr (std::is_same_v<T, Message>) {
+                if (std::holds_alternative<Ping>(msg) || std::holds_alternative<Pong>(msg) ||
+                    std::holds_alternative<AuthErr>(msg)) {
+                    return encodeMessageVersion(msg, kProtocolVersionV2);
+                }
+                if (std::holds_alternative<Hello>(msg) || std::holds_alternative<Challenge>(msg) ||
+                    std::holds_alternative<Auth>(msg) || std::holds_alternative<AuthOk>(msg)) {
+                    out = encodeMessageVersion(msg, kProtocolVersionV2);
+                    out.pop_back();
+                    out += kCapabilitiesField;
+                } else {
+                    return {};
+                }
+            } else if constexpr (std::is_same_v<T, UnsupportedCapabilities>) {
+                out = R"({"v":2,"type":"auth_err","code":"unsupported_capabilities")";
+                if (msg.message) {
+                    out += R"(,"message":)";
+                    appendJsonString(out, *msg.message);
+                }
+            } else if constexpr (std::is_same_v<T, SyncBegin>) {
+                appendBatch(out, "sync_begin", msg.header);
+                out += R"(,"connectionIds":[)";
+                bool first = true;
+                for (auto id : msg.connectionIds) {
+                    if (!first) {
+                        out += ',';
+                    }
+                    first = false;
+                    appendId(out, id);
+                }
+                out += ']';
+            } else if constexpr (std::is_same_v<T, SyncEnd>) {
+                appendBatch(out, "sync_end", msg.header);
+            } else if constexpr (std::is_same_v<T, ConnectionFrame>) {
+                encodeConnection(out, msg);
+            } else if constexpr (std::is_same_v<T, ScopedResync>) {
+                appendV2Prefix(out, "resync_req", msg.bridgeSessionId);
+                if (const auto* connection = std::get_if<ResyncConnection>(&msg.scope)) {
+                    out += R"(,"scope":"connection","connectionId":)";
+                    appendId(out, connection->connectionId);
+                    out += R"(,"reason":)";
+                    appendJsonString(out, enumText(connection->reason, kScopedReasons));
+                } else {
+                    out += R"(,"scope":"all","reason":"server_request")";
+                }
+            }
+            out += '}';
+            return out;
+        }, message);
+}
+
+bool proofMatches(const std::string& expected, const std::string& actual) {
+    if (expected.size() != actual.size()) {
+        return false;
+    }
+    volatile unsigned int difference = 0U;
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        difference = difference | static_cast<unsigned int>(expected[index] ^ actual[index]);
+    }
+    return difference == 0U;
+}
+
+}  // namespace
+
+Version protocolVersion(const BridgeFrame& frame) {
+    return std::holds_alternative<Message>(frame) ? Version::V1 : Version::V2;
+}
+
+bool decodeReceived(const std::string& line, std::optional<Version> expected,
+                    ReceivedFrame& out, ProtocolError& error) {
+    JsonValue root;
+    std::uint64_t rawVersion = 0;
+    if (!decodeObject(line, root, error) || !readU64(root, "v", rawVersion, error)) {
+        return false;
+    }
+    if ((rawVersion != kProtocolVersion && rawVersion != kProtocolVersionV2) ||
+        (expected && rawVersion != static_cast<std::uint64_t>(*expected))) {
+        error = ProtocolError::UnsupportedVersion;
+        return false;
+    }
+    std::string kind;
+    if (!readString(root, "type", kind, error)) {
+        return false;
+    }
+    if (rawVersion == kProtocolVersionV2) {
+        return decodeV2(root, kind, out, error);
+    }
+    Message message;
+    if (!decodeMessageObject(root, kind, message, error)) {
+        return false;
+    }
+    out = BridgeFrame{std::move(message)};
+    return true;
+}
+
+bool decodeBridgeFrame(const std::string& line, std::optional<Version> expected,
+                       BridgeFrame& out, ProtocolError& error) {
+    ReceivedFrame received;
+    if (!decodeReceived(line, expected, received, error)) {
+        return false;
+    }
+    if (const auto* invalid = std::get_if<InvalidConnectionData>(&received)) {
+        error = invalid->error;
+        return false;
+    }
+    out = std::move(std::get<BridgeFrame>(received));
+    return true;
+}
+
+bool encodeBridgeFrame(const BridgeFrame& frame, std::string& line, ProtocolError& error) {
+    std::string encoded = std::holds_alternative<Message>(frame)
+                              ? encodeMessage(std::get<Message>(frame))
+                              : encodeV2(std::get<V2Message>(frame));
+    if (encoded.empty()) {
+        error = ProtocolError::UnknownType;
+        return false;
+    }
+    BridgeFrame validated;
+    if (!decodeBridgeFrame(encoded, protocolVersion(frame), validated, error)) {
+        return false;
+    }
+    line = std::move(encoded);
+    return true;
+}
+
+bool encodeBridgeLine(const BridgeFrame& frame, std::string& line, ProtocolError& error) {
+    if (!encodeBridgeFrame(frame, line, error)) {
+        return false;
+    }
+    line += '\n';
+    return true;
+}
+
+bool parseV2SnapshotPayloadText(const std::string& text, SnapshotPayload& out) {
+    if (text.size() > kMaxSnapshotBytes || !isValidUtf8(text)) {
+        return false;
+    }
+    JsonValue root;
+    std::uint64_t connectionId = 0;
+    ProtocolError error{};
+    return parseJson(text, root) && readId(root, "connectionId", connectionId, error) &&
+           decodeSnapshotPayloadObject(root, out, error);
+}
+
+Negotiation::Negotiation(std::optional<Version> version) : version_(version) {}
+
+Negotiation Negotiation::server() {
+    return Negotiation(std::nullopt);
+}
+
+Negotiation Negotiation::v2Plugin() {
+    return Negotiation(Version::V2);
+}
+
+std::optional<Version> Negotiation::version() const {
+    return version_;
+}
+
+bool Negotiation::observeLine(const std::string& line, const std::vector<std::uint8_t>& token,
+                              std::optional<Negotiated>& result, ProtocolError& error) {
+    BridgeFrame frame;
+    if (!decodeBridgeFrame(line, version_, frame, error)) {
+        result.reset();
+        step_ = Step::Failed;
+        return false;
+    }
+    return observe(frame, token, result, error);
+}
+
+bool Negotiation::observe(const BridgeFrame& frame, const std::vector<std::uint8_t>& token,
+                          std::optional<Negotiated>& result, ProtocolError& error) {
+    result.reset();
+    const Step previous = std::exchange(step_, Step::Failed);
+    const Version version = protocolVersion(frame);
+    if (version_ && version_ != version) {
+        error = ProtocolError::UnsupportedVersion;
+        return false;
+    }
+    const auto* control = std::get_if<Message>(&frame);
+    if (!control) {
+        control = std::get_if<Message>(&std::get<V2Message>(frame));
+    }
+    error = ProtocolError::InvalidHandshake;
+    if (!control || token.size() != 32U) {
+        return false;
+    }
+    switch (previous) {
+    case Step::Hello:
+        if (const auto* hello = std::get_if<Hello>(control)) {
+            hello_ = *hello;
+            version_ = version;
+            step_ = Step::Challenge;
+        }
+        break;
+    case Step::Challenge:
+        if (const auto* challenge = std::get_if<Challenge>(control)) {
+            const auto proof = serverProof(token, hello_.clientNonce, challenge->serverNonce);
+            if (proofMatches(proof, challenge->serverProof)) {
+                serverNonce_ = challenge->serverNonce;
+                step_ = Step::Auth;
+            }
+        }
+        break;
+    case Step::Auth:
+        if (const auto* auth = std::get_if<Auth>(control)) {
+            const auto proof = clientProof(token, hello_.clientNonce, serverNonce_);
+            if (proofMatches(proof, auth->clientProof)) {
+                step_ = Step::AuthOk;
+            }
+        }
+        break;
+    case Step::AuthOk:
+        if (const auto* ok = std::get_if<AuthOk>(control)) {
+            result = Negotiated{version, std::move(hello_.pluginVersion), ok->bridgeSessionId};
+            step_ = Step::Established;
+        }
+        break;
+    case Step::Established:
+    case Step::Failed:
+        break;
+    }
+    return step_ != Step::Failed;
 }
 
 }  // namespace ts_overlay::protocol

@@ -73,7 +73,7 @@ impl<'de> Visitor<'de> for UniqueJsonVisitor {
     }
 }
 
-fn write_json_string(out: &mut String, value: &str) {
+pub(super) fn write_json_string(out: &mut String, value: &str) {
     out.push('"');
     for ch in value.chars() {
         match ch {
@@ -237,7 +237,7 @@ pub fn encode_snapshot_payload(payload: &SnapshotPayload) -> String {
     out
 }
 
-fn encode_delta_payload(payload: &DeltaPayload) -> String {
+pub(super) fn encode_delta_payload(payload: &DeltaPayload) -> String {
     let mut out = String::new();
     let _ = write!(
         out,
@@ -263,12 +263,16 @@ fn encode_delta_payload(payload: &DeltaPayload) -> String {
 }
 
 pub fn encode_message(message: &Message) -> String {
+    encode_message_version(message, PROTOCOL_VERSION)
+}
+
+pub(super) fn encode_message_version(message: &Message, version: u64) -> String {
     let mut out = String::new();
     match message {
         Message::Hello(hello) => {
             let _ = write!(
                 out,
-                "{{\"v\":{PROTOCOL_VERSION},\"type\":\"hello\",\"pluginVersion\":"
+                "{{\"v\":{version},\"type\":\"hello\",\"pluginVersion\":"
             );
             write_json_string(&mut out, &hello.plugin_version);
             let _ = write!(
@@ -282,7 +286,7 @@ pub fn encode_message(message: &Message) -> String {
         Message::Challenge(challenge) => {
             let _ = write!(
                 out,
-                "{{\"v\":{PROTOCOL_VERSION},\"type\":\"challenge\",\"serverNonce\":"
+                "{{\"v\":{version},\"type\":\"challenge\",\"serverNonce\":"
             );
             write_json_string(&mut out, &challenge.server_nonce);
             out.push_str(",\"serverProof\":");
@@ -290,17 +294,14 @@ pub fn encode_message(message: &Message) -> String {
             out.push('}');
         }
         Message::Auth(auth) => {
-            let _ = write!(
-                out,
-                "{{\"v\":{PROTOCOL_VERSION},\"type\":\"auth\",\"clientProof\":"
-            );
+            let _ = write!(out, "{{\"v\":{version},\"type\":\"auth\",\"clientProof\":");
             write_json_string(&mut out, &auth.client_proof);
             out.push('}');
         }
         Message::AuthOk(auth_ok) => {
             let _ = write!(
                 out,
-                "{{\"v\":{PROTOCOL_VERSION},\"type\":\"auth_ok\",\"bridgeSessionId\":"
+                "{{\"v\":{version},\"type\":\"auth_ok\",\"bridgeSessionId\":"
             );
             write_json_string(&mut out, &auth_ok.bridge_session_id);
             out.push('}');
@@ -308,7 +309,7 @@ pub fn encode_message(message: &Message) -> String {
         Message::AuthErr(auth_err) => {
             let _ = write!(
                 out,
-                "{{\"v\":{PROTOCOL_VERSION},\"type\":\"auth_err\",\"code\":\"{}\"",
+                "{{\"v\":{version},\"type\":\"auth_err\",\"code\":\"{}\"",
                 auth_err.code.as_str()
             );
             if let Some(message) = &auth_err.message {
@@ -320,14 +321,14 @@ pub fn encode_message(message: &Message) -> String {
         Message::Ping(ping) => {
             let _ = write!(
                 out,
-                "{{\"v\":{PROTOCOL_VERSION},\"type\":\"ping\",\"tsMs\":{}}}",
+                "{{\"v\":{version},\"type\":\"ping\",\"tsMs\":{}}}",
                 ping.ts_ms
             );
         }
         Message::Pong(pong) => {
             let _ = write!(
                 out,
-                "{{\"v\":{PROTOCOL_VERSION},\"type\":\"pong\",\"tsMs\":{}}}",
+                "{{\"v\":{version},\"type\":\"pong\",\"tsMs\":{}}}",
                 pong.ts_ms
             );
         }
@@ -356,7 +357,7 @@ pub fn encode_message(message: &Message) -> String {
         Message::ResyncReq(resync) => {
             let _ = write!(
                 out,
-                "{{\"v\":{PROTOCOL_VERSION},\"type\":\"resync_req\",\"bridgeSessionId\":"
+                "{{\"v\":{version},\"type\":\"resync_req\",\"bridgeSessionId\":"
             );
             write_json_string(&mut out, &resync.bridge_session_id);
             let _ = write!(out, ",\"reason\":\"{}\"}}", resync.reason.as_str());
@@ -365,14 +366,14 @@ pub fn encode_message(message: &Message) -> String {
     out
 }
 
-fn field<'a>(
+pub(super) fn field<'a>(
     object: &'a Map<String, Value>,
     name: &'static str,
 ) -> Result<&'a Value, ProtocolError> {
     object.get(name).ok_or(ProtocolError::MissingField(name))
 }
 
-fn string_field<'a>(
+pub(super) fn string_field<'a>(
     object: &'a Map<String, Value>,
     name: &'static str,
 ) -> Result<&'a str, ProtocolError> {
@@ -381,31 +382,31 @@ fn string_field<'a>(
         .ok_or(ProtocolError::InvalidField(name))
 }
 
-fn u64_field(object: &Map<String, Value>, name: &'static str) -> Result<u64, ProtocolError> {
+pub(super) fn u64_field(
+    object: &Map<String, Value>,
+    name: &'static str,
+) -> Result<u64, ProtocolError> {
     field(object, name)?
         .as_u64()
         .ok_or(ProtocolError::InvalidField(name))
 }
 
-fn u32_field(object: &Map<String, Value>, name: &'static str) -> Result<u32, ProtocolError> {
+pub(super) fn u32_field(
+    object: &Map<String, Value>,
+    name: &'static str,
+) -> Result<u32, ProtocolError> {
     let value = field(object, name)?
         .as_u64()
         .ok_or(ProtocolError::InvalidField(name))?;
     u32::try_from(value).map_err(|_| ProtocolError::InvalidField(name))
 }
 
-fn bool_field(object: &Map<String, Value>, name: &'static str) -> Result<bool, ProtocolError> {
+pub(super) fn bool_field(
+    object: &Map<String, Value>,
+    name: &'static str,
+) -> Result<bool, ProtocolError> {
     field(object, name)?
         .as_bool()
-        .ok_or(ProtocolError::InvalidField(name))
-}
-
-fn object_field<'a>(
-    object: &'a Map<String, Value>,
-    name: &'static str,
-) -> Result<&'a Map<String, Value>, ProtocolError> {
-    field(object, name)?
-        .as_object()
         .ok_or(ProtocolError::InvalidField(name))
 }
 
@@ -465,7 +466,7 @@ fn optional_string(
     }
 }
 
-fn decimal_id(value: &str, name: &'static str) -> Result<u64, ProtocolError> {
+pub(super) fn decimal_id(value: &str, name: &'static str) -> Result<u64, ProtocolError> {
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(ProtocolError::InvalidField(name));
     }
@@ -553,7 +554,9 @@ fn decode_snapshot_member(value: &Value) -> Result<SnapshotMember, ProtocolError
     })
 }
 
-fn decode_snapshot_payload_value(value: &Value) -> Result<SnapshotPayload, ProtocolError> {
+pub(super) fn decode_snapshot_payload_value(
+    value: &Value,
+) -> Result<SnapshotPayload, ProtocolError> {
     let object = value
         .as_object()
         .ok_or(ProtocolError::InvalidField("payload"))?;
@@ -582,9 +585,14 @@ fn decode_snapshot_payload_value(value: &Value) -> Result<SnapshotPayload, Proto
 }
 
 pub(crate) fn parse_snapshot_payload(text: &str) -> Result<SnapshotPayload, ProtocolError> {
+    decode_snapshot_payload_value(&decode_snapshot_json(text)?)
+        .map_err(|_| ProtocolError::InvalidSnapshot)
+}
+
+pub(super) fn decode_snapshot_json(text: &str) -> Result<Value, ProtocolError> {
     let UniqueJson(value) =
         serde_json::from_str(text).map_err(|_| ProtocolError::InvalidSnapshot)?;
-    decode_snapshot_payload_value(&value).map_err(|_| ProtocolError::InvalidSnapshot)
+    Ok(value)
 }
 
 fn decode_member_patch(object: &Map<String, Value>) -> Result<MemberPatch, ProtocolError> {
@@ -634,7 +642,7 @@ fn decode_member_patch(object: &Map<String, Value>) -> Result<MemberPatch, Proto
     Ok(patch)
 }
 
-fn decode_delta_payload(value: &Value) -> Result<DeltaPayload, ProtocolError> {
+pub(super) fn decode_delta_payload(value: &Value) -> Result<DeltaPayload, ProtocolError> {
     let object = value
         .as_object()
         .ok_or(ProtocolError::InvalidField("payload"))?;
@@ -689,23 +697,39 @@ fn decode_delta_payload(value: &Value) -> Result<DeltaPayload, ProtocolError> {
     })
 }
 
-fn decode_optional_bridge_session_id(object: &Map<String, Value>) -> Result<String, ProtocolError> {
+pub(super) fn decode_bridge_session_id(
+    object: &Map<String, Value>,
+) -> Result<String, ProtocolError> {
     let bridge_session_id = string_field(object, "bridgeSessionId")?.to_owned();
     validate_bridge_session_id(&bridge_session_id)?;
     Ok(bridge_session_id)
 }
 
 pub fn decode_frame_str(line: &str) -> Result<Message, ProtocolError> {
-    let UniqueJson(value) = serde_json::from_str(line).map_err(|_| ProtocolError::MalformedJson)?;
-    let object = value.as_object().ok_or(ProtocolError::NotObject)?;
-
-    let version = field(object, "v")?;
-    let version = version.as_u64().ok_or(ProtocolError::InvalidField("v"))?;
+    let object = decode_object(line)?;
+    let version = u64_field(&object, "v")?;
     if version != PROTOCOL_VERSION {
         return Err(ProtocolError::UnsupportedVersion);
     }
-    let kind = string_field(object, "type")?;
+    let kind = string_field(&object, "type")?;
+    decode_message_object(&object, kind)
+}
 
+pub(super) fn decode_object(line: &str) -> Result<Map<String, Value>, ProtocolError> {
+    if line.len() > MAX_FRAME_BYTES {
+        return Err(ProtocolError::FrameTooLarge);
+    }
+    let UniqueJson(value) = serde_json::from_str(line).map_err(|_| ProtocolError::MalformedJson)?;
+    match value {
+        Value::Object(object) => Ok(object),
+        _ => Err(ProtocolError::NotObject),
+    }
+}
+
+pub(super) fn decode_message_object(
+    object: &Map<String, Value>,
+    kind: &str,
+) -> Result<Message, ProtocolError> {
     match kind {
         "hello" => {
             let plugin_version = string_field(object, "pluginVersion")?.to_owned();
@@ -737,7 +761,7 @@ pub fn decode_frame_str(line: &str) -> Result<Message, ProtocolError> {
             Ok(Message::Auth(Auth { client_proof }))
         }
         "auth_ok" => {
-            let bridge_session_id = decode_optional_bridge_session_id(object)?;
+            let bridge_session_id = decode_bridge_session_id(object)?;
             Ok(Message::AuthOk(AuthOk { bridge_session_id }))
         }
         "auth_err" => {
@@ -763,21 +787,12 @@ pub fn decode_frame_str(line: &str) -> Result<Message, ProtocolError> {
         })),
         "snapshot" => {
             let header = decode_header(object)?;
-            let payload_object = object_field(object, "payload")?;
-            let payload = decode_snapshot_payload_value(&Value::Object(payload_object.clone()))?;
+            let payload = decode_snapshot_payload_value(field(object, "payload")?)?;
             Ok(Message::Snapshot(SnapshotFrame { header, payload }))
         }
         "snapshot_chunk" => {
             let header = decode_header(object)?;
-            let chunk_index = u32_field(object, "chunkIndex")?;
-            let total_chunks = u32_field(object, "totalChunks")?;
-            if total_chunks == 0 || total_chunks > MAX_SNAPSHOT_CHUNKS {
-                return Err(ProtocolError::InvalidField("totalChunks"));
-            }
-            if chunk_index >= total_chunks {
-                return Err(ProtocolError::InvalidField("chunkIndex"));
-            }
-            let data = string_field(object, "data")?.to_owned();
+            let (chunk_index, total_chunks, data) = decode_chunk_fields(object)?;
             Ok(Message::SnapshotChunk(SnapshotChunk {
                 header,
                 chunk_index,
@@ -792,7 +807,7 @@ pub fn decode_frame_str(line: &str) -> Result<Message, ProtocolError> {
             Ok(Message::Delta(DeltaFrame { header, payload }))
         }
         "resync_req" => {
-            let bridge_session_id = decode_optional_bridge_session_id(object)?;
+            let bridge_session_id = decode_bridge_session_id(object)?;
             let reason_raw = string_field(object, "reason")?;
             let reason =
                 ResyncReason::parse(reason_raw).ok_or(ProtocolError::InvalidField("reason"))?;
@@ -803,6 +818,21 @@ pub fn decode_frame_str(line: &str) -> Result<Message, ProtocolError> {
         }
         _ => Err(ProtocolError::UnknownType),
     }
+}
+
+pub(super) fn decode_chunk_fields(
+    object: &Map<String, Value>,
+) -> Result<(u32, u32, String), ProtocolError> {
+    let chunk_index = u32_field(object, "chunkIndex")?;
+    let total_chunks = u32_field(object, "totalChunks")?;
+    if total_chunks == 0 || total_chunks > MAX_SNAPSHOT_CHUNKS {
+        return Err(ProtocolError::InvalidField("totalChunks"));
+    }
+    if chunk_index >= total_chunks {
+        return Err(ProtocolError::InvalidField("chunkIndex"));
+    }
+    let data = string_field(object, "data")?.to_owned();
+    Ok((chunk_index, total_chunks, data))
 }
 
 pub fn decode_frame(line: &[u8]) -> Result<Message, ProtocolError> {
@@ -832,6 +862,14 @@ impl FrameDecoder {
     }
 
     pub fn feed(&mut self, chunk: &[u8]) -> Result<Vec<Message>, ProtocolError> {
+        self.feed_with(chunk, decode_frame)
+    }
+
+    pub(super) fn feed_with<T>(
+        &mut self,
+        chunk: &[u8],
+        mut decode: impl FnMut(&[u8]) -> Result<T, ProtocolError>,
+    ) -> Result<Vec<T>, ProtocolError> {
         if self.failed {
             return Err(ProtocolError::DecoderFailed);
         }
@@ -847,7 +885,7 @@ impl FrameDecoder {
                 return Err(ProtocolError::FrameTooLarge);
             }
             self.buffer.extend_from_slice(segment);
-            let decoded = decode_frame(&self.buffer);
+            let decoded = decode(&self.buffer);
             self.buffer.clear();
             match decoded {
                 Ok(message) => messages.push(message),

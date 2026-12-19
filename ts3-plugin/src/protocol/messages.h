@@ -25,6 +25,8 @@ enum class ProtocolError {
     InvalidField,
     UnsupportedVersion,
     UnknownType,
+    UnsupportedCapabilities,
+    InvalidHandshake,
     ChunkMetadataMismatch,
     ChunkOutOfOrder,
     MissingChunk,
@@ -195,5 +197,128 @@ bool decodeMessage(const std::string& line, Message& out, ProtocolError& error);
 std::string encodeMessage(const Message& message);
 std::string encodeSnapshotPayload(const SnapshotPayload& payload);
 bool parseSnapshotPayloadText(const std::string& text, SnapshotPayload& out);
+
+
+inline constexpr std::uint64_t kProtocolVersionV2 = 2;
+inline constexpr std::size_t kMaxWireBytes = kMaxFrameBytes + 1U;
+
+enum class Version : std::uint64_t { V1 = kProtocolVersion, V2 = kProtocolVersionV2 };
+enum class InvalidationReason { Syncing, CaptureFailed, ResourceLimit };
+enum class MicEvidence { High, Medium, None };
+enum class ScopedReason { ServerRequest, InvalidSnapshot, ChunkTimeout, BaseMismatch };
+
+struct BatchHeader {
+    std::string bridgeSessionId;
+    std::uint64_t seq = 0;
+    std::uint64_t batchId = 0;
+};
+
+struct SyncBegin {
+    BatchHeader header;
+    std::vector<std::uint64_t> connectionIds;
+};
+
+struct SyncEnd {
+    BatchHeader header;
+};
+
+struct ConnectionHeader {
+    std::string bridgeSessionId;
+    std::uint64_t connectionId = 0;
+    std::uint64_t voiceSessionId = 0;
+    std::uint64_t revision = 0;
+    std::uint64_t seq = 0;
+    std::optional<std::uint64_t> batchId;
+};
+
+struct ChunkData {
+    std::uint32_t chunkIndex = 0;
+    std::uint32_t totalChunks = 0;
+    std::string data;
+};
+
+struct ConnectionRemoved {};
+struct ConnectionInvalidated { InvalidationReason reason; };
+struct ConnectionMic { MicEvidence evidence; };
+struct ConnectionFocus { bool current; };
+
+using ConnectionData = std::variant<SnapshotPayload, ChunkData, DeltaPayload, ConnectionRemoved,
+                                    ConnectionInvalidated, ConnectionMic, ConnectionFocus>;
+
+struct ConnectionFrame {
+    ConnectionHeader header;
+    ConnectionData data;
+};
+
+struct ResyncAll {};
+struct ResyncConnection {
+    std::uint64_t connectionId = 0;
+    ScopedReason reason = ScopedReason::ServerRequest;
+};
+
+struct ScopedResync {
+    std::string bridgeSessionId;
+    std::variant<ResyncAll, ResyncConnection> scope;
+};
+
+struct UnsupportedCapabilities {
+    std::optional<std::string> message;
+};
+
+// The common Message alternative accepts only Hello, Challenge, Auth, AuthOk,
+// AuthErr, Ping and Pong. The mandatory capability list is implicit.
+using V2Message = std::variant<Message, UnsupportedCapabilities, SyncBegin, SyncEnd,
+                               ConnectionFrame, ScopedResync>;
+using BridgeFrame = std::variant<Message, V2Message>;
+
+enum class ConnectionKind { Snapshot, SnapshotChunk, Delta, Removed, Invalidated, Mic, Focus };
+
+struct InvalidConnectionData {
+    ConnectionHeader header;
+    ConnectionKind kind;
+    ProtocolError error;
+};
+
+using ReceivedFrame = std::variant<BridgeFrame, InvalidConnectionData>;
+
+Version protocolVersion(const BridgeFrame& frame);
+bool decodeReceived(const std::string& line, std::optional<Version> expected,
+                    ReceivedFrame& out, ProtocolError& error);
+bool decodeBridgeFrame(const std::string& line, std::optional<Version> expected,
+                       BridgeFrame& out, ProtocolError& error);
+bool encodeBridgeFrame(const BridgeFrame& frame, std::string& line, ProtocolError& error);
+bool encodeBridgeLine(const BridgeFrame& frame, std::string& line, ProtocolError& error);
+bool parseV2SnapshotPayloadText(const std::string& text, SnapshotPayload& out);
+
+struct Negotiated {
+    Version protocolVersion = Version::V1;
+    std::string pluginVersion;
+    std::string bridgeSessionId;
+};
+
+// Observe sent and received handshake frames in wire order. The token is
+// borrowed for proof checks and is never retained. Any error is terminal.
+class Negotiation {
+public:
+    static Negotiation server();
+    static Negotiation v2Plugin();
+
+    std::optional<Version> version() const;
+    bool observeLine(const std::string& line, const std::vector<std::uint8_t>& token,
+                     std::optional<Negotiated>& result, ProtocolError& error);
+    // The frame must have been successfully decoded or encoded.
+    bool observe(const BridgeFrame& frame, const std::vector<std::uint8_t>& token,
+                 std::optional<Negotiated>& result, ProtocolError& error);
+
+private:
+    enum class Step { Hello, Challenge, Auth, AuthOk, Established, Failed };
+
+    explicit Negotiation(std::optional<Version> version);
+
+    std::optional<Version> version_;
+    Step step_ = Step::Hello;
+    Hello hello_;
+    std::string serverNonce_;
+};
 
 }  // namespace ts_overlay::protocol

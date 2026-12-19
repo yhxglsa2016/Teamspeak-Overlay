@@ -1,0 +1,582 @@
+{
+  "frames": [
+    {
+      "name": "hello_v1",
+      "line": "{\"v\":1,\"type\":\"hello\",\"pluginVersion\":\"1.0.0\",\"ts3ApiVersion\":26,\"clientNonce\":\"00112233445566778899aabbccddeeff\",\"tsMs\":100}"
+    },
+    {
+      "name": "challenge_v1",
+      "line": "{\"v\":1,\"type\":\"challenge\",\"serverNonce\":\"ffeeddccbbaa99887766554433221100\",\"serverProof\":\"7806d77c5f09409ea050595ad72ea0b477ac936a795681ec2f58fed331e12151\"}"
+    },
+    {
+      "name": "auth_v1",
+      "line": "{\"v\":1,\"type\":\"auth\",\"clientProof\":\"7e1bbff4fe37abee9ead3544f163fb72fa714d5a4626c41cac65684c1fc1de0b\"}"
+    },
+    {
+      "name": "ok_v1",
+      "line": "{\"v\":1,\"type\":\"auth_ok\",\"bridgeSessionId\":\"synthetic\"}"
+    },
+    {
+      "name": "hello_v2",
+      "line": "{\"v\":2,\"type\":\"hello\",\"pluginVersion\":\"1.1.0\",\"ts3ApiVersion\":26,\"clientNonce\":\"00112233445566778899aabbccddeeff\",\"tsMs\":100,\"capabilities\":[\"connection_batch\",\"multi_connection\",\"scoped_resync\"]}"
+    },
+    {
+      "name": "challenge_v2",
+      "line": "{\"v\":2,\"type\":\"challenge\",\"serverNonce\":\"ffeeddccbbaa99887766554433221100\",\"serverProof\":\"7806d77c5f09409ea050595ad72ea0b477ac936a795681ec2f58fed331e12151\",\"capabilities\":[\"connection_batch\",\"multi_connection\",\"scoped_resync\"]}"
+    },
+    {
+      "name": "auth_v2",
+      "line": "{\"v\":2,\"type\":\"auth\",\"clientProof\":\"7e1bbff4fe37abee9ead3544f163fb72fa714d5a4626c41cac65684c1fc1de0b\",\"capabilities\":[\"connection_batch\",\"multi_connection\",\"scoped_resync\"]}"
+    },
+    {
+      "name": "ok_v2",
+      "line": "{\"v\":2,\"type\":\"auth_ok\",\"bridgeSessionId\":\"synthetic\",\"capabilities\":[\"connection_batch\",\"multi_connection\",\"scoped_resync\"]}"
+    },
+    {
+      "name": "bad_proof_v2",
+      "line": "{\"v\":2,\"type\":\"auth\",\"clientProof\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"capabilities\":[\"connection_batch\",\"multi_connection\",\"scoped_resync\"]}"
+    },
+    {
+      "name": "capabilities_error",
+      "line": "{\"v\":2,\"type\":\"auth_err\",\"code\":\"unsupported_capabilities\"}"
+    },
+    {
+      "name": "old_server_error",
+      "line": "{\"v\":1,\"type\":\"auth_err\",\"code\":\"unsupported_version\"}"
+    },
+    {
+      "name": "ping",
+      "line": "{\"v\":2,\"type\":\"ping\",\"tsMs\":18446744073709551615}"
+    },
+    {
+      "name": "pong",
+      "line": "{\"v\":2,\"type\":\"pong\",\"tsMs\":42}"
+    },
+    {
+      "name": "empty_begin",
+      "line": "{\"v\":2,\"type\":\"sync_begin\",\"bridgeSessionId\":\"synthetic\",\"seq\":1,\"batchId\":\"1\",\"connectionIds\":[]}"
+    },
+    {
+      "name": "empty_end",
+      "line": "{\"v\":2,\"type\":\"sync_end\",\"bridgeSessionId\":\"synthetic\",\"seq\":2,\"batchId\":\"1\"}"
+    },
+    {
+      "name": "batch_begin",
+      "line": "{\"v\":2,\"type\":\"sync_begin\",\"bridgeSessionId\":\"synthetic\",\"seq\":3,\"batchId\":\"2\",\"connectionIds\":[\"2\",\"10\"]}"
+    },
+    {
+      "name": "batch_end",
+      "line": "{\"v\":2,\"type\":\"sync_end\",\"bridgeSessionId\":\"synthetic\",\"seq\":10,\"batchId\":\"2\"}"
+    },
+    {
+      "name": "resync_all",
+      "line": "{\"v\":2,\"type\":\"resync_req\",\"bridgeSessionId\":\"synthetic\",\"scope\":\"all\",\"reason\":\"server_request\"}"
+    },
+    {
+      "name": "resync_invalid_snapshot",
+      "line": "{\"v\":2,\"type\":\"resync_req\",\"bridgeSessionId\":\"synthetic\",\"scope\":\"connection\",\"connectionId\":\"2\",\"reason\":\"invalid_snapshot\"}"
+    },
+    {
+      "name": "resync_chunk_timeout",
+      "line": "{\"v\":2,\"type\":\"resync_req\",\"bridgeSessionId\":\"synthetic\",\"scope\":\"connection\",\"connectionId\":\"2\",\"reason\":\"chunk_timeout\"}"
+    },
+    {
+      "name": "resync_base_mismatch",
+      "line": "{\"v\":2,\"type\":\"resync_req\",\"bridgeSessionId\":\"synthetic\",\"scope\":\"connection\",\"connectionId\":\"2\",\"reason\":\"base_mismatch\"}"
+    },
+    {
+      "name": "resync_server_request",
+      "line": "{\"v\":2,\"type\":\"resync_req\",\"bridgeSessionId\":\"synthetic\",\"scope\":\"connection\",\"connectionId\":\"2\",\"reason\":\"server_request\"}"
+    },
+    {
+      "name": "chunk_2_0",
+      "line": "{\"v\":2,\"type\":\"snapshot_chunk\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"2\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":4,\"batchId\":\"2\",\"chunkIndex\":0,\"totalChunks\":2,\"data\":\"{\\\"connectionId\\\":\\\"2\\\",\\\"selfClientId\\\":\\\"7\\\",\\\"syncState\\\":\\\"ready\\\",\\\"revision\\\":1,\\\"serverName\\\":\\\"合\"}"
+    },
+    {
+      "name": "chunk_2_1",
+      "line": "{\"v\":2,\"type\":\"snapshot_chunk\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"2\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":5,\"batchId\":\"2\",\"chunkIndex\":1,\"totalChunks\":2,\"data\":\"成 \\\\\\\"频道\\\\\\\"\\\\\\\\\\\",\\\"channelId\\\":\\\"12\\\",\\\"channelName\\\":null,\\\"updatedAtMs\\\":120,\\\"members\\\":[{\\\"clientId\\\":\\\"7\\\",\\\"nickname\\\":\\\"合成甲\\\",\\\"isSelf\\\":true,\\\"talkStatus\\\":\\\"silent\\\",\\\"inputMuted\\\":false,\\\"outputMuted\\\":false,\\\"inputHardwareDisabled\\\":false,\\\"away\\\":false,\\\"isRecording\\\":false,\\\"prioritySpeaker\\\":false,\\\"talkStartedAtMs\\\":null,\\\"lastTalkEndedAtMs\\\":null}]}\"}"
+    },
+    {
+      "name": "chunk_10_0",
+      "line": "{\"v\":2,\"type\":\"snapshot_chunk\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"10\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":6,\"batchId\":\"2\",\"chunkIndex\":0,\"totalChunks\":2,\"data\":\"{\\\"connectionId\\\":\\\"10\\\",\\\"selfClientId\\\":\\\"7\\\",\\\"syncState\\\":\\\"ready\\\",\\\"revision\\\":1,\\\"serverName\\\":\\\"合\"}"
+    },
+    {
+      "name": "chunk_10_1",
+      "line": "{\"v\":2,\"type\":\"snapshot_chunk\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"10\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":7,\"batchId\":\"2\",\"chunkIndex\":1,\"totalChunks\":2,\"data\":\"成 \\\\\\\"频道\\\\\\\"\\\\\\\\\\\",\\\"channelId\\\":\\\"12\\\",\\\"channelName\\\":null,\\\"updatedAtMs\\\":120,\\\"members\\\":[{\\\"clientId\\\":\\\"7\\\",\\\"nickname\\\":\\\"合成甲\\\",\\\"isSelf\\\":true,\\\"talkStatus\\\":\\\"silent\\\",\\\"inputMuted\\\":false,\\\"outputMuted\\\":false,\\\"inputHardwareDisabled\\\":false,\\\"away\\\":false,\\\"isRecording\\\":false,\\\"prioritySpeaker\\\":false,\\\"talkStartedAtMs\\\":null,\\\"lastTalkEndedAtMs\\\":null}]}\"}"
+    },
+    {
+      "name": "mic",
+      "line": "{\"v\":2,\"type\":\"connection_mic\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"10\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":8,\"batchId\":\"2\",\"evidence\":\"medium\"}"
+    },
+    {
+      "name": "focus",
+      "line": "{\"v\":2,\"type\":\"connection_focus\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"10\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":9,\"batchId\":\"2\",\"current\":true}"
+    },
+    {
+      "name": "snapshot",
+      "line": "{\"v\":2,\"type\":\"snapshot\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"2\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":11,\"batchId\":null,\"payload\":{\"connectionId\":\"2\",\"selfClientId\":\"7\",\"syncState\":\"ready\",\"revision\":1,\"serverName\":\"合成 \\\"频道\\\"\\\\\",\"channelId\":\"12\",\"channelName\":null,\"updatedAtMs\":120,\"members\":[{\"clientId\":\"7\",\"nickname\":\"合成甲\",\"isSelf\":true,\"talkStatus\":\"silent\",\"inputMuted\":false,\"outputMuted\":false,\"inputHardwareDisabled\":false,\"away\":false,\"isRecording\":false,\"prioritySpeaker\":false,\"talkStartedAtMs\":null,\"lastTalkEndedAtMs\":null}]}}"
+    },
+    {
+      "name": "talk_2",
+      "line": "{\"v\":2,\"type\":\"delta\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"2\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":12,\"batchId\":null,\"payload\":{\"kind\":\"talk\",\"clientId\":\"7\",\"timestampMs\":130,\"talkStatus\":\"whispering\"}}"
+    },
+    {
+      "name": "talk_10",
+      "line": "{\"v\":2,\"type\":\"delta\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"10\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":13,\"batchId\":null,\"payload\":{\"kind\":\"talk\",\"clientId\":\"7\",\"timestampMs\":130,\"talkStatus\":\"whispering\"}}"
+    },
+    {
+      "name": "patch",
+      "line": "{\"v\":2,\"type\":\"delta\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"10\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":14,\"batchId\":null,\"payload\":{\"kind\":\"member_update\",\"clientId\":\"7\",\"timestampMs\":131,\"properties\":{\"outputMuted\":false,\"talkStartedAtMs\":null}}}"
+    },
+    {
+      "name": "removed",
+      "line": "{\"v\":2,\"type\":\"connection_removed\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"2\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":15,\"batchId\":null}"
+    },
+    {
+      "name": "removed_uninitialized",
+      "line": "{\"v\":2,\"type\":\"connection_removed\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"14\",\"voiceSessionId\":\"1\",\"revision\":0,\"seq\":16,\"batchId\":null}"
+    },
+    {
+      "name": "invalidated",
+      "line": "{\"v\":2,\"type\":\"connection_invalidated\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"10\",\"voiceSessionId\":\"1\",\"revision\":2,\"seq\":17,\"batchId\":null,\"reason\":\"capture_failed\"}"
+    },
+    {
+      "name": "removed_in_batch",
+      "line": "{\"v\":2,\"type\":\"connection_removed\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"2\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":5,\"batchId\":\"2\"}"
+    },
+    {
+      "name": "chunk_changed_voiceSessionId",
+      "line": "{\"v\":2,\"type\":\"snapshot_chunk\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"2\",\"voiceSessionId\":\"2\",\"revision\":1,\"seq\":5,\"batchId\":\"2\",\"chunkIndex\":1,\"totalChunks\":2,\"data\":\"成 \\\\\\\"频道\\\\\\\"\\\\\\\\\\\",\\\"channelId\\\":\\\"12\\\",\\\"channelName\\\":null,\\\"updatedAtMs\\\":120,\\\"members\\\":[{\\\"clientId\\\":\\\"7\\\",\\\"nickname\\\":\\\"合成甲\\\",\\\"isSelf\\\":true,\\\"talkStatus\\\":\\\"silent\\\",\\\"inputMuted\\\":false,\\\"outputMuted\\\":false,\\\"inputHardwareDisabled\\\":false,\\\"away\\\":false,\\\"isRecording\\\":false,\\\"prioritySpeaker\\\":false,\\\"talkStartedAtMs\\\":null,\\\"lastTalkEndedAtMs\\\":null}]}\"}"
+    },
+    {
+      "name": "chunk_changed_revision",
+      "line": "{\"v\":2,\"type\":\"snapshot_chunk\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"2\",\"voiceSessionId\":\"1\",\"revision\":2,\"seq\":5,\"batchId\":\"2\",\"chunkIndex\":1,\"totalChunks\":2,\"data\":\"成 \\\\\\\"频道\\\\\\\"\\\\\\\\\\\",\\\"channelId\\\":\\\"12\\\",\\\"channelName\\\":null,\\\"updatedAtMs\\\":120,\\\"members\\\":[{\\\"clientId\\\":\\\"7\\\",\\\"nickname\\\":\\\"合成甲\\\",\\\"isSelf\\\":true,\\\"talkStatus\\\":\\\"silent\\\",\\\"inputMuted\\\":false,\\\"outputMuted\\\":false,\\\"inputHardwareDisabled\\\":false,\\\"away\\\":false,\\\"isRecording\\\":false,\\\"prioritySpeaker\\\":false,\\\"talkStartedAtMs\\\":null,\\\"lastTalkEndedAtMs\\\":null}]}\"}"
+    },
+    {
+      "name": "chunk_changed_batchId",
+      "line": "{\"v\":2,\"type\":\"snapshot_chunk\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"2\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":5,\"batchId\":\"3\",\"chunkIndex\":1,\"totalChunks\":2,\"data\":\"成 \\\\\\\"频道\\\\\\\"\\\\\\\\\\\",\\\"channelId\\\":\\\"12\\\",\\\"channelName\\\":null,\\\"updatedAtMs\\\":120,\\\"members\\\":[{\\\"clientId\\\":\\\"7\\\",\\\"nickname\\\":\\\"合成甲\\\",\\\"isSelf\\\":true,\\\"talkStatus\\\":\\\"silent\\\",\\\"inputMuted\\\":false,\\\"outputMuted\\\":false,\\\"inputHardwareDisabled\\\":false,\\\"away\\\":false,\\\"isRecording\\\":false,\\\"prioritySpeaker\\\":false,\\\"talkStartedAtMs\\\":null,\\\"lastTalkEndedAtMs\\\":null}]}\"}"
+    },
+    {
+      "name": "chunk_changed_totalChunks",
+      "line": "{\"v\":2,\"type\":\"snapshot_chunk\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"2\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":5,\"batchId\":\"2\",\"chunkIndex\":1,\"totalChunks\":3,\"data\":\"成 \\\\\\\"频道\\\\\\\"\\\\\\\\\\\",\\\"channelId\\\":\\\"12\\\",\\\"channelName\\\":null,\\\"updatedAtMs\\\":120,\\\"members\\\":[{\\\"clientId\\\":\\\"7\\\",\\\"nickname\\\":\\\"合成甲\\\",\\\"isSelf\\\":true,\\\"talkStatus\\\":\\\"silent\\\",\\\"inputMuted\\\":false,\\\"outputMuted\\\":false,\\\"inputHardwareDisabled\\\":false,\\\"away\\\":false,\\\"isRecording\\\":false,\\\"prioritySpeaker\\\":false,\\\"talkStartedAtMs\\\":null,\\\"lastTalkEndedAtMs\\\":null}]}\"}"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "hello_v2_missing_caps",
+      "line": "{\"v\":2,\"type\":\"hello\",\"pluginVersion\":\"1.1.0\",\"ts3ApiVersion\":26,\"clientNonce\":\"00112233445566778899aabbccddeeff\",\"tsMs\":100}",
+      "error": "unsupported_capabilities",
+      "local": false
+    },
+    {
+      "name": "hello_v2_reordered_caps",
+      "line": "{\"v\":2,\"type\":\"hello\",\"pluginVersion\":\"1.1.0\",\"ts3ApiVersion\":26,\"clientNonce\":\"00112233445566778899aabbccddeeff\",\"tsMs\":100,\"capabilities\":[\"scoped_resync\",\"multi_connection\",\"connection_batch\"]}",
+      "error": "unsupported_capabilities",
+      "local": false
+    },
+    {
+      "name": "challenge_v2_missing_caps",
+      "line": "{\"v\":2,\"type\":\"challenge\",\"serverNonce\":\"ffeeddccbbaa99887766554433221100\",\"serverProof\":\"7806d77c5f09409ea050595ad72ea0b477ac936a795681ec2f58fed331e12151\"}",
+      "error": "unsupported_capabilities",
+      "local": false
+    },
+    {
+      "name": "challenge_v2_reordered_caps",
+      "line": "{\"v\":2,\"type\":\"challenge\",\"serverNonce\":\"ffeeddccbbaa99887766554433221100\",\"serverProof\":\"7806d77c5f09409ea050595ad72ea0b477ac936a795681ec2f58fed331e12151\",\"capabilities\":[\"scoped_resync\",\"multi_connection\",\"connection_batch\"]}",
+      "error": "unsupported_capabilities",
+      "local": false
+    },
+    {
+      "name": "auth_v2_missing_caps",
+      "line": "{\"v\":2,\"type\":\"auth\",\"clientProof\":\"7e1bbff4fe37abee9ead3544f163fb72fa714d5a4626c41cac65684c1fc1de0b\"}",
+      "error": "unsupported_capabilities",
+      "local": false
+    },
+    {
+      "name": "auth_v2_reordered_caps",
+      "line": "{\"v\":2,\"type\":\"auth\",\"clientProof\":\"7e1bbff4fe37abee9ead3544f163fb72fa714d5a4626c41cac65684c1fc1de0b\",\"capabilities\":[\"scoped_resync\",\"multi_connection\",\"connection_batch\"]}",
+      "error": "unsupported_capabilities",
+      "local": false
+    },
+    {
+      "name": "ok_v2_missing_caps",
+      "line": "{\"v\":2,\"type\":\"auth_ok\",\"bridgeSessionId\":\"synthetic\"}",
+      "error": "unsupported_capabilities",
+      "local": false
+    },
+    {
+      "name": "ok_v2_reordered_caps",
+      "line": "{\"v\":2,\"type\":\"auth_ok\",\"bridgeSessionId\":\"synthetic\",\"capabilities\":[\"scoped_resync\",\"multi_connection\",\"connection_batch\"]}",
+      "error": "unsupported_capabilities",
+      "local": false
+    },
+    {
+      "name": "capability_duplicate",
+      "line": "{\"v\":2,\"type\":\"hello\",\"pluginVersion\":\"1.1.0\",\"ts3ApiVersion\":26,\"clientNonce\":\"00112233445566778899aabbccddeeff\",\"tsMs\":100,\"capabilities\":[\"connection_batch\",\"multi_connection\",\"multi_connection\"]}",
+      "error": "unsupported_capabilities",
+      "local": false
+    },
+    {
+      "name": "capability_unknown",
+      "line": "{\"v\":2,\"type\":\"hello\",\"pluginVersion\":\"1.1.0\",\"ts3ApiVersion\":26,\"clientNonce\":\"00112233445566778899aabbccddeeff\",\"tsMs\":100,\"capabilities\":[\"connection_batch\",\"multi_connection\",\"scoped_resync\",\"other\"]}",
+      "error": "unsupported_capabilities",
+      "local": false
+    },
+    {
+      "name": "v1_capabilities_error",
+      "line": "{\"v\":1,\"type\":\"auth_err\",\"code\":\"unsupported_capabilities\"}",
+      "error": "invalid_field",
+      "local": false
+    },
+    {
+      "name": "unknown_version",
+      "line": "{\"v\":3,\"type\":\"ping\",\"tsMs\":18446744073709551615}",
+      "error": "unsupported_version",
+      "local": false
+    },
+    {
+      "name": "unknown_type",
+      "line": "{\"v\":2,\"type\":\"future\",\"tsMs\":18446744073709551615}",
+      "error": "unknown_type",
+      "local": false
+    },
+    {
+      "name": "non_numeric_sequence_spelling",
+      "line": "{\"v\":2,\"type\":\"sync_begin\",\"bridgeSessionId\":\"synthetic\",\"seq\":1e0,\"batchId\":\"1\",\"connectionIds\":[]}",
+      "error": "invalid_field",
+      "local": false
+    },
+    {
+      "name": "negative_zero_revision",
+      "line": "{\"v\":2,\"type\":\"connection_removed\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"14\",\"voiceSessionId\":\"1\",\"revision\":-0,\"seq\":16,\"batchId\":null}",
+      "error": "invalid_field",
+      "local": false
+    },
+    {
+      "name": "numeric_connection_id",
+      "line": "{\"v\":2,\"type\":\"connection_mic\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":10,\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":8,\"batchId\":\"2\",\"evidence\":\"medium\"}",
+      "error": "invalid_field",
+      "local": false
+    },
+    {
+      "name": "leading_zero_connection_id",
+      "line": "{\"v\":2,\"type\":\"connection_mic\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"010\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":8,\"batchId\":\"2\",\"evidence\":\"medium\"}",
+      "error": "invalid_field",
+      "local": false
+    },
+    {
+      "name": "connection_id_overflow",
+      "line": "{\"v\":2,\"type\":\"connection_mic\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"18446744073709551616\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":8,\"batchId\":\"2\",\"evidence\":\"medium\"}",
+      "error": "invalid_field",
+      "local": false
+    },
+    {
+      "name": "voice_id_zero",
+      "line": "{\"v\":2,\"type\":\"connection_mic\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"10\",\"voiceSessionId\":\"0\",\"revision\":1,\"seq\":8,\"batchId\":\"2\",\"evidence\":\"medium\"}",
+      "error": "invalid_field",
+      "local": false
+    },
+    {
+      "name": "zero_seq",
+      "line": "{\"v\":2,\"type\":\"connection_mic\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"10\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":0,\"batchId\":\"2\",\"evidence\":\"medium\"}",
+      "error": "invalid_field",
+      "local": false
+    },
+    {
+      "name": "zero_revision",
+      "line": "{\"v\":2,\"type\":\"connection_mic\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"10\",\"voiceSessionId\":\"1\",\"revision\":0,\"seq\":8,\"batchId\":\"2\",\"evidence\":\"medium\"}",
+      "error": "invalid_field",
+      "local": false
+    },
+    {
+      "name": "batch_id_zero",
+      "line": "{\"v\":2,\"type\":\"connection_mic\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"10\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":8,\"batchId\":\"0\",\"evidence\":\"medium\"}",
+      "error": "invalid_field",
+      "local": false
+    },
+    {
+      "name": "missing_batch_id",
+      "line": "{\"v\":2,\"type\":\"connection_mic\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"10\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":8,\"evidence\":\"medium\"}",
+      "error": "missing_field",
+      "local": false
+    },
+    {
+      "name": "duplicate_list_entry",
+      "line": "{\"v\":2,\"type\":\"sync_begin\",\"bridgeSessionId\":\"synthetic\",\"seq\":3,\"batchId\":\"2\",\"connectionIds\":[\"2\",\"2\"]}",
+      "error": "invalid_field",
+      "local": false
+    },
+    {
+      "name": "lexically_sorted_list",
+      "line": "{\"v\":2,\"type\":\"sync_begin\",\"bridgeSessionId\":\"synthetic\",\"seq\":3,\"batchId\":\"2\",\"connectionIds\":[\"10\",\"2\"]}",
+      "error": "invalid_field",
+      "local": false
+    },
+    {
+      "name": "invalid_list_id",
+      "line": "{\"v\":2,\"type\":\"sync_begin\",\"bridgeSessionId\":\"synthetic\",\"seq\":3,\"batchId\":\"2\",\"connectionIds\":[\"01\"]}",
+      "error": "invalid_field",
+      "local": false
+    },
+    {
+      "name": "unknown_mic",
+      "line": "{\"v\":2,\"type\":\"connection_mic\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"10\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":8,\"batchId\":\"2\",\"evidence\":\"low\"}",
+      "error": "invalid_field",
+      "local": true
+    },
+    {
+      "name": "focus_not_bool",
+      "line": "{\"v\":2,\"type\":\"connection_focus\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"10\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":9,\"batchId\":\"2\",\"current\":1}",
+      "error": "invalid_field",
+      "local": true
+    },
+    {
+      "name": "invalidated_unknown_reason",
+      "line": "{\"v\":2,\"type\":\"connection_invalidated\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"10\",\"voiceSessionId\":\"1\",\"revision\":2,\"seq\":17,\"batchId\":null,\"reason\":\"offline\"}",
+      "error": "invalid_field",
+      "local": true
+    },
+    {
+      "name": "snapshot_header_mismatch",
+      "line": "{\"v\":2,\"type\":\"snapshot\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"2\",\"voiceSessionId\":\"1\",\"revision\":2,\"seq\":11,\"batchId\":null,\"payload\":{\"connectionId\":\"2\",\"selfClientId\":\"7\",\"syncState\":\"ready\",\"revision\":1,\"serverName\":\"合成 \\\"频道\\\"\\\\\",\"channelId\":\"12\",\"channelName\":null,\"updatedAtMs\":120,\"members\":[{\"clientId\":\"7\",\"nickname\":\"合成甲\",\"isSelf\":true,\"talkStatus\":\"silent\",\"inputMuted\":false,\"outputMuted\":false,\"inputHardwareDisabled\":false,\"away\":false,\"isRecording\":false,\"prioritySpeaker\":false,\"talkStartedAtMs\":null,\"lastTalkEndedAtMs\":null}]}}",
+      "error": "invalid_snapshot",
+      "local": true
+    },
+    {
+      "name": "snapshot_not_ready",
+      "line": "{\"v\":2,\"type\":\"snapshot\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"2\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":11,\"batchId\":null,\"payload\":{\"connectionId\":\"2\",\"selfClientId\":\"7\",\"syncState\":\"syncing\",\"revision\":1,\"serverName\":\"合成 \\\"频道\\\"\\\\\",\"channelId\":\"12\",\"channelName\":null,\"updatedAtMs\":120,\"members\":[{\"clientId\":\"7\",\"nickname\":\"合成甲\",\"isSelf\":true,\"talkStatus\":\"silent\",\"inputMuted\":false,\"outputMuted\":false,\"inputHardwareDisabled\":false,\"away\":false,\"isRecording\":false,\"prioritySpeaker\":false,\"talkStartedAtMs\":null,\"lastTalkEndedAtMs\":null}]}}",
+      "error": "invalid_snapshot",
+      "local": true
+    },
+    {
+      "name": "snapshot_id_spelling",
+      "line": "{\"v\":2,\"type\":\"snapshot\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"2\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":11,\"batchId\":null,\"payload\":{\"connectionId\":\"02\",\"selfClientId\":\"7\",\"syncState\":\"ready\",\"revision\":1,\"serverName\":\"合成 \\\"频道\\\"\\\\\",\"channelId\":\"12\",\"channelName\":null,\"updatedAtMs\":120,\"members\":[{\"clientId\":\"7\",\"nickname\":\"合成甲\",\"isSelf\":true,\"talkStatus\":\"silent\",\"inputMuted\":false,\"outputMuted\":false,\"inputHardwareDisabled\":false,\"away\":false,\"isRecording\":false,\"prioritySpeaker\":false,\"talkStartedAtMs\":null,\"lastTalkEndedAtMs\":null}]}}",
+      "error": "invalid_field",
+      "local": true
+    },
+    {
+      "name": "chunk_count_limit",
+      "line": "{\"v\":2,\"type\":\"snapshot_chunk\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"2\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":4,\"batchId\":\"2\",\"chunkIndex\":0,\"totalChunks\":1025,\"data\":\"{\\\"connectionId\\\":\\\"2\\\",\\\"selfClientId\\\":\\\"7\\\",\\\"syncState\\\":\\\"ready\\\",\\\"revision\\\":1,\\\"serverName\\\":\\\"合\"}",
+      "error": "invalid_field",
+      "local": true
+    },
+    {
+      "name": "chunk_count_zero",
+      "line": "{\"v\":2,\"type\":\"snapshot_chunk\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"2\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":4,\"batchId\":\"2\",\"chunkIndex\":0,\"totalChunks\":0,\"data\":\"{\\\"connectionId\\\":\\\"2\\\",\\\"selfClientId\\\":\\\"7\\\",\\\"syncState\\\":\\\"ready\\\",\\\"revision\\\":1,\\\"serverName\\\":\\\"合\"}",
+      "error": "invalid_field",
+      "local": true
+    },
+    {
+      "name": "chunk_bad_index",
+      "line": "{\"v\":2,\"type\":\"snapshot_chunk\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"2\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":4,\"batchId\":\"2\",\"chunkIndex\":2,\"totalChunks\":2,\"data\":\"{\\\"connectionId\\\":\\\"2\\\",\\\"selfClientId\\\":\\\"7\\\",\\\"syncState\\\":\\\"ready\\\",\\\"revision\\\":1,\\\"serverName\\\":\\\"合\"}",
+      "error": "invalid_field",
+      "local": true
+    },
+    {
+      "name": "delta_in_batch",
+      "line": "{\"v\":2,\"type\":\"delta\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"2\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":12,\"batchId\":\"2\",\"payload\":{\"kind\":\"talk\",\"clientId\":\"7\",\"timestampMs\":130,\"talkStatus\":\"whispering\"}}",
+      "error": "invalid_field",
+      "local": false
+    },
+    {
+      "name": "all_with_connection",
+      "line": "{\"v\":2,\"type\":\"resync_req\",\"bridgeSessionId\":\"synthetic\",\"scope\":\"all\",\"reason\":\"server_request\",\"connectionId\":null}",
+      "error": "invalid_field",
+      "local": false
+    },
+    {
+      "name": "all_with_local_reason",
+      "line": "{\"v\":2,\"type\":\"resync_req\",\"bridgeSessionId\":\"synthetic\",\"scope\":\"all\",\"reason\":\"base_mismatch\"}",
+      "error": "invalid_field",
+      "local": false
+    },
+    {
+      "name": "connection_without_id",
+      "line": "{\"v\":2,\"type\":\"resync_req\",\"bridgeSessionId\":\"synthetic\",\"scope\":\"connection\",\"reason\":\"chunk_timeout\"}",
+      "error": "missing_field",
+      "local": false
+    },
+    {
+      "name": "duplicate_in_unknown_data",
+      "line": "{\"v\":2,\"type\":\"ping\",\"tsMs\":18446744073709551615,\"extra\":{\"x\":0,\"\\u0078\":1}}",
+      "error": "malformed_json",
+      "local": false
+    }
+  ],
+  "handshake": [
+    {
+      "name": "v2",
+      "role": "v2_plugin",
+      "frames": [
+        "hello_v2",
+        "challenge_v2",
+        "auth_v2",
+        "ok_v2"
+      ],
+      "version": 2,
+      "pluginVersion": "1.1.0"
+    },
+    {
+      "name": "legacy",
+      "role": "server",
+      "frames": [
+        "hello_v1",
+        "challenge_v1",
+        "auth_v1",
+        "ok_v1"
+      ],
+      "version": 1,
+      "pluginVersion": "1.0.0"
+    },
+    {
+      "name": "legacy_server_rejects_v2",
+      "role": "v2_plugin",
+      "frames": [
+        "hello_v2",
+        "old_server_error"
+      ],
+      "error": "unsupported_version"
+    },
+    {
+      "name": "downgrade_after_bad_proof",
+      "role": "server",
+      "frames": [
+        "hello_v2",
+        "challenge_v2",
+        "bad_proof_v2"
+      ],
+      "error": "invalid_handshake"
+    },
+    {
+      "name": "reject_early_business_data",
+      "role": "server",
+      "frames": [
+        "hello_v2",
+        "ping"
+      ],
+      "error": "invalid_handshake"
+    },
+    {
+      "name": "bad_capabilities_is_terminal",
+      "role": "server",
+      "frames": [
+        "hello_v2"
+      ],
+      "invalidLast": "challenge_v2_reordered_caps",
+      "error": "unsupported_capabilities"
+    },
+    {
+      "name": "v2_auth_in_v1_session",
+      "role": "server",
+      "frames": [
+        "hello_v1",
+        "challenge_v1",
+        "auth_v2"
+      ],
+      "error": "unsupported_version"
+    }
+  ],
+  "reassembly": [
+    {
+      "name": "two_connections",
+      "frames": [
+        "chunk_2_0",
+        "chunk_2_1",
+        "chunk_10_0",
+        "chunk_10_1"
+      ],
+      "complete": [
+        "2",
+        "10"
+      ]
+    },
+    {
+      "name": "remove_discards_matching_snapshot",
+      "frames": [
+        "chunk_2_0",
+        "removed_in_batch",
+        "chunk_2_1"
+      ],
+      "complete": [],
+      "error": "missing_chunk"
+    },
+    {
+      "name": "cross_connection_chunk",
+      "frames": [
+        "chunk_2_0",
+        "chunk_10_1"
+      ],
+      "complete": [],
+      "error": "chunk_metadata_mismatch"
+    },
+    {
+      "name": "missing_end",
+      "frames": [
+        "chunk_2_0"
+      ],
+      "complete": [],
+      "error": "incomplete_snapshot"
+    },
+    {
+      "name": "chunk_changed_voiceSessionId",
+      "frames": [
+        "chunk_2_0",
+        "chunk_changed_voiceSessionId"
+      ],
+      "complete": [],
+      "error": "chunk_metadata_mismatch"
+    },
+    {
+      "name": "chunk_changed_revision",
+      "frames": [
+        "chunk_2_0",
+        "chunk_changed_revision"
+      ],
+      "complete": [],
+      "error": "chunk_metadata_mismatch"
+    },
+    {
+      "name": "chunk_changed_batchId",
+      "frames": [
+        "chunk_2_0",
+        "chunk_changed_batchId"
+      ],
+      "complete": [],
+      "error": "chunk_metadata_mismatch"
+    },
+    {
+      "name": "chunk_changed_totalChunks",
+      "frames": [
+        "chunk_2_0",
+        "chunk_changed_totalChunks"
+      ],
+      "complete": [],
+      "error": "chunk_metadata_mismatch"
+    }
+  ],
+  "sameClientDeltas": [
+    "talk_2",
+    "talk_10"
+  ],
+  "stream": {
+    "template": "{\"v\":2,\"type\":\"snapshot_chunk\",\"bridgeSessionId\":\"synthetic\",\"connectionId\":\"2\",\"voiceSessionId\":\"1\",\"revision\":1,\"seq\":4,\"batchId\":\"2\",\"chunkIndex\":0,\"totalChunks\":2,\"data\":\"\"}",
+    "escapedUnit": "\\\"",
+    "dataUnit": "\"",
+    "filler": "z",
+    "utf8Prefix": "甲",
+    "jsonBytes": [
+      65536,
+      65537
+    ],
+    "sticky": "pong"
+  },
+  "snapshotBudget": {
+    "payload": "{\"connectionId\":\"2\",\"selfClientId\":\"7\",\"syncState\":\"ready\",\"revision\":1,\"serverName\":\"\",\"channelId\":\"12\",\"channelName\":null,\"updatedAtMs\":120,\"members\":[{\"clientId\":\"7\",\"nickname\":\"合成甲\",\"isSelf\":true,\"talkStatus\":\"silent\",\"inputMuted\":false,\"outputMuted\":false,\"inputHardwareDisabled\":false,\"away\":false,\"isRecording\":false,\"prioritySpeaker\":false,\"talkStartedAtMs\":null,\"lastTalkEndedAtMs\":null}]}",
+    "insertBefore": "\",\"channelId\"",
+    "chunkCount": 1024,
+    "bytes": [
+      524288,
+      524289
+    ]
+  }
+}

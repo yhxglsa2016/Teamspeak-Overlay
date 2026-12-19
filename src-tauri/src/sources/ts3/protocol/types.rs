@@ -29,6 +29,10 @@ pub enum ProtocolError {
     UnsupportedVersion,
     #[error("未知消息类型")]
     UnknownType,
+    #[error("Bridge 能力列表不兼容")]
+    UnsupportedCapabilities,
+    #[error("Bridge 握手消息顺序或证明非法")]
+    InvalidHandshake,
     #[error("快照分片元数据不一致")]
     ChunkMetadataMismatch,
     #[error("快照分片乱序或重复")]
@@ -56,6 +60,8 @@ impl ProtocolError {
             Self::InvalidField(_) => "invalid_field",
             Self::UnsupportedVersion => "unsupported_version",
             Self::UnknownType => "unknown_type",
+            Self::UnsupportedCapabilities => "unsupported_capabilities",
+            Self::InvalidHandshake => "invalid_handshake",
             Self::ChunkMetadataMismatch => "chunk_metadata_mismatch",
             Self::ChunkOutOfOrder => "chunk_out_of_order",
             Self::MissingChunk => "missing_chunk",
