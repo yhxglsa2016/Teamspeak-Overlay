@@ -269,33 +269,30 @@ fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn tighten_file_acl(path: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, GetLastError, LocalFree, HANDLE},
-        Security::{
-            Authorization::{
-                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
-            },
-            GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL,
-            DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-            TOKEN_QUERY, TOKEN_USER,
-        },
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
-    };
+struct LocalMemoryGuard(*mut std::ffi::c_void);
 
-    struct LocalMemoryGuard(*mut std::ffi::c_void);
-    impl Drop for LocalMemoryGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: pointer was allocated by a Win32 API documented to use LocalAlloc.
-                unsafe {
-                    LocalFree(self.0);
-                }
+#[cfg(windows)]
+impl Drop for LocalMemoryGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: pointer was allocated by a Win32 API documented to use LocalAlloc.
+            unsafe {
+                windows_sys::Win32::Foundation::LocalFree(self.0);
             }
         }
     }
+}
+
+#[cfg(windows)]
+fn current_user_sid() -> io::Result<String> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        Security::{
+            Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, TOKEN_QUERY,
+            TOKEN_USER,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
 
     struct HandleGuard(HANDLE);
     impl Drop for HandleGuard {
@@ -309,27 +306,10 @@ fn tighten_file_acl(path: &Path) -> io::Result<()> {
         }
     }
 
-    fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
-        let mut encoded: Vec<u16> = path.as_os_str().encode_wide().collect();
-        if encoded.contains(&0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "路径包含空字符",
-            ));
-        }
-        encoded.push(0);
-        Ok(encoded)
-    }
-
-    fn last_error() -> io::Error {
-        // SAFETY: GetLastError has no preconditions and reads the calling thread error slot.
-        io::Error::from_raw_os_error(unsafe { GetLastError() } as i32)
-    }
-
     let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: pseudo process handle is valid; `token` is a valid out pointer.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(last_error());
+        return Err(io::Error::last_os_error());
     }
     let token = HandleGuard(token);
 
@@ -339,7 +319,7 @@ fn tighten_file_acl(path: &Path) -> io::Result<()> {
         GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut required);
     }
     if required == 0 {
-        return Err(last_error());
+        return Err(io::Error::last_os_error());
     }
     let mut buffer = vec![0usize; (required as usize).div_ceil(std::mem::size_of::<usize>())];
     // SAFETY: `buffer` is aligned to usize and at least `required` bytes long; token is valid.
@@ -353,14 +333,14 @@ fn tighten_file_acl(path: &Path) -> io::Result<()> {
         )
     } == 0
     {
-        return Err(last_error());
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: successful TokenUser fill places a TOKEN_USER at the aligned buffer start.
     let user_sid = unsafe { (*(buffer.as_ptr().cast::<TOKEN_USER>())).User.Sid };
     let mut sid_wide: *mut u16 = std::ptr::null_mut();
     // SAFETY: `user_sid` points into `buffer` which outlives the call; `sid_wide` is an out ptr.
     if unsafe { ConvertSidToStringSidW(user_sid, &mut sid_wide) } == 0 {
-        return Err(last_error());
+        return Err(io::Error::last_os_error());
     }
     if sid_wide.is_null() {
         return Err(io::Error::new(
@@ -368,7 +348,7 @@ fn tighten_file_acl(path: &Path) -> io::Result<()> {
             "无法解析当前用户 SID",
         ));
     }
-    let sid_guard = LocalMemoryGuard(sid_wide.cast());
+    let _sid_guard = LocalMemoryGuard(sid_wide.cast());
     let mut sid_len = 0usize;
     loop {
         // SAFETY: `sid_wide` is a null-terminated UTF-16 string allocated by Windows.
@@ -378,9 +358,24 @@ fn tighten_file_acl(path: &Path) -> io::Result<()> {
         sid_len += 1;
     }
     // SAFETY: the checked range [0, sid_len) is readable inside the allocated string.
-    let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sid_wide, sid_len) });
-    drop(sid_guard);
+    Ok(String::from_utf16_lossy(unsafe {
+        std::slice::from_raw_parts(sid_wide, sid_len)
+    }))
+}
 
+#[cfg(windows)]
+fn tighten_file_acl(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Security::{
+        Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
+            SDDL_REVISION_1, SE_FILE_OBJECT,
+        },
+        GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+
+    let sid = current_user_sid()?;
     let sddl = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})");
     let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -394,7 +389,7 @@ fn tighten_file_acl(path: &Path) -> io::Result<()> {
         )
     } == 0
     {
-        return Err(last_error());
+        return Err(io::Error::last_os_error());
     }
     if descriptor.is_null() {
         return Err(io::Error::new(
@@ -416,7 +411,7 @@ fn tighten_file_acl(path: &Path) -> io::Result<()> {
         )
     } == 0
     {
-        return Err(last_error());
+        return Err(io::Error::last_os_error());
     }
     if dacl_present == 0 || dacl.is_null() {
         return Err(io::Error::new(
@@ -424,7 +419,14 @@ fn tighten_file_acl(path: &Path) -> io::Result<()> {
             "受限 DACL 缺失",
         ));
     }
-    let path_wide = wide_path(path)?;
+    let mut path_wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if path_wide.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "路径包含空字符",
+        ));
+    }
+    path_wide.push(0);
     // SAFETY: path is null-terminated; `dacl` points into the live security descriptor.
     let result = unsafe {
         SetNamedSecurityInfoW(
@@ -919,17 +921,14 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn acl_sddl(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    fn assert_restricted_acl(path: &Path) -> io::Result<()> {
         use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::{
-            Foundation::LocalFree,
-            Security::{
-                Authorization::{
-                    ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
-                    SDDL_REVISION_1, SE_FILE_OBJECT,
-                },
-                DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        use windows_sys::Win32::Security::{
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
+                SDDL_REVISION_1, SE_FILE_OBJECT,
             },
+            DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
         };
 
         let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
@@ -949,45 +948,74 @@ mod tests {
             )
         };
         if status != 0 {
-            return Err(io::Error::from_raw_os_error(status as i32).into());
+            return Err(io::Error::from_raw_os_error(status as i32));
         }
         if descriptor.is_null() {
-            return Err(io::Error::other("缺少安全描述符").into());
+            return Err(io::Error::other("缺少安全描述符"));
         }
-        let mut text_ptr: *mut u16 = std::ptr::null_mut();
-        // SAFETY: descriptor is valid and alive; string out pointer is valid.
+        let actual_descriptor = LocalMemoryGuard(descriptor);
+
+        // Windows can elide a numeric SID in favor of an alias such as LA.
+        // Serialize the expected ACL through the same Windows API before comparing ACEs.
+        let sid = current_user_sid()?;
+        let expected = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})");
+        let expected_wide: Vec<u16> = expected.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut expected_descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: the SDDL input is null-terminated and the output pointer is valid.
         let ok = unsafe {
-            ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                descriptor,
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                expected_wide.as_ptr(),
                 SDDL_REVISION_1,
-                DACL_SECURITY_INFORMATION,
-                &mut text_ptr,
+                &mut expected_descriptor,
                 std::ptr::null_mut(),
             )
         };
+        if ok == 0 || expected_descriptor.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let expected_descriptor = LocalMemoryGuard(expected_descriptor);
+
+        let actual = descriptor_sddl(&actual_descriptor)?;
+        let expected = descriptor_sddl(&expected_descriptor)?;
+        assert!(actual.starts_with("D:P"), "DACL 必须为受保护模式");
+        assert!(
+            actual.split_once('(').map(|(_, aces)| aces)
+                == expected.split_once('(').map(|(_, aces)| aces),
+            "DACL 必须仅授予 SYSTEM、Administrators 与当前用户完整权限"
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn descriptor_sddl(descriptor: &LocalMemoryGuard) -> io::Result<String> {
+        use windows_sys::Win32::Security::{
+            Authorization::{
+                ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+            },
+            DACL_SECURITY_INFORMATION,
+        };
+
+        let mut text_ptr: *mut u16 = std::ptr::null_mut();
+        let mut length = 0;
+        // SAFETY: descriptor points to a live Win32 security descriptor; the out pointers are valid.
+        let ok = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor.0,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text_ptr,
+                &mut length,
+            )
+        };
         if ok == 0 || text_ptr.is_null() {
-            // SAFETY: descriptor was allocated by GetNamedSecurityInfoW.
-            unsafe {
-                LocalFree(descriptor);
-            }
-            return Err(io::Error::last_os_error().into());
+            return Err(io::Error::last_os_error());
         }
-        let mut len = 0usize;
-        loop {
-            // SAFETY: text_ptr is a null-terminated UTF-16 string allocated by Windows.
-            if unsafe { *text_ptr.add(len) } == 0 {
-                break;
-            }
-            len += 1;
-        }
-        // SAFETY: [0, len) is readable within the allocated UTF-16 string.
-        let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text_ptr, len) });
-        // SAFETY: both pointers were allocated by Win32 APIs documented to use LocalAlloc.
-        unsafe {
-            LocalFree(text_ptr.cast());
-            LocalFree(descriptor);
-        }
-        Ok(text)
+        let _text = LocalMemoryGuard(text_ptr.cast());
+        // SAFETY: Windows reports the allocated UTF-16 length, including its trailing null.
+        let text = unsafe { std::slice::from_raw_parts(text_ptr, length as usize) };
+        Ok(String::from_utf16_lossy(
+            text.strip_suffix(&[0]).unwrap_or(text),
+        ))
     }
 
     #[tokio::test]
@@ -1027,22 +1055,7 @@ mod tests {
         assert!(!config_json.contains(&secret_hex(&secret)));
 
         #[cfg(windows)]
-        {
-            let sddl = acl_sddl(&ini_path)?;
-            assert!(sddl.contains("D:P"), "DACL 必须为受保护模式: {sddl}");
-            assert_eq!(
-                sddl.matches("(A;").count(),
-                3,
-                "ACL 仅应含 3 条 ACE: {sddl}"
-            );
-            for forbidden in [";;;WD)", ";;;BU)", ";;;AU)", "S-1-1-0)", "S-1-5-11)"] {
-                assert!(
-                    !sddl.contains(forbidden),
-                    "ACL 不应允许其他账户/组访问 ({forbidden}): {sddl}"
-                );
-            }
-            assert!(sddl.contains("S-1-5-21"), "ACL 应包含当前用户 SID: {sddl}");
-        }
+        assert_restricted_acl(&ini_path)?;
         runtime.shutdown().await;
         Ok(())
     }
