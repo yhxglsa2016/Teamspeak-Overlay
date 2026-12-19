@@ -10,7 +10,7 @@ export interface VoiceOverlayBootstrapOptions {
   listenOverlayState: (
     onState: (voice: VoiceOverlayRuntimeState) => void,
   ) => Promise<() => void>;
-  /** 步骤 ③：完成语音事件监听注册与首次快照恢复 */
+  /** 步骤 ③：完成语音事件监听注册与首次权威基线恢复 */
   startVoiceSync: () => Promise<void>;
   /** 步骤 ④：全部就绪后通知后端 overlay_ready */
   invokeOverlayReady: () => Promise<OverlayStateSnapshot>;
@@ -45,7 +45,7 @@ function defaultClearTimeout(handle: TimerHandle): void {
  * 严格按 PRD §4.1 串行执行语音悬浮窗初始化握手：
  * 1. 确认 html、body 透明样式生效；
  * 2. 注册 overlay://state 监听；
- * 3. await startVoiceSync() 完成语音事件监听注册与首次快照恢复；
+ * 3. await startVoiceSync() 完成语音事件监听注册与首次权威基线恢复；
  * 4. 上述全部完成后才调用 overlay_ready。
  * 若任意步骤失败，绝不提前触发 overlay_ready，而是按受控指数退避重试直至握手成功。
  */
@@ -120,7 +120,7 @@ export function bootstrapVoiceOverlay(
       }
     }
 
-    // ③ 串行等待语音事件监听注册与首次快照恢复完成
+    // ③ 串行等待语音事件监听注册与首次权威基线恢复完成
     if (!voiceSynced) {
       try {
         await options.startVoiceSync();

@@ -33,6 +33,13 @@ import {
   type VoiceTransport,
 } from "./voiceSync";
 
+import {
+  connectionKeyId,
+  subscribeVoiceCollection,
+  type VoiceCollectionState,
+  type VoiceCollectionTransport,
+} from "./voiceCollectionSync";
+
 export const MEMBER_ROW_HEIGHT_PX = 26;
 export const MEMBER_ROW_GAP_PX = 2;
 export const OVERFLOW_BADGE_HEIGHT_PX = 20;
@@ -93,8 +100,7 @@ export interface VoiceOverlayViewState {
 
 export type TimerHandle = unknown;
 
-export interface VoiceOverlayControllerOptions {
-  transport: VoiceTransport;
+interface VoiceOverlayControllerCallbacks {
   settings?: Partial<VoiceOverlaySettings>;
   now?: () => number;
   setTimeout?: (callback: () => void, delayMs: number) => TimerHandle;
@@ -102,6 +108,12 @@ export interface VoiceOverlayControllerOptions {
   onState: (state: VoiceOverlayViewState) => void;
   onError?: (error: unknown) => void;
 }
+
+export type VoiceOverlayControllerOptions = VoiceOverlayControllerCallbacks & (
+  | { transport: VoiceTransport; collectionTransport?: never }
+  | { transport?: never; collectionTransport: VoiceCollectionTransport;
+      onCollectionState?: (state: VoiceCollectionState) => void }
+);
 
 const SETTINGS_KEYS: readonly (keyof VoiceOverlaySettings)[] = [
   "locked",
@@ -149,7 +161,8 @@ function sanitizeScale(value: number): number {
  * - 隐藏时停止计时与渲染刷新，重新可见后立即以当前时间重算最新状态。
  */
 export class VoiceOverlayController {
-  private readonly transport: VoiceTransport;
+  private readonly options: VoiceOverlayControllerOptions;
+  private projectionKey: string | null = null;
   private readonly nowFn: () => number;
   private readonly setTimeoutFn: (callback: () => void, delayMs: number) => TimerHandle;
   private readonly clearTimeoutFn: (handle: TimerHandle) => void;
@@ -172,7 +185,7 @@ export class VoiceOverlayController {
   private viewState: VoiceOverlayViewState | null = null;
 
   constructor(options: VoiceOverlayControllerOptions) {
-    this.transport = options.transport;
+    this.options = options;
     this.settings = {
       ...DEFAULT_VOICE_OVERLAY_SETTINGS,
       ...options.settings,
@@ -192,13 +205,16 @@ export class VoiceOverlayController {
       return this.readyPromise;
     }
     this.started = true;
-    const subscription = subscribeVoice(
-      this.transport,
-      (state) => this.handleVoiceState(state),
-      (error) => {
-        if (!this.disposed) this.onError?.(error);
-      },
-    );
+    const onError = (error: unknown) => {
+      if (!this.disposed) this.onError?.(error);
+    };
+    const subscription = this.options.collectionTransport
+      ? subscribeVoiceCollection(
+        this.options.collectionTransport,
+        (state) => this.handleCollectionState(state),
+        onError,
+      )
+      : subscribeVoice(this.options.transport, (state) => this.handleVoiceState(state), onError);
     this.subscription = subscription;
     const ready = subscription.ready.catch((error: unknown) => {
       if (this.subscription === subscription) {
@@ -257,6 +273,8 @@ export class VoiceOverlayController {
     this.paused = false;
     if (this.voiceState.snapshot) {
       this.recomputeAndPublish();
+    } else if (wasPaused && this.options.collectionTransport) {
+      this.recomputeAndPublish();
     } else if (wasPaused && this.viewState) {
       const visibleView: VoiceOverlayViewState = {
         ...this.viewState,
@@ -270,6 +288,28 @@ export class VoiceOverlayController {
 
   getViewState(): VoiceOverlayViewState | null {
     return this.viewState;
+  }
+
+  private handleCollectionState(state: VoiceCollectionState): void {
+    if (this.disposed) return;
+    const collection = state.collection;
+    const group = collection?.groups[0];
+    const key = group ? connectionKeyId(group.key) : null;
+    const identity = key ? `${collection?.viewEpoch}:${key}` : null;
+    if (identity !== this.projectionKey) {
+      this.projectionKey = identity;
+      this.seatSessionKey = null;
+      this.activityFeed = initialActivityFeedState;
+    }
+    // 旧视图的数字字段仅供显示，集合排序始终使用原始十进制游标。
+    this.handleVoiceState(group && key ? {
+      snapshot: { ...group.snapshot, revision: Number(group.snapshot.revision) },
+      sequence: Number(group.sequence),
+      activities: state.activities.get(key)?.map((event) => ({
+        ...event, connectionKey: event.key, serverLabel: event.serverLabel ?? undefined,
+      })) ?? [],
+    } : initialVoiceState);
+    if (this.options.collectionTransport) this.options.onCollectionState?.(state);
   }
 
   private handleVoiceState(state: VoiceSyncState): void {

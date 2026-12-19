@@ -15,7 +15,7 @@ import {
 import { ActivityFeed } from "./components/ActivityFeed";
 import { OverflowBadge } from "./components/OverflowBadge";
 import { VoiceCapsule } from "./components/VoiceCapsule";
-import { tauriVoiceTransport } from "./voiceTransport";
+import { tauriVoiceCollectionTransport } from "./voiceTransport";
 import { recordCommittedTalk } from "./voicePerf";
 import {
   DEFAULT_VOICE_OVERLAY_SETTINGS,
@@ -65,6 +65,7 @@ function clampScale(value: number): number {
 
 export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) {
   const [voiceState, setVoiceState] = useState<VoiceOverlayRuntimeState | null>(null);
+  const [collectionHasValidData, setCollectionHasValidData] = useState(false);
   const [viewState, setViewState] = useState<VoiceOverlayViewState | null>(null);
   const controllerRef = useRef<VoiceOverlayController | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
@@ -85,11 +86,12 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
     let disposed = false;
 
     const controller = new VoiceOverlayController({
-      transport: tauriVoiceTransport,
+      collectionTransport: tauriVoiceCollectionTransport,
       settings: { ...DEFAULT_VOICE_OVERLAY_SETTINGS, actuallyVisible: false },
       onState: (state) => {
         if (!disposed) setViewState(state);
       },
+      onCollectionState: (state) => setCollectionHasValidData(state.hasValidData),
       onError: () => console.error("语音状态事件订阅失败"),
     });
     controllerRef.current = controller;
@@ -128,7 +130,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
   }, [windowHandle]);
 
   const locked = voiceState?.locked ?? true;
-  const hasValidData = voiceState?.hasValidData ?? false;
+  const hasValidData = collectionHasValidData;
   const accent = voiceState?.accentColor ?? "#22C55E";
   const bgOpacity = voiceState?.bgOpacity ?? 0.58;
   const alignRight = voiceState?.align === "right";

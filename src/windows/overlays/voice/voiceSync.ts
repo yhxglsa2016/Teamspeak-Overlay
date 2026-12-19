@@ -61,7 +61,7 @@ export function receiveDelta(state: VoiceSyncState, delta: MeasuredDelta): Voice
   };
 }
 
-function applyMemberDelta(members: ChannelMember[], delta: VoiceDeltaEvent): ChannelMember[] {
+export function applyMemberDelta(members: ChannelMember[], delta: Pick<VoiceDeltaEvent, "kind" | "patch" | "member"> & { memberId?: string }): ChannelMember[] {
   switch (delta.kind) {
     case "member_left":
       return members.filter((member) => member.id !== delta.memberId);
