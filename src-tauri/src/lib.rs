@@ -158,6 +158,7 @@ pub(crate) fn shutdown_app(app: &AppHandle) {
             if let Some(overlay) = handle.try_state::<overlay::OverlayManager>() {
                 overlay.flush_pending_drag_save();
             }
+            platform::windows::overlay_hwnd::for_lyrics(platform::windows::flush_pending_drag_save);
             let patch = main_patch.lock().ok().and_then(|mut slot| slot.take());
             apply_exit_config(&handle, patch);
             logging::shutdown();
@@ -194,6 +195,13 @@ pub fn run() -> Result<(), StartupError> {
         commands::overlay::reset_voice_overlay_position,
         commands::overlay::recover_voice_overlay_topmost,
         commands::overlay::set_voice_overlay_content_size,
+        commands::lyrics::get_lyrics_overlay_projection,
+        commands::lyrics::lyrics_overlay_ready,
+        commands::lyrics::save_lyrics_overlay_position,
+        commands::lyrics::lock_lyrics_overlay,
+        commands::lyrics::set_lyrics_overlay_locked,
+        commands::lyrics::set_lyrics_overlay_visible,
+        commands::lyrics::reset_lyrics_overlay_position,
         commands::lyrics::get_lyrics_snapshot,
         commands::lyrics::get_lyrics_status,
         commands::lyrics::set_lyrics_credential,
@@ -253,6 +261,7 @@ pub fn run() -> Result<(), StartupError> {
                 &initial_config.overlays.lyrics,
             )));
             app.manage(config);
+            app.manage(overlay::lyrics::LyricsOverlay::default());
             app.manage(commands::config::ConfigSyncCoordinator::new());
             let initial_source_mode: domain::DataSourceMode =
                 initial_config.data_source.mode.into();
@@ -388,6 +397,11 @@ pub fn run() -> Result<(), StartupError> {
                 .ok_or("缺少语音悬浮窗配置")?;
             app.state::<overlay::OverlayManager>()
                 .initialize_voice_window(window.hwnd()?.0)?;
+
+            if initial_config.overlays.lyrics.enabled {
+                overlay::lyrics::schedule_config(app.handle());
+            }
+            overlay::lyrics::observe(app.handle());
 
             let sources = app
                 .state::<Arc<voice::VoiceStateStore>>()
@@ -543,6 +557,9 @@ mod tests {
                 "allow-set-voice-overlay-visible",
                 "allow-reset-voice-overlay-position",
                 "allow-recover-voice-overlay-topmost",
+                "allow-set-lyrics-overlay-locked",
+                "allow-set-lyrics-overlay-visible",
+                "allow-reset-lyrics-overlay-position",
                 "allow-get-lyrics-snapshot",
                 "allow-get-lyrics-status",
                 "allow-set-lyrics-credential",

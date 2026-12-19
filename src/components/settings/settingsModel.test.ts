@@ -745,7 +745,8 @@ test("derives navigation badges from shared runtime state", () => {
   const badges = deriveNavBadges(makeSourceStatus(), makeMockState(), makeOverlay());
   expect(badges.connections).toEqual({ label: "未连接", tone: "off" });
   expect(badges.voice).toEqual({ label: "隐藏", tone: "off" });
-  expect(badges.extensions).toEqual({ label: "预留", tone: "wait" });
+  expect(badges.extensions).toEqual({ label: "未启用", tone: "off" });
+  expect(deriveNavBadges(null, null, null, true).extensions).toEqual({ label: "已启用", tone: "ok" });
 
   const mockBadges = deriveNavBadges(
     makeSourceStatus({ activeSource: "mock", mockEnabled: true }),

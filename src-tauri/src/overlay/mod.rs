@@ -1,4 +1,5 @@
 pub mod layout;
+pub(crate) mod lyrics;
 pub mod registry;
 
 #[cfg(test)]
@@ -367,6 +368,7 @@ impl OverlayManager {
         let mut ops = NativeLockOps;
         let result = apply_lock_transition(&self.state, locked, &mut ops);
         if let Ok(snapshot) = self.snapshot() {
+            lyrics::voice_lock_changed(&self.app, snapshot.voice.locked);
             self.emit_state(&snapshot);
             if result.is_ok() {
                 return Ok(snapshot);
@@ -955,7 +957,19 @@ impl OverlayManager {
                 no_activate: native.no_activate,
                 topmost: native.topmost,
             },
-            registry: self.registry.list().to_vec(),
+            registry: self
+                .registry
+                .list()
+                .iter()
+                .cloned()
+                .map(|mut entry| {
+                    if entry.id == registry::OverlayId::Lyrics {
+                        entry.window_created =
+                            self.app.get_webview_window(entry.window_label).is_some();
+                    }
+                    entry
+                })
+                .collect(),
         })
     }
 

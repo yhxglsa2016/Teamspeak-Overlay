@@ -15,7 +15,7 @@ use std::{
 use serde_json::Value;
 use thiserror::Error;
 
-pub(crate) use lyrics::{parse_service_origin, LyricsAuthMode, LyricsDisplayMode};
+pub(crate) use lyrics::{parse_service_origin, LyricsAuthMode, LyricsDisplayMode, LyricsLockMode};
 pub(crate) use model::LyricsOverlayConfig;
 pub use model::{
     AppConfig, AppConfigPatch, OverlayAlign, PreferredSource, SystemConfig, VoiceOverlayConfig,
@@ -153,6 +153,17 @@ impl ConfigStore {
         next.overlays.voice.y = position.y;
         next.overlays.voice.monitor_id = position.monitor_id;
         let _ = self.commit(&mut current, next)?;
+        Ok(())
+    }
+
+    pub(crate) fn save_lyrics_window(
+        &self,
+        change: impl FnOnce(&mut LyricsOverlayConfig),
+    ) -> Result<(), ConfigError> {
+        let mut current = self.lock()?;
+        let mut next = current.config.clone();
+        change(&mut next.overlays.lyrics);
+        self.commit(&mut current, next)?;
         Ok(())
     }
 

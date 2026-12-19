@@ -271,7 +271,8 @@ function isEmptyConfigPatch(patch: AppConfigPatch | null | undefined): boolean {
   if (!patch) return true;
   return (
     Object.keys(patch.dataSource ?? {}).length === 0 &&
-    Object.keys(patch.overlays?.voice ?? {}).length === 0
+    Object.keys(patch.overlays?.voice ?? {}).length === 0 &&
+    Object.keys(patch.overlays?.lyrics ?? {}).length === 0
   );
 }
 
@@ -291,6 +292,8 @@ export function mergeConfigPatch(
   const merged: AppConfigPatch = {};
   if (Object.keys(dataSource).length > 0) merged.dataSource = dataSource;
   if (Object.keys(voice).length > 0) merged.overlays = { voice };
+  const lyrics = { ...current?.overlays?.lyrics, ...next.overlays?.lyrics };
+  if (Object.keys(lyrics).length > 0) merged.overlays = { ...merged.overlays, lyrics };
   return merged;
 }
 
@@ -300,19 +303,20 @@ export function applyConfigPatch(config: AppConfig, patch: AppConfigPatch): AppC
   const voice = pickVoiceOverlayPatch(patch.overlays?.voice ?? {});
   const hasDataSource = Object.keys(dataSource).length > 0;
   const hasVoice = Object.keys(voice).length > 0;
-  if (!hasDataSource && !hasVoice) return config;
+  const lyrics = patch.overlays?.lyrics;
   return {
     ...config,
     dataSource: hasDataSource
       ? { ...config.dataSource, ...dataSource }
       : config.dataSource,
-    overlays: hasVoice
-      ? { ...config.overlays, voice: {
-          ...config.overlays.voice,
-          ...voice,
-          multiServer: { ...config.overlays.voice.multiServer, ...voice.multiServer },
-        } }
-      : config.overlays,
+    overlays: {
+      voice: hasVoice ? {
+        ...config.overlays.voice,
+        ...voice,
+        multiServer: { ...config.overlays.voice.multiServer, ...voice.multiServer },
+      } : config.overlays.voice,
+      lyrics: lyrics ? { ...config.overlays.lyrics, ...lyrics } : config.overlays.lyrics,
+    },
   };
 }
 
@@ -677,6 +681,7 @@ export function deriveNavBadges(
   sourceStatus: SourceStatus | null,
   mockState: MockRuntimeState | null,
   overlay: VoiceOverlayRuntimeState | null,
+  lyricsEnabled = false,
 ): NavBadges {
   const mockActive = Boolean(
     mockState?.enabled || sourceStatus?.mockEnabled || sourceStatus?.activeSource === "mock",
@@ -704,7 +709,7 @@ export function deriveNavBadges(
   return {
     connections,
     voice,
-    extensions: { label: "预留", tone: "wait" },
+    extensions: lyricsEnabled ? { label: "已启用", tone: "ok" } : { label: "未启用", tone: "off" },
   };
 }
 

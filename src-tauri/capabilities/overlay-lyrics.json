@@ -1,0 +1,12 @@
+{
+  "identifier": "overlay-lyrics",
+  "windows": [
+    "overlay-lyrics"
+  ],
+  "permissions": [
+    "allow-get-lyrics-overlay-projection",
+    "allow-lyrics-overlay-ready",
+    "allow-save-lyrics-overlay-position",
+    "allow-lock-lyrics-overlay"
+  ]
+}

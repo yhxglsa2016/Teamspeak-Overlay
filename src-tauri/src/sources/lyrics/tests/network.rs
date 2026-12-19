@@ -465,6 +465,20 @@ async fn runtime_persists_only_session_token_and_cancels_inflight_worker_on_shut
         Some(vault.clone()),
         &settings,
     ));
+    let wrong_origin = Url::parse("http://127.0.0.1:1").unwrap();
+    assert_eq!(
+        runtime
+            .set_credential(
+                LyricsAuthMode::Session,
+                CredentialInput::Session {
+                    username: secret("test-user"),
+                    password: secret("test-password"),
+                },
+                Some(wrong_origin),
+            )
+            .await,
+        Err(crate::sources::lyrics::SETTINGS_CHANGED.into()),
+    );
     let (saved, ()) = tokio::join!(
         runtime.set_credential(
             LyricsAuthMode::Session,
@@ -472,6 +486,7 @@ async fn runtime_persists_only_session_token_and_cancels_inflight_worker_on_shut
                 username: secret("test-user"),
                 password: secret("test-password")
             },
+            Some(scope.origin.clone()),
         ),
         async {
             let request = mock.request("POST", "/api/session/login", None).await;

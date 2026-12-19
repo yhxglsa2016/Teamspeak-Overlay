@@ -1,0 +1,72 @@
+html[data-window="overlay-lyrics"],
+html[data-window="overlay-lyrics"] body,
+html[data-window="overlay-lyrics"] #root {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  user-select: none;
+}
+
+.lyrics-surface {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.lyrics-surface[data-editing="true"] {
+  border-radius: 8px;
+  background: rgb(23 23 23 / 65%);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 30%);
+  cursor: move;
+}
+
+.lyrics-edit-header {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  width: 200px;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: white;
+  font-size: 12px;
+}
+
+.lyrics-edit-header button {
+  width: 68px;
+  height: 20px;
+  border: 1px solid rgb(255 255 255 / 24%);
+  border-radius: 4px;
+  background: #323232;
+  cursor: pointer;
+}
+
+.lyrics-lines {
+  padding: 34px 10px 0;
+  text-align: center;
+  font-weight: 650;
+  opacity: var(--lyrics-opacity);
+  -webkit-text-stroke: var(--lyrics-outline) #151515;
+  paint-order: stroke fill;
+  text-shadow: 0 1px calc(2 * var(--lyrics-outline)) #101010;
+}
+
+.lyrics-lines > div {
+  height: calc(var(--lyrics-size) * 1.3 + 4px);
+  line-height: calc(var(--lyrics-size) * 1.3 + 4px);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.lyrics-primary {
+  font-size: var(--lyrics-size);
+  color: var(--lyrics-primary);
+}
+
+.lyrics-secondary {
+  font-size: calc(var(--lyrics-size) * 0.75);
+  color: var(--lyrics-secondary);
+}

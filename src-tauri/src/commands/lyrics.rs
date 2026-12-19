@@ -2,20 +2,83 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::{State, WebviewWindow};
+use tauri::{ipc::Channel, Manager, State, WebviewWindow};
 
 use crate::{
-    config::LyricsAuthMode,
+    config::{parse_service_origin, LyricsAuthMode, VoiceOverlayPosition},
+    overlay::lyrics as overlay,
     security::lyrics::Secret,
     sources::lyrics::{CredentialInput, LyricsRuntime, Phase, Snapshot},
     window_auth::WindowRole,
 };
 
-#[derive(Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LyricsStatus {
     status: Phase,
     has_credential: bool,
+}
+
+impl LyricsStatus {
+    pub(crate) fn from_snapshot(snapshot: &Snapshot) -> Self {
+        Self {
+            status: snapshot.status,
+            has_credential: snapshot.has_credential,
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) fn get_lyrics_overlay_projection(
+    window: WebviewWindow,
+) -> Result<overlay::Projection, String> {
+    WindowRole::OverlayLyrics.require(window.label())?;
+    overlay::projection(window.app_handle())
+}
+
+#[tauri::command]
+pub(crate) fn lyrics_overlay_ready(
+    window: WebviewWindow,
+    updates: Channel<overlay::LyricsEvent>,
+) -> Result<(), String> {
+    WindowRole::OverlayLyrics.require(window.label())?;
+    overlay::mark_ready(window.app_handle(), updates)
+}
+
+#[tauri::command]
+pub(crate) fn save_lyrics_overlay_position(
+    window: WebviewWindow,
+    position: VoiceOverlayPosition,
+) -> Result<(), String> {
+    WindowRole::OverlayLyrics.require(window.label())?;
+    overlay::save_position(window.app_handle(), position)
+}
+
+#[tauri::command]
+pub(crate) fn lock_lyrics_overlay(window: WebviewWindow) -> Result<(), String> {
+    WindowRole::OverlayLyrics.require(window.label())?;
+    overlay::set_locked(window.app_handle(), true)
+}
+
+#[tauri::command]
+pub(crate) fn set_lyrics_overlay_locked(window: WebviewWindow, locked: bool) -> Result<(), String> {
+    WindowRole::Main.require(window.label())?;
+    overlay::set_locked(window.app_handle(), locked)
+}
+
+#[tauri::command]
+pub(crate) fn set_lyrics_overlay_visible(
+    window: WebviewWindow,
+    visible: bool,
+) -> Result<(), String> {
+    WindowRole::Main.require(window.label())?;
+    overlay::set_visible(window.app_handle(), visible)
+}
+
+#[tauri::command]
+pub(crate) fn reset_lyrics_overlay_position(window: WebviewWindow) -> Result<(), String> {
+    WindowRole::Main.require(window.label())?;
+    overlay::reset_position(window.app_handle())
 }
 
 #[tauri::command]
@@ -33,11 +96,7 @@ pub(crate) fn get_lyrics_status(
     runtime: State<'_, Arc<LyricsRuntime>>,
 ) -> Result<LyricsStatus, String> {
     WindowRole::Main.require(window.label())?;
-    let snapshot = runtime.snapshot();
-    Ok(LyricsStatus {
-        status: snapshot.status,
-        has_credential: snapshot.has_credential,
-    })
+    Ok(LyricsStatus::from_snapshot(&runtime.snapshot()))
 }
 
 #[derive(Deserialize)]
@@ -57,6 +116,7 @@ pub(crate) async fn set_lyrics_credential(
     window: WebviewWindow,
     runtime: State<'_, Arc<LyricsRuntime>>,
     credential: Value,
+    expected_service_url: Option<String>,
 ) -> Result<(), String> {
     WindowRole::Main.require(window.label())?;
     let (mode, input) = match serde_json::from_value(credential).map_err(|_| "歌词凭据格式无效")?
@@ -69,7 +129,12 @@ pub(crate) async fn set_lyrics_credential(
             CredentialInput::Session { username, password },
         ),
     };
-    runtime.inner().set_credential(mode, input).await
+    let origin = expected_service_url
+        .as_deref()
+        .map(parse_service_origin)
+        .transpose()
+        .map_err(|_| "歌词服务地址无效")?;
+    runtime.inner().set_credential(mode, input, origin).await
 }
 
 #[tauri::command]

@@ -1,0 +1,640 @@
+use std::sync::{Arc, Mutex};
+
+use serde::Serialize;
+use tauri::{
+    ipc::Channel, AppHandle, Emitter, EventTarget, Manager, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
+};
+
+use crate::{
+    config::{
+        ConfigError, ConfigStore, LyricsDisplayMode, LyricsLockMode, LyricsOverlayConfig,
+        VoiceOverlayPosition,
+    },
+    platform::windows::{enumerate_monitors, overlay_hwnd as native, WindowCallbacks},
+    sources::lyrics::{LyricsRuntime, Snapshot},
+    window_auth::{MAIN, OVERLAY_LYRICS},
+};
+
+use super::{
+    layout::{
+        logical_to_physical, owner_monitor_for_rect, physical_to_logical, primary_monitor,
+        LogicalSize, MonitorInfo, PhysicalRect,
+    },
+    registry::{OverlayId, OverlayRegistry},
+};
+
+type ConfigState = Result<ConfigStore, ConfigError>;
+
+#[derive(Default)]
+pub(crate) struct LyricsOverlay(Mutex<Runtime>);
+
+struct Runtime {
+    locked: bool,
+    protectively_hidden: bool,
+    voice_locked: bool,
+    updates: Option<Channel<LyricsEvent>>,
+    native_ready: bool,
+    creating: bool,
+    lock_mode: LyricsLockMode,
+    status: Option<crate::commands::lyrics::LyricsStatus>,
+    projection: Option<Projection>,
+}
+
+impl Default for Runtime {
+    fn default() -> Self {
+        Self {
+            locked: true,
+            protectively_hidden: false,
+            voice_locked: true,
+            updates: None,
+            native_ready: false,
+            creating: false,
+            lock_mode: LyricsLockMode::Linked,
+            status: None,
+            projection: None,
+        }
+    }
+}
+
+impl Runtime {
+    fn follow_voice(&mut self, locked: bool, mode: LyricsLockMode) -> bool {
+        let changed = self.voice_locked != locked;
+        self.voice_locked = locked;
+        if changed && mode == LyricsLockMode::Linked {
+            locked
+        } else {
+            self.locked
+        }
+    }
+}
+
+#[derive(Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Projection {
+    visible: bool,
+    locked: bool,
+    primary: Option<String>,
+    secondary: Option<String>,
+    display_mode: LyricsDisplayMode,
+    font_size: u8,
+    primary_color: String,
+    secondary_color: String,
+    outline_strength: u8,
+    opacity: f64,
+    max_width: u16,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "event", content = "payload")]
+pub(crate) enum LyricsEvent {
+    #[serde(rename = "lyrics-update")]
+    Update(Projection),
+}
+
+impl Projection {
+    fn new(config: &LyricsOverlayConfig, snapshot: Snapshot, locked: bool) -> Self {
+        let visible = config.enabled && config.visible && (!locked || snapshot.visible);
+        let (primary, secondary) = match (visible, locked) {
+            (true, false) => (
+                Some("示例歌词 · 跟随音乐的节奏".into()),
+                Some("拖动窗口调整歌词位置".into()),
+            ),
+            (true, true) => (snapshot.primary, snapshot.secondary),
+            (false, _) => (None, None),
+        };
+        Self {
+            visible,
+            locked,
+            primary,
+            secondary,
+            display_mode: config.display_mode,
+            font_size: config.font_size,
+            primary_color: config.primary_color.clone(),
+            secondary_color: config.secondary_color.clone(),
+            outline_strength: config.outline_strength,
+            opacity: config.opacity,
+            max_width: config.max_width,
+        }
+    }
+}
+
+fn store(app: &AppHandle) -> Result<tauri::State<'_, ConfigState>, String> {
+    let state = app.state::<ConfigState>();
+    state.as_ref().as_ref().map_err(|error| error.to_string())?;
+    Ok(state)
+}
+
+fn config(app: &AppHandle) -> Result<LyricsOverlayConfig, String> {
+    let state = store(app)?;
+    state
+        .as_ref()
+        .as_ref()
+        .map_err(ToString::to_string)?
+        .get()
+        .map(|config| config.overlays.lyrics)
+        .map_err(|error| error.to_string())
+}
+
+fn save(app: &AppHandle, change: impl FnOnce(&mut LyricsOverlayConfig)) -> Result<(), String> {
+    let state = store(app)?;
+    state
+        .as_ref()
+        .as_ref()
+        .map_err(ToString::to_string)?
+        .save_lyrics_window(change)
+        .map_err(|error| error.to_string())
+}
+
+fn placement(
+    config: &LyricsOverlayConfig,
+    monitor: &MonitorInfo,
+    position: Option<(i32, i32)>,
+) -> PhysicalRect {
+    let work = monitor.work_area;
+    let dpi = monitor.effective_dpi();
+    // Reserve the same header and row slots in locked and edit modes.
+    let width = logical_to_physical(f64::from(config.max_width), dpi).clamp(1, work.width().max(1));
+    let height = logical_to_physical(38.0 + 2.0 * (f64::from(config.font_size) * 1.3 + 4.0), dpi)
+        .clamp(1, work.height().max(1));
+    let (x, y) = position.unwrap_or_else(|| {
+        (
+            work.left + (work.width() - width) / 2,
+            work.bottom - height - logical_to_physical(48.0, dpi),
+        )
+    });
+    PhysicalRect {
+        x: x.clamp(work.left, (work.right - width).max(work.left)),
+        y: y.clamp(work.top, (work.bottom - height).max(work.top)),
+        width,
+        height,
+    }
+}
+
+fn reflow(app: &AppHandle) -> Result<(), String> {
+    let config = config(app)?;
+    let monitors = enumerate_monitors();
+    let target = config
+        .monitor_id
+        .as_ref()
+        .and_then(|id| monitors.iter().find(|m| &m.id == id));
+    let Some(monitor) = target.or_else(|| primary_monitor(&monitors)) else {
+        return Ok(());
+    };
+    let dpi = monitor.effective_dpi();
+    let saved = (target.is_some()
+        || (config.monitor_id.is_none() && (config.x, config.y) != (24, 320)))
+        .then(|| {
+            (
+                monitor
+                    .work_area
+                    .left
+                    .saturating_add(logical_to_physical(f64::from(config.x), dpi)),
+                monitor
+                    .work_area
+                    .top
+                    .saturating_add(logical_to_physical(f64::from(config.y), dpi)),
+            )
+        });
+    native::for_lyrics(|| {
+        if native::has_pending_drag() {
+            return Ok(());
+        }
+        let bounds = placement(&config, monitor, saved);
+        let current = native::snapshot()?;
+        if (current.x, current.y, current.width, current.height)
+            == (bounds.x, bounds.y, bounds.width, bounds.height)
+        {
+            return Ok(());
+        }
+        native::set_bounds(bounds)
+    })
+}
+
+fn commit_drag(app: &AppHandle, rect: PhysicalRect) -> Result<(), String> {
+    let config = config(app)?;
+    let monitors = enumerate_monitors();
+    let Some(monitor) =
+        owner_monitor_for_rect(rect, &monitors).or_else(|| primary_monitor(&monitors))
+    else {
+        return Ok(());
+    };
+    let rect = placement(&config, monitor, Some((rect.x, rect.y)));
+    let dpi = monitor.effective_dpi();
+    let position = VoiceOverlayPosition {
+        x: physical_to_logical(rect.x - monitor.work_area.left, dpi),
+        y: physical_to_logical(rect.y - monitor.work_area.top, dpi),
+        monitor_id: Some(monitor.id.clone()),
+    };
+    save_position(app, position)
+}
+
+pub(crate) fn save_position(app: &AppHandle, position: VoiceOverlayPosition) -> Result<(), String> {
+    let manager = app.state::<LyricsOverlay>();
+    let config = config(app)?;
+    if manager.state().locked || !config.enabled || !config.visible {
+        return Err("仅在歌词悬浮窗编辑时可保存位置".into());
+    }
+    let monitors = enumerate_monitors();
+    let monitor = monitors
+        .iter()
+        .find(|m| Some(&m.id) == position.monitor_id.as_ref())
+        .ok_or("歌词悬浮窗显示器无效")?;
+    let dpi = monitor.effective_dpi();
+    if position.x < 0
+        || position.y < 0
+        || position.x > physical_to_logical(monitor.work_area.width(), dpi)
+        || position.y > physical_to_logical(monitor.work_area.height(), dpi)
+    {
+        return Err("歌词悬浮窗位置超出工作区".into());
+    }
+    save(app, |config| {
+        config.x = position.x;
+        config.y = position.y;
+        config.monitor_id = position.monitor_id;
+    })?;
+    reflow(app)
+}
+
+fn log_result(result: Result<(), String>) {
+    if let Err(error) = result {
+        tracing::warn!(%error, "同步歌词悬浮窗失败");
+    }
+}
+
+fn build_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    if !OverlayRegistry::default().can_create_window(OverlayId::Lyrics) {
+        return Err("歌词悬浮窗未注册".into());
+    }
+    WebviewWindowBuilder::new(app, OVERLAY_LYRICS, WebviewUrl::default())
+        .title("歌词悬浮窗")
+        .visible(false)
+        .focused(false)
+        .focusable(false)
+        .transparent(true)
+        .background_color(tauri::window::Color(0, 0, 0, 0))
+        .decorations(false)
+        .shadow(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .disable_drag_drop_handler()
+        .build()
+        .map_err(|error| error.to_string())
+}
+
+fn initialize_window(app: &AppHandle, window: &WebviewWindow) -> Result<(), String> {
+    let commit = app.clone();
+    let lock = app.clone();
+    let display = app.clone();
+    let result = native::for_lyrics(|| {
+        native::initialize(
+            window.hwnd().map_err(|error| error.to_string())?.0,
+            LogicalSize::default(),
+            1.0,
+            WindowCallbacks {
+                on_position_committed: Box::new(move |rect| log_result(commit_drag(&commit, rect))),
+                on_quick_lock: Box::new(move || log_result(set_locked(&lock, true))),
+                on_display_change: Box::new(move || log_result(reflow(&display))),
+            },
+        )?;
+        reflow(app)
+    });
+    if result.is_err() {
+        let _ = window.destroy();
+    }
+    result?;
+    let manager = app.state::<LyricsOverlay>();
+    let (locked, subscribed) = {
+        let mut state = manager.state();
+        state.native_ready = true;
+        (state.locked, state.updates.is_some())
+    };
+    native::for_lyrics(|| -> Result<(), String> {
+        native::set_locked(locked)?;
+        if subscribed {
+            native::mark_ready(false)?;
+        }
+        Ok(())
+    })?;
+    publish(app)?;
+    Ok(())
+}
+
+impl LyricsOverlay {
+    fn state(&self) -> std::sync::MutexGuard<'_, Runtime> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+pub(crate) fn projection(app: &AppHandle) -> Result<Projection, String> {
+    let mut config = config(app)?;
+    let manager = app.state::<LyricsOverlay>();
+    let state = manager.state();
+    config.visible &= !state.protectively_hidden;
+    let locked = state.locked;
+    drop(state);
+    Ok(Projection::new(
+        &config,
+        app.state::<Arc<LyricsRuntime>>().snapshot(),
+        locked,
+    ))
+}
+
+fn publish(app: &AppHandle) -> Result<(), String> {
+    let manager = app.state::<LyricsOverlay>();
+    let channel = {
+        let state = manager.state();
+        if !state.native_ready {
+            return Ok(());
+        }
+        state.updates.clone()
+    };
+    let Some(channel) = channel else {
+        return Ok(());
+    };
+    let payload = projection(app)?;
+    if manager.state().projection.as_ref() == Some(&payload) {
+        return Ok(());
+    }
+    native::for_lyrics(|| native::set_visible(payload.visible))?;
+    channel
+        .send(LyricsEvent::Update(payload.clone()))
+        .map_err(|error| error.to_string())?;
+    manager.state().projection = Some(payload);
+    Ok(())
+}
+
+pub(crate) fn mark_ready(app: &AppHandle, updates: Channel<LyricsEvent>) -> Result<(), String> {
+    let manager = app.state::<LyricsOverlay>();
+    let (ready, previous) = {
+        let mut state = manager.state();
+        state.projection = None;
+        (state.native_ready, state.updates.replace(updates))
+    };
+    drop(previous);
+    if ready {
+        native::for_lyrics(|| native::mark_ready(false))?;
+        publish(app)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn set_locked(app: &AppHandle, locked: bool) -> Result<(), String> {
+    let manager = app.state::<LyricsOverlay>();
+    let change = {
+        let state = manager.state();
+        state.locked != locked || state.protectively_hidden
+    };
+    if change {
+        if manager.state().native_ready {
+            native::for_lyrics(|| {
+                if locked {
+                    native::flush_pending_drag_save();
+                }
+                if let Err(error) = native::set_locked(locked) {
+                    if locked {
+                        {
+                            let mut state = manager.state();
+                            state.protectively_hidden = true;
+                            state.projection = None;
+                        }
+                        native::protective_hide()?;
+                    }
+                    return Err(error);
+                }
+                Ok(())
+            })?;
+        }
+        let mut state = manager.state();
+        state.locked = locked;
+        state.protectively_hidden = false;
+    }
+    publish(app)
+}
+
+pub(crate) fn voice_lock_changed(app: &AppHandle, locked: bool) {
+    let Ok(config) = config(app) else { return };
+    let next = app
+        .state::<LyricsOverlay>()
+        .state()
+        .follow_voice(locked, config.lock_mode);
+    log_result(set_locked(app, next));
+}
+
+pub(crate) fn set_visible(app: &AppHandle, visible: bool) -> Result<(), String> {
+    save(app, |config| config.visible = visible)?;
+    publish(app)
+}
+
+pub(crate) fn reset_position(app: &AppHandle) -> Result<(), String> {
+    native::for_lyrics(native::cancel_pending_drag_save);
+    save(app, |config| {
+        config.x = 24;
+        config.y = 320;
+        config.monitor_id = None;
+    })?;
+    if app.state::<LyricsOverlay>().state().native_ready {
+        reflow(app)?;
+    }
+    Ok(())
+}
+
+fn sync_config(app: &AppHandle) -> Result<(), String> {
+    let config = config(app)?;
+    let manager = app.state::<LyricsOverlay>();
+    let (ready, follow, create) = {
+        let mut state = manager.state();
+        let follow = (state.lock_mode != config.lock_mode
+            && config.lock_mode == LyricsLockMode::Linked)
+            .then_some(state.voice_locked);
+        state.lock_mode = config.lock_mode;
+        let create = config.enabled && !state.native_ready && !state.creating;
+        state.creating |= create;
+        (state.native_ready, follow, create)
+    };
+    if let Some(locked) = follow {
+        set_locked(app, locked)?;
+    }
+    if create {
+        let app = app.clone();
+        // WebView2 creation runs outside the UI callback. HWND initialization is dispatched back.
+        tauri::async_runtime::spawn_blocking(move || {
+            let window = build_window(&app);
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                handle.state::<LyricsOverlay>().state().creating = false;
+                log_result(window.and_then(|window| initialize_window(&handle, &window)));
+            });
+        });
+    }
+    if ready && config.enabled {
+        reflow(app)?;
+    }
+    publish(app)
+}
+
+pub(crate) fn schedule_config(app: &AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || log_result(sync_config(&handle)));
+}
+
+pub(crate) fn observe(app: &AppHandle) {
+    let app = app.clone();
+    let (mut generations, closing) = app.state::<Arc<LyricsRuntime>>().subscribe();
+    tauri::async_runtime::spawn(async move {
+        let mut projection = generations.borrow_and_update().clone();
+        loop {
+            tokio::select! {
+                () = closing.cancelled() => break,
+                result = generations.changed() => {
+                    if result.is_err() { break }
+                    projection = generations.borrow_and_update().clone();
+                }
+                Ok(()) = projection.changed() => {}
+            }
+            let handle = app.clone();
+            if app
+                .run_on_main_thread(move || {
+                    let runtime = handle.state::<Arc<LyricsRuntime>>();
+                    let snapshot = runtime.snapshot();
+                    let status = crate::commands::lyrics::LyricsStatus::from_snapshot(&snapshot);
+                    let changed = handle
+                        .state::<LyricsOverlay>()
+                        .state()
+                        .status
+                        .replace(status.clone())
+                        .is_none_or(|previous| previous != status);
+                    if changed {
+                        let _ = handle.emit_to(
+                            EventTarget::webview_window(MAIN),
+                            "lyrics-status-changed",
+                            status,
+                        );
+                    }
+                    log_result(publish(&handle));
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::AppConfig, sources::lyrics::Phase, window_auth::WindowRole};
+
+    #[test]
+    fn lyrics_capability_grants_only_its_own_projection_ready_position_and_lock() {
+        let capability: serde_json::Value =
+            serde_json::from_str(include_str!("../../capabilities/overlay-lyrics.json")).unwrap();
+        assert_eq!(capability["windows"], serde_json::json!(["overlay-lyrics"]));
+        assert_eq!(
+            capability["permissions"],
+            serde_json::json!([
+                "allow-get-lyrics-overlay-projection",
+                "allow-lyrics-overlay-ready",
+                "allow-save-lyrics-overlay-position",
+                "allow-lock-lyrics-overlay",
+            ])
+        );
+        for (role, forbidden) in [
+            (WindowRole::Main, OVERLAY_LYRICS),
+            (WindowRole::OverlayVoice, OVERLAY_LYRICS),
+            (WindowRole::OverlayLyrics, MAIN),
+            (WindowRole::OverlayLyrics, crate::window_auth::OVERLAY_VOICE),
+        ] {
+            assert!(role.require(forbidden).is_err());
+        }
+        assert!(WindowRole::OverlayLyrics.require(OVERLAY_LYRICS).is_ok());
+    }
+
+    #[test]
+    fn linked_lock_follows_voice_transitions_and_independent_lock_retains_own_state() {
+        let mut runtime = Runtime::default();
+        assert!(runtime.locked);
+        runtime.locked = runtime.follow_voice(false, LyricsLockMode::Linked);
+        assert!(!runtime.locked);
+        // Quick lock changes lyrics only and remains in effect until the next voice transition.
+        runtime.locked = true;
+        assert!(!runtime.voice_locked);
+        assert!(runtime.follow_voice(false, LyricsLockMode::Linked));
+        assert!(runtime.follow_voice(true, LyricsLockMode::Linked));
+        assert!(!runtime.follow_voice(false, LyricsLockMode::Linked));
+        runtime.locked = false;
+        assert!(!runtime.follow_voice(true, LyricsLockMode::Independent));
+        assert!(Runtime::default().locked);
+    }
+
+    #[test]
+    fn disabled_hidden_and_invalid_playback_never_render_locked_lyrics() {
+        let mut config = AppConfig::default().overlays.lyrics;
+        let playing = Snapshot {
+            visible: true,
+            primary: Some("主歌词".into()),
+            secondary: Some("译文".into()),
+            status: Phase::Playing,
+            has_credential: true,
+        };
+        assert!(!Projection::new(&config, playing.clone(), true).visible);
+        config.enabled = true;
+        assert!(!Projection::new(&config, playing.clone(), false).visible);
+        config.visible = true;
+        let projected = Projection::new(&config, playing, true);
+        assert_eq!(projected.primary.as_deref(), Some("主歌词"));
+        assert_eq!(projected.secondary.as_deref(), Some("译文"));
+        for status in [Phase::Reconnecting, Phase::Paused, Phase::Playing] {
+            let empty = Snapshot {
+                status,
+                visible: false,
+                primary: None,
+                secondary: None,
+                has_credential: true,
+            };
+            let locked = Projection::new(&config, empty.clone(), true);
+            assert!(!locked.visible);
+            assert_eq!(locked.primary, None);
+            let edit = Projection::new(&config, empty, false);
+            assert!(edit.visible);
+            assert!(edit.secondary.is_some());
+        }
+        let wire = serde_json::to_value(projected).unwrap();
+        for field in ["serviceUrl", "botId", "hasCredential", "authMode"] {
+            assert!(wire.get(field).is_none());
+        }
+    }
+
+    #[test]
+    fn lyrics_placement_centers_and_clamps_to_negative_origin_high_dpi_work_area() {
+        use crate::overlay::layout::MonitorRect;
+
+        let mut config = AppConfig::default().overlays.lyrics;
+        let work = MonitorRect {
+            left: -1600,
+            top: -40,
+            right: 0,
+            bottom: 860,
+        };
+        let monitor = MonitorInfo {
+            id: "secondary".into(),
+            dpi: 144,
+            work_area: work,
+            is_primary: false,
+        };
+        let centered = placement(&config, &monitor, None);
+        assert!(work.contains_rect(centered));
+        assert_eq!(centered.x, -1520);
+        assert_eq!(centered.y + centered.height, 788);
+        config.max_width = 1920;
+        let clamped = placement(&config, &monitor, Some((-4000, 900)));
+        assert!(work.contains_rect(clamped));
+        assert_eq!(clamped.x, work.left);
+        assert_eq!(clamped.width, work.width());
+        assert_eq!(clamped.y + clamped.height, work.bottom);
+    }
+}

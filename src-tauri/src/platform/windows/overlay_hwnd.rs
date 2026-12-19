@@ -176,8 +176,43 @@ pub struct WindowCallbacks {
 
 // Setup, synchronous UI-thread calls and Win32 callbacks all run on the overlay window's UI thread.
 thread_local! {
-    static OVERLAY_STATE: Cell<Option<OverlayState>> = const { Cell::new(None) };
-    static CALLBACKS: RefCell<Option<WindowCallbacks>> = const { RefCell::new(None) };
+    static VOICE_STATE: Cell<Option<OverlayState>> = const { Cell::new(None) };
+    static VOICE_CALLBACKS: RefCell<Option<WindowCallbacks>> = const { RefCell::new(None) };
+    static LYRICS_STATE: Cell<Option<OverlayState>> = const { Cell::new(None) };
+    static LYRICS_CALLBACKS: RefCell<Option<WindowCallbacks>> = const { RefCell::new(None) };
+    static LYRICS_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+// Synchronous Win32 callbacks can nest when a window moves or changes style.
+fn with_slot<T>(lyrics: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LYRICS_ACTIVE.set(self.0);
+        }
+    }
+    let _restore = Restore(LYRICS_ACTIVE.replace(lyrics));
+    f()
+}
+
+pub(crate) fn for_lyrics<T>(f: impl FnOnce() -> T) -> T {
+    with_slot(true, f)
+}
+
+fn native_state() -> &'static std::thread::LocalKey<Cell<Option<OverlayState>>> {
+    if LYRICS_ACTIVE.get() {
+        &LYRICS_STATE
+    } else {
+        &VOICE_STATE
+    }
+}
+
+fn native_callbacks() -> &'static std::thread::LocalKey<RefCell<Option<WindowCallbacks>>> {
+    if LYRICS_ACTIVE.get() {
+        &LYRICS_CALLBACKS
+    } else {
+        &VOICE_CALLBACKS
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -206,17 +241,17 @@ pub struct NativeSnapshot {
 }
 
 pub fn is_overlay_thread() -> bool {
-    OVERLAY_STATE.get().is_some()
+    VOICE_STATE.get().is_some()
 }
 
 fn probe() -> Result<OverlayState> {
-    OVERLAY_STATE.get().ok_or_else(|| "悬浮窗不存在".into())
+    native_state().get().ok_or_else(|| "悬浮窗不存在".into())
 }
 
 fn update(change: impl FnOnce(&mut OverlayState)) {
-    if let Some(mut state) = OVERLAY_STATE.get() {
+    if let Some(mut state) = native_state().get() {
         change(&mut state);
-        OVERLAY_STATE.set(Some(state));
+        native_state().set(Some(state));
     }
 }
 
@@ -248,7 +283,13 @@ pub(crate) fn initialize(
 
     // SAFETY: The HWND belongs to this GUI thread and all callbacks share its lifetime.
     unsafe {
-        if SetWindowSubclass(hwnd, Some(overlay_proc), SUBCLASS_ID, 0) == 0 {
+        if SetWindowSubclass(
+            hwnd,
+            Some(overlay_proc),
+            SUBCLASS_ID,
+            usize::from(LYRICS_ACTIVE.get()),
+        ) == 0
+        {
             return Err(context("注册悬浮窗消息", io::Error::last_os_error()));
         }
 
@@ -276,7 +317,7 @@ pub(crate) fn initialize(
             return Err(context("订阅系统休眠恢复", error));
         }
 
-        OVERLAY_STATE.set(Some(OverlayState {
+        native_state().set(Some(OverlayState {
             hwnd,
             foreground_hook,
             power_notification,
@@ -295,7 +336,7 @@ pub(crate) fn initialize(
             top_offset_logical: EDIT_HEADER_TOTAL_HEIGHT_LOGICAL,
             multi_layout_enabled: false,
         }));
-        CALLBACKS.with(|slot| *slot.borrow_mut() = Some(callbacks));
+        native_callbacks().with(|slot| *slot.borrow_mut() = Some(callbacks));
     }
     Ok(())
 }
@@ -323,7 +364,7 @@ fn disable_webview_input(hwnd: HWND) -> Result<()> {
 }
 
 pub fn is_ready() -> bool {
-    OVERLAY_STATE.get().is_some_and(|state| state.ready)
+    native_state().get().is_some_and(|state| state.ready)
 }
 
 pub fn set_multi_layout_enabled(enabled: bool) {
@@ -331,7 +372,7 @@ pub fn set_multi_layout_enabled(enabled: bool) {
 }
 
 pub fn has_pending_drag() -> bool {
-    OVERLAY_STATE
+    native_state()
         .get()
         .is_some_and(|state| state.drag_save.has_pending_save)
 }
@@ -376,7 +417,7 @@ pub fn set_layout_metrics(base_logical: LogicalSize, user_scale: f64) -> Result<
 }
 
 pub fn cancel_pending_drag_save() {
-    if let Some(state) = OVERLAY_STATE.get() {
+    if let Some(state) = native_state().get() {
         // SAFETY: KillTimer on our own HWND is safe even if the timer is inactive.
         unsafe { KillTimer(state.hwnd, DRAG_SAVE_TIMER_ID) };
         update(|s| s.drag_save.clear_pending_save());
@@ -384,7 +425,7 @@ pub fn cancel_pending_drag_save() {
 }
 
 pub fn flush_pending_drag_save() -> bool {
-    let Some(state) = OVERLAY_STATE.get() else {
+    let Some(state) = native_state().get() else {
         return false;
     };
     commit_pending_drag_save(state.hwnd)
@@ -673,7 +714,7 @@ fn commit_pending_drag_save(hwnd: HWND) -> bool {
             width: (bounds.right - bounds.left).max(1),
             height: (bounds.bottom - bounds.top).max(1),
         };
-        CALLBACKS.with(|slot| {
+        native_callbacks().with(|slot| {
             if let Some(callbacks) = slot.borrow().as_ref() {
                 (callbacks.on_position_committed)(physical);
             }
@@ -723,7 +764,10 @@ unsafe extern "system" fn on_foreground(
     _: u32,
     _: u32,
 ) {
-    if let Some(state) = OVERLAY_STATE.get() {
+    for state in [VOICE_STATE.get(), LYRICS_STATE.get()]
+        .into_iter()
+        .flatten()
+    {
         if hook == state.foreground_hook && object == OBJID_WINDOW && child == 0 {
             // SAFETY: Queue work for the owning window; no work runs inside the event callback.
             unsafe { PostMessageW(state.hwnd, RESTORE_MESSAGE, 0, 0) };
@@ -737,9 +781,21 @@ unsafe extern "system" fn overlay_proc(
     wparam: WPARAM,
     lparam: LPARAM,
     subclass: usize,
-    _: usize,
+    lyrics_slot: usize,
 ) -> LRESULT {
-    if let Some(state) = OVERLAY_STATE
+    with_slot(lyrics_slot != 0, || {
+        overlay_message(hwnd, message, wparam, lparam, subclass)
+    })
+}
+
+fn overlay_message(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    subclass: usize,
+) -> LRESULT {
+    if let Some(state) = native_state()
         .get()
         .filter(|state| state.ready && !state.locked)
     {
@@ -834,7 +890,7 @@ unsafe extern "system" fn overlay_proc(
                     }
                     update(|s| s.quick_lock = interaction);
                     if should_lock {
-                        CALLBACKS.with(|slot| {
+                        native_callbacks().with(|slot| {
                             if let Some(callbacks) = slot.borrow().as_ref() {
                                 (callbacks.on_quick_lock)();
                             }
@@ -867,9 +923,16 @@ unsafe extern "system" fn overlay_proc(
             return 0;
         }
         WM_DPICHANGED => {
-            if let Some(state) = OVERLAY_STATE.get() {
+            if let Some(state) = native_state().get() {
                 let new_dpi = (wparam & 0xffff) as u32;
                 if new_dpi > 0 {
+                    if LYRICS_ACTIVE.get() {
+                        if state.drag_offset.is_none() && !state.drag_save.has_pending_save {
+                            // SAFETY: Defer reflow to the owning HWND outside this DPI callback.
+                            unsafe { PostMessageW(hwnd, REFRESH_MULTI_GEOMETRY_MESSAGE, 0, 0) };
+                        }
+                        return 0;
+                    }
                     if state.multi_layout_enabled && !state.drag_save.has_pending_save {
                         // A layout move already carries target-DPI bounds. Recheck
                         // geometry after SetWindowPos returns, outside its callbacks.
@@ -904,8 +967,8 @@ unsafe extern "system" fn overlay_proc(
         WM_NCDESTROY => {
             // SAFETY: Clean up any pending debounce timer on window teardown.
             unsafe { KillTimer(hwnd, DRAG_SAVE_TIMER_ID) };
-            CALLBACKS.with(|slot| *slot.borrow_mut() = None);
-            if let Some(state) = OVERLAY_STATE.take() {
+            native_callbacks().with(|slot| *slot.borrow_mut() = None);
+            if let Some(state) = native_state().take() {
                 // SAFETY: Subscriptions were installed on this thread for this HWND.
                 unsafe {
                     UnhookWinEvent(state.foreground_hook);
@@ -928,13 +991,13 @@ unsafe extern "system" fn overlay_proc(
         WM_POWERBROADCAST if wparam == PBT_APMRESUMEAUTOMATIC as usize => Some(Recovery::Resume),
         _ => None,
     };
-    if let (Some(reason), Some(state)) = (reason, OVERLAY_STATE.get()) {
+    if let (Some(reason), Some(state)) = (reason, native_state().get()) {
         if state.ready && state.hwnd == hwnd {
             if matches!(reason, Recovery::Display)
                 || (state.multi_layout_enabled
                     && matches!(reason, Recovery::Dpi | Recovery::Resume))
             {
-                CALLBACKS.with(|slot| {
+                native_callbacks().with(|slot| {
                     if let Some(callbacks) = slot.borrow().as_ref() {
                         (callbacks.on_display_change)();
                     }

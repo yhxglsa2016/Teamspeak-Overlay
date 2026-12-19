@@ -201,6 +201,7 @@ pub async fn update_config(
     window
         .state::<Arc<crate::sources::lyrics::LyricsRuntime>>()
         .sync_config(revision, &committed.overlays.lyrics);
+    crate::overlay::lyrics::schedule_config(window.app_handle());
     apply_runtime_sync(
         &sync_guard,
         revision,
@@ -231,6 +232,7 @@ pub async fn patch_config(
     window
         .state::<Arc<crate::sources::lyrics::LyricsRuntime>>()
         .sync_config(revision, &merged.overlays.lyrics);
+    crate::overlay::lyrics::schedule_config(window.app_handle());
     apply_runtime_sync(
         &sync_guard,
         revision,

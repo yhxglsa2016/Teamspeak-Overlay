@@ -461,7 +461,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
     );
   }
 
-  const navBadges = deriveNavBadges(sourceStatus, mockState, overlay?.voice ?? null);
+  const navBadges = deriveNavBadges(sourceStatus, mockState, overlay?.voice ?? null, config?.overlays.lyrics.enabled);
   const shared = deriveSharedOverlayStatus(overlay?.voice ?? null, config);
   const quickDisabled = overlayBusy || !(overlay?.voice.ready ?? false);
   const voiceReady = overlay?.voice.ready ?? false;
@@ -576,7 +576,21 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
           />
         )}
 
-        {page === "extensions" && <ExtensionsPage config={config} overlay={overlay} />}
+        {page === "extensions" && <ExtensionsPage
+          config={config.overlays.lyrics}
+          onPatch={(lyrics) => updateConfigPatch({ overlays: { lyrics } })}
+          beforeAction={async () => {
+            patchSchedulerRef.current?.flush();
+            await patchSchedulerRef.current?.whenIdle();
+          }}
+          onVisibilityChanged={(visible) => {
+            const current = configRef.current;
+            if (current) applyConfig({
+              ...current,
+              overlays: { ...current.overlays, lyrics: { ...current.overlays.lyrics, visible } },
+            });
+          }}
+        />}
 
         <SystemPage windowHandle={windowHandle} active={page === "system"}
           onAlert={reportAlert} modalOpen={modal !== null} />

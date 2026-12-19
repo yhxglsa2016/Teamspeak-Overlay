@@ -1,6 +1,7 @@
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { createRoot } from "react-dom/client";
 import { MainWindow } from "./windows/main/MainWindow";
+import { LyricsOverlay } from "./windows/overlays/lyrics/LyricsOverlay";
 import { VoiceOverlay } from "./windows/overlays/voice/VoiceOverlay";
 import { resolveWindow } from "./windows/resolveWindow";
 import "./styles/index.css";
@@ -16,6 +17,8 @@ if (windowLabel) {
   createRoot(root).render(
     windowLabel === "main" ? (
       <MainWindow windowHandle={windowHandle} />
+    ) : windowLabel === "overlay-lyrics" ? (
+      <LyricsOverlay />
     ) : (
       <VoiceOverlay windowHandle={windowHandle} />
     ),

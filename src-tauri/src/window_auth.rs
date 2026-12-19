@@ -1,12 +1,14 @@
 use thiserror::Error;
 
 pub const MAIN: &str = "main";
+pub const OVERLAY_LYRICS: &str = "overlay-lyrics";
 pub const OVERLAY_VOICE: &str = "overlay-voice";
 
 #[derive(Clone, Copy)]
 pub enum WindowRole {
     Main,
     OverlayVoice,
+    OverlayLyrics,
 }
 
 #[derive(Debug, PartialEq, Error)]
@@ -18,6 +20,7 @@ impl WindowRole {
         let allowed = match self {
             Self::Main => MAIN,
             Self::OverlayVoice => OVERLAY_VOICE,
+            Self::OverlayLyrics => OVERLAY_LYRICS,
         };
         if label == allowed {
             Ok(())

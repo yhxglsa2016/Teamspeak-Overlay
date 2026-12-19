@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::window_auth::OVERLAY_VOICE;
 
-pub const OVERLAY_LYRICS: &str = "overlay-lyrics";
+pub use crate::window_auth::OVERLAY_LYRICS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,8 +59,8 @@ impl Default for OverlayRegistry {
                     id: OverlayId::Lyrics,
                     kind: OverlayKind::Lyrics,
                     window_label: OverlayId::Lyrics.window_label(),
-                    title: "歌词悬浮窗（v2.0 预留）",
-                    implemented: false,
+                    title: "歌词悬浮窗",
+                    implemented: true,
                     window_created: false,
                 },
             ],

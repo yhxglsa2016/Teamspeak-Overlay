@@ -58,6 +58,7 @@ pub(crate) struct LyricsRuntime {
     closing: CancellationToken,
     state: Mutex<State>,
     credential_writes: Mutex<()>,
+    projections: watch::Sender<watch::Receiver<Snapshot>>,
 }
 
 struct State {
@@ -75,14 +76,16 @@ impl LyricsRuntime {
         config: &LyricsOverlayConfig,
     ) -> Self {
         let closing = CancellationToken::new();
+        let snapshots = watch::channel(Snapshot::hidden(Phase::Disabled, false)).1;
         let runtime = Self {
+            projections: watch::channel(snapshots.clone()).0,
             executor,
             vault,
             state: Mutex::new(State {
                 config_revision: 0,
                 settings: config.into(),
                 active: None,
-                snapshots: watch::channel(Snapshot::hidden(Phase::Disabled, false)).1,
+                snapshots,
                 edit: closing.child_token(),
             }),
             closing,
@@ -100,6 +103,15 @@ impl LyricsRuntime {
 
     pub(crate) fn snapshot(&self) -> Snapshot {
         self.state().snapshots.borrow().clone()
+    }
+
+    pub(crate) fn subscribe(
+        &self,
+    ) -> (
+        watch::Receiver<watch::Receiver<Snapshot>>,
+        CancellationToken,
+    ) {
+        (self.projections.subscribe(), self.closing.clone())
     }
 
     pub(crate) fn sync_config(&self, revision: u64, config: &LyricsOverlayConfig) {
@@ -143,7 +155,8 @@ impl LyricsRuntime {
         };
         let (sender, receiver) = watch::channel(Snapshot::hidden(initial, false));
         // Each worker owns its own sender, so a superseded worker cannot publish to this receiver.
-        state.snapshots = receiver;
+        state.snapshots = receiver.clone();
+        self.projections.send_replace(receiver);
         let Some(scope) = state.settings.scope.clone() else {
             return;
         };
@@ -198,12 +211,18 @@ impl LyricsRuntime {
         self: &Arc<Self>,
         mode: LyricsAuthMode,
         input: CredentialInput,
+        expected_origin: Option<reqwest::Url>,
     ) -> Result<(), String> {
         let vault = self.vault.clone().ok_or(STORAGE_ERROR)?;
         let (scope, edit) = {
             let mut state = self.state();
             let scope = state.settings.scope.clone().ok_or(NEEDS_ADDRESS)?;
-            if self.closing.is_cancelled() || scope.mode != mode {
+            if self.closing.is_cancelled()
+                || scope.mode != mode
+                || expected_origin
+                    .as_ref()
+                    .is_some_and(|origin| origin != &scope.origin)
+            {
                 return Err(SETTINGS_CHANGED.into());
             }
             (scope, self.replace_edit(&mut state))

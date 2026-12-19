@@ -43,9 +43,9 @@ pub(crate) enum Phase {
 pub(crate) struct Snapshot {
     pub(crate) status: Phase,
     pub(crate) has_credential: bool,
-    pub(super) visible: bool,
-    pub(super) primary: Option<String>,
-    pub(super) secondary: Option<String>,
+    pub(crate) visible: bool,
+    pub(crate) primary: Option<String>,
+    pub(crate) secondary: Option<String>,
 }
 
 impl Snapshot {

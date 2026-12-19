@@ -54,7 +54,7 @@ fn dual_mixed_dpi_monitors() -> Vec<MonitorInfo> {
 }
 
 #[test]
-fn registry_creates_only_voice_and_reserves_lyrics_without_window() {
+fn registry_supports_lyrics_without_creating_it_by_default() {
     let registry = OverlayRegistry::default();
     assert_eq!(registry.list().len(), 2);
 
@@ -66,9 +66,9 @@ fn registry_creates_only_voice_and_reserves_lyrics_without_window() {
 
     let lyrics = registry.get(OverlayId::Lyrics).expect("lyrics reserved");
     assert_eq!(lyrics.window_label, OVERLAY_LYRICS);
-    assert!(!lyrics.implemented);
+    assert!(lyrics.implemented);
     assert!(!lyrics.window_created);
-    assert!(!registry.can_create_window(OverlayId::Lyrics));
+    assert!(registry.can_create_window(OverlayId::Lyrics));
 }
 
 #[test]
