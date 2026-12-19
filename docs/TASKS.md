@@ -1429,11 +1429,11 @@ flowchart TD
 | 应用主图标原稿 | 已就绪 `assets/icons/raw/app-icon.jpg` |
 | 托盘图标原稿 | 已就绪 `assets/icons/raw/tray-icon.jpg` |
 | 状态图标参考合图 | 已就绪 `assets/icons/raw/status-icons-sheet.jpg` |
-| 当前实施阶段 | **v1.1 阶段 A（GA 门禁）正式放行**（v1.0.0 28/28 保持归档；v1.1 模块 A 阶段 A `MS-T01～MS-T03` 完成并通过两轮 GA 终审，准备进入阶段 B `MS-T04～MS-T07`） |
-| 已完成原子任务 | v1.0：28 / 28；v1.1 模块 A：3 / 18（`MS-T01`、`MS-T02`、`MS-T03` 完成） |
-| 已通过阶段门禁 | v1.0：5 / 5（G0～G4）；v1.1：1 / 4（GA 经两轮只读终审 `GO` 放行） |
-| 最终验收用例 | v1.0：19 / 19（干净机与 8h 长稳由用户独立补跑）；v1.1：待阶段 B～E 展开 |
-| 下一批可执行任务 | 进入 [ROADMAP_V1.1_V1.2.md](./ROADMAP_V1.1_V1.2.md) 阶段 B：**`MS-T04`**（多连接领域契约与生命周期事件）→ **`MS-T05`**（连接级 `VoiceStateStore`）→ **`MS-T06`**（`SourceArbiter` 单/多服策略）→ **`MS-T07`**（配置 `Schema v2`） |
+| 当前实施阶段 | **v1.1 阶段 B（GB 门禁）完成**（v1.0.0 28/28 保持归档；v1.1 模块 A 阶段 A～B `MS-T01～MS-T07` 全部完成并合入 `dev`，准备进入阶段 C `MS-T08～MS-T11`） |
+| 已完成原子任务 | v1.0：28 / 28；v1.1 模块 A：7 / 18（`MS-T01～MS-T07` 完成） |
+| 已通过阶段门禁 | v1.0：5 / 5（G0～G4）；v1.1：2 / 4（GA 两轮终审 `GO` 放行；GB 自动化全量门禁 PASS，留待模块 A 阶段 E 统一只读终审） |
+| 最终验收用例 | v1.0：19 / 19（干净机与 8h 长稳由用户独立补跑）；v1.1：待阶段 C～E 展开 |
+| 下一批可执行任务 | 进入 [ROADMAP_V1.1_V1.2.md](./ROADMAP_V1.1_V1.2.md) 阶段 C：**`MS-T08`**（TS6 多 `Ready` 连接输出与属性隔离）+ **`MS-T09`**（TS3 Bridge v2 编解码、协商与 v1 兼容）→ **`MS-T10`**（TS3 插件多 Handler 缓存与公平队列）→ **`MS-T11`**（Rust Bridge 多会话接收与集成） |
 | 当前跨阶段阻塞 | 无 |
 
 **TeamSpeak Overlay v1.0.0 已正式放行（`dev @ e923138`，Rust 300 + 前端 180 + 性能统计 9 + C++ `ctest` 4/4 + M0 样本 5/5 + 完整 `build-release.ps1` 冻结 NSIS `60469952...` 与插件包 `9226d0ab...`），独立性能测试包已输出至 `E:\Code\Teamspeak-Overlay-Test`。**
@@ -1477,3 +1477,4 @@ flowchart TD
 | 2026-12-19 | v1.29 | 修复编辑态顶栏 `76px` 空白并同步 Win32 命中区合入 `dev`（`e923138`，Rust 300 + 前端 180 + CTest 4/4 + NSIS `60469952...`），独立性能/长稳测试包输出至 `E:\Code\Teamspeak-Overlay-Test`；经用户批准正式放行 v1.0.0（28/28，G0～G4 PASS；干净机与 5m/8h 长稳由用户自测），进入 GitHub 私人仓库与 CI/CD 完善。 |
 | 2026-12-19 | v1.30 | 更新 §11 看板：标记 GitHub 仓库与 CI/CD 已完成，将下一步任务指向已吸收 `codex/gpt-6.3-astra` 审核意见的 [ROADMAP_V1.1_V1.2.md](./ROADMAP_V1.1_V1.2.md) 阶段 A 技术探针（保留 v1.0 放行历史记录不变）。 |
 | 2026-12-19 | v1.31 | 完成 v1.1 模块 A 阶段 A（`MS-T01 @ 4111fa8`、`MS-T02 @ 6a378a9`、`MS-T03 @ 215d0bd`），通过 GA 两轮只读终审（一轮 `codex/gpt-6.3-astra` 13 项全部闭环修复、二轮 `antigravity/gemini-4-neon` 裁决 `GO`，新增 0 P0/0 P1），快进合入 `dev` 并更新 §11 看板，准备进入阶段 B（`MS-T04～MS-T07`）。 |
+| 2026-12-19 | v1.32 | 完成 v1.1 模块 A 阶段 B（`MS-T04 @ b95b6da`、`MS-T07 @ 363c34f`、`MS-T05 @ 480826d`、`MS-T06 @ 623610a`），GB 全量自动化门禁 PASS（Rust `fmt`/`clippy`/`test` 335/335 + 前端 `typecheck`/`test` 189/189/`build`）并归档 `docs/verification/V1.1-gb-stage-b.md`，快进合入 `dev` 并更新 §11 看板，准备进入阶段 C（`MS-T08～MS-T11`）。 |
