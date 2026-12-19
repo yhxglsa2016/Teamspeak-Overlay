@@ -1436,7 +1436,7 @@ flowchart TD
 | 下一批可执行任务 | 用户使用最终冻结的 `TeamSpeak Overlay_1.0.0_x64-setup.exe` 与 `ts_overlay_bridge.ts3_plugin` 完成 **M4-T5 统一实机验收**，归档后正式勾选 G3/G4 放行 v1.0 RC |
 | 当前跨阶段阻塞 | 无 |
 
-**G4 两轮只读终审全部问题（6 P1 + 9 P2 + 5 处尾项）均已闭环修复并合入 `dev`（`5becfcc`，Rust 297 + 前端 155 + 性能统计 9 + C++ `ctest` 4/4 + M0 样本 5/5 + 完整 `build-release.ps1` 四方哈希校验通过），最终 1.0.0 候选安装包已冻结，现交由用户开展 T05 实机验收。**
+**T05 实机反馈的 7 项体验与细节问题已全部闭环修复并合入 `dev`（`43d68b7`，Rust 300 + 前端 178 + 性能统计 9 + C++ `ctest` 4/4 + M0 样本 5/5 + 完整 `build-release.ps1` 重新冻结 1.0.0 安装包 `87cfdb3c...`），现交由用户复测 7 项修复（干净 Windows 机验证与 5m/8h 长稳性能列为后续补测项）。**
 
 ---
 
@@ -1473,3 +1473,4 @@ flowchart TD
 | 2026-12-19 | v1.25 | M4-T3（统一 `1.0.0` 版本与 `yhxglsa2016` 署名、简体中文 NSIS 安装程序、WebView2 引导、TS3 插件随包资源整合、`scripts/release/build-release.ps1` 与 `docs/verification/M4-packaging.md`）合入 `dev`（`0915d49`，Rust 277 + 前端 149 + NSIS 正式打包全 PASS），标记 `M4-T3` `⏳ 待实机` 并启动 M4-T4。 |
 | 2026-12-19 | v1.26 | M4-T4（`scripts/perf/` 性能/延迟/长稳采集工具、120 人大频道压测、四组 30s Release 实测基线与 `docs/verification/M4-performance.md`）合入 `dev`（`138c441`，Rust 278 + 前端 150 + 性能汇总 4/4 全 PASS，空闲 CPU 0.021%、20 人发言 0.846%、首帧 P95 6.429ms），标记 `M4-T4` `⏳ 待实机` 并待命至 04:30 AM 定时触发 G4 终审。 |
 | 2026-12-19 | v1.27 | 完成 G4 一轮只读终审（`codex/gpt-6.3-astra`，0 P0 / 6 P1 / 9 P2）、两批次闭环修复（`3f0edbc`、`4ddf08a`）、二轮只读复审与 5 处尾项收口（`5becfcc`），重新通过完整 `scripts/release/build-release.ps1` 冻结最终 1.0.0 候选安装包（NSIS `7d72ca46...`、插件包 `9226d0ab...`，Rust 297 + 前端 155 + 性能统计 9 + C++ `ctest` 4/4 全 PASS），进入 M4-T5 统一实机验收。 |
+| 2026-12-19 | v1.28 | 完成 T05 第一～五阶段（除干净机与长稳）实机反馈 7 项统一修复并合入 `dev`（`43d68b7`：首次关闭习惯弹窗、物理键位+11 标点键录制免疫中文 IME、错误弹窗化、TS3 监听日志可读与 TS6 重连降噪、锁定/编辑固定槽位零抖动、动态条 `4px` 紧邻间距、TS3 初始发言标志核查），全量门禁（Rust 300 + 前端 178 + 性能 9 + CTest 4/4）PASS 并重新冻结 1.0.0 安装包（NSIS `87cfdb3c...`）。 |
