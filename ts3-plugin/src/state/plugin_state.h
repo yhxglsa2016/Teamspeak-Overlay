@@ -9,6 +9,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <map>
 
 namespace ts_overlay::state {
 
@@ -25,9 +26,24 @@ public:
     void setClock(ClockFn clock);
     void setEventHandler(EventHandler eventHandler);
 
+    template <typename Callback>
+    void runHostCallback(Callback&& callback) {
+        HostCall lease(*this);
+        if (lease) {
+            callback(*this);
+        }
+    }
+
     void initialize();
     void shutdown();
-    void requestResync();
+    void drainHostCalls();
+    std::optional<std::vector<std::uint64_t>> connectionIds(std::size_t newSessionLength = 0);
+    std::vector<StateEvent> takeRemovals();
+    std::optional<StateEvent> baseline(std::uint64_t id);
+    bool healthy();
+    bool canSend(const StateEvent& event);
+    void requestResync(std::uint64_t id = 0);
+    void release(std::size_t bytes) { queue_.release(bytes); }
     std::optional<StateEvent> tryNextEvent();
     std::optional<StateEvent> waitNextEvent(std::chrono::milliseconds timeout);
 
@@ -73,25 +89,53 @@ public:
     std::uint64_t revision() const;
 
 private:
-    std::optional<StateEvent> takeNextEvent(std::optional<std::uint64_t> generation);
-    StateEvent snapshotEvent() const;
-    void publishEvent(StateEvent event);
-    std::uint64_t nowMs() const;
-    bool ready() const noexcept;
-    bool isCurrent(std::uint64_t handler) const noexcept;
-    void bumpVoiceSession() noexcept;
-    void publishSnapshot(protocol::SnapshotPayload snapshot);
-    void publishInvalidated(std::uint64_t connectionId, std::uint64_t now);
-    void publishDelta(protocol::DeltaPayload delta);
-    void rebuildSnapshot(bool preserveExisting);
-    protocol::SnapshotPayload captureSnapshot(bool preserveExisting);
+    struct Cache {
+        protocol::SnapshotPayload snapshot;
+        protocol::MicEvidence mic = protocol::MicEvidence::None;
+        bool outgoingWhisper = false;
+        protocol::InvalidationReason reason = protocol::InvalidationReason::CaptureFailed;
+    };
 
-    void handleClientMove(std::uint64_t handler, std::uint32_t clientId, std::uint64_t oldChannelId,
-                          std::uint64_t newChannelId, const char* reason);
-    void addMember(std::uint32_t clientId);
-    void removeMember(std::uint32_t clientId, const char* reason);
-    protocol::SnapshotMember* findMember(std::uint32_t clientId);
-    const protocol::SnapshotMember* findMember(std::uint32_t clientId) const;
+    struct Connection {
+        std::uint64_t id = 0;
+        std::uint64_t voice = 1;
+        std::uint64_t revision = 0;
+        std::uint64_t captureVersion = 0;
+        bool dirty = true;
+        std::shared_ptr<const Cache> cache;
+    };
+
+    class HostCall {
+    public:
+        explicit HostCall(PluginState& state);
+        ~HostCall();
+        explicit operator bool() const noexcept { return acquired_; }
+
+    private:
+        PluginState& state_;
+        bool acquired_ = false;
+    };
+
+    using Edit = std::function<std::optional<protocol::DeltaPayload>(Cache&, std::uint64_t)>;
+
+    std::uint64_t nowMs() const;
+    void enumerate();
+    bool addConnection(std::uint64_t handler, std::shared_ptr<const Cache> initial,
+                       queue::RetiredEvents& dropped);
+    void notify(const StateEvent& event);
+    void mark(std::uint64_t id, StateEvent::Kind kind, queue::RetiredEvents& dropped);
+    StateEvent makeEvent(std::uint64_t handler, const Connection& connection,
+                         StateEvent::Kind kind) const;
+    StateEvent prepareBaseline(std::uint64_t handler, Connection& connection,
+                               queue::RetiredEvents& dropped);
+    void rebuildSnapshot(std::uint64_t handler, bool newVoice = false,
+                         std::uint64_t channelFilter = 0);
+    Cache captureSnapshot(std::uint64_t handler, const Cache* previous);
+    void edit(std::uint64_t handler, const Edit& change);
+    void handleClientMove(std::uint64_t handler, std::uint32_t clientId,
+                          std::uint64_t oldChannelId, std::uint64_t newChannelId,
+                          const char* reason);
+    static protocol::SnapshotMember* findMember(Cache& cache, std::uint32_t clientId);
     static protocol::SnapshotMember makeMember(std::uint32_t clientId,
                                                const sdk::ClientAttributes& attributes,
                                                std::uint64_t now);
@@ -108,12 +152,14 @@ private:
     mutable std::mutex stateMutex_;
     queue::EventQueue queue_;
 
-    std::uint64_t revision_ = 0;
-    std::uint64_t voiceSessionId_ = 1;
+    std::map<std::uint64_t, Connection> connections_;
+    std::condition_variable hostDrained_;
+    std::uint64_t lastConnectionId_ = 0;
+    std::uint64_t topologyVersion_ = 0;
     std::uint64_t currentHandler_ = 0;
-    bool initialized_ = false;
+    std::size_t hostCalls_ = 0;
+    bool enumerated_ = false;
     bool active_ = false;
-    protocol::SnapshotPayload snapshot_;
 };
 
 }  // namespace ts_overlay::state

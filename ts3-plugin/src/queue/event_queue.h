@@ -4,45 +4,60 @@
 
 #include <chrono>
 #include <condition_variable>
-#include <cstddef>
-#include <cstdint>
+#include <list>
+#include <map>
 #include <mutex>
-#include <optional>
-#include <variant>
-#include <vector>
 
 namespace ts_overlay::queue {
 
 inline constexpr std::size_t kDeltaCapacity = 256;
+inline constexpr std::size_t kDeltaBytes = 1024 * 1024;
+inline constexpr std::size_t kConnectionCapacity = 64;
+inline constexpr std::size_t kRemovalCapacity = 1024;
 
-struct ResyncNeeded {};
-using QueueRead = std::variant<std::monostate, state::StateEvent, ResyncNeeded>;
+using RetiredEvents = std::list<state::StateEvent>;
 
 class EventQueue {
 public:
     explicit EventQueue(std::size_t capacity = kDeltaCapacity);
 
     void push(state::StateEvent event);
-    void requestResync();
-    QueueRead tryPop(std::optional<std::uint64_t> generation = {});
-    // A reset or stop interrupts existing waits even if new work arrives immediately.
-    std::optional<std::uint64_t> waitForWork(std::chrono::milliseconds timeout);
+    void push(state::StateEvent event, RetiredEvents& retired);
+    void rebase(std::uint64_t id, RetiredEvents& retired);
+    std::vector<state::StateEvent> takeRemovals();
+    std::optional<state::StateEvent> tryPop();
+    void release(std::size_t deltaBytes);
+    void waitForWork(std::chrono::milliseconds timeout);
+    bool healthy();
+    bool baselinePending(std::uint64_t id);
+    void beginTransport(std::size_t sessionLength, RetiredEvents& retired);
     void stop();
+    void stop(RetiredEvents& retired);
     void reset();
 
 private:
-    void clearDeltas();
-    void reset(bool stopped);
+    struct Lane {
+        RetiredEvents deltas;
+        std::size_t bytes = 0;
+        bool baseline = false;
+        bool hints = false;
+        bool preferHints = false;
+    };
+
+    void discard(Lane& lane, RetiredEvents& retired);
+    void clear(bool stopped, RetiredEvents& retired);
 
     std::mutex mutex_;
     std::condition_variable ready_;
-    std::vector<std::optional<state::StateEvent>> deltas_;
-    std::optional<state::StateEvent> snapshot_;
-    std::size_t head_ = 0;
-    std::size_t size_ = 0;
-    std::uint64_t voiceSessionId_ = 0;
+    std::map<std::uint64_t, Lane> lanes_;
+    std::vector<state::StateEvent> removals_;
+    const std::size_t capacity_;
+    std::size_t sessionLength_ = 0;
+    std::size_t count_ = 0;
+    std::size_t bytes_ = 0;
+    std::uint64_t cursor_ = 0;
     std::uint64_t generation_ = 0;
-    bool needsResync_ = false;
+    bool removalOverflow_ = false;
     bool stopped_ = true;
 };
 

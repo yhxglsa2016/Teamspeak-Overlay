@@ -79,8 +79,10 @@ extern "C" __declspec(dllexport) void ts3plugin_shutdown() noexcept {
 extern "C" __declspec(dllexport) void ts3plugin_currentServerConnectionChanged(
     uint64 serverConnectionHandlerID) noexcept {
     try {
-        globalRuntime().state().onCurrentServerConnectionChanged(
-            static_cast<std::uint64_t>(serverConnectionHandlerID));
+        globalRuntime().state().runHostCallback([&](auto& state) {
+            state.onCurrentServerConnectionChanged(
+                static_cast<std::uint64_t>(serverConnectionHandlerID));
+        });
     } catch (...) {
     }
 }
@@ -88,8 +90,10 @@ extern "C" __declspec(dllexport) void ts3plugin_currentServerConnectionChanged(
 extern "C" __declspec(dllexport) void ts3plugin_onConnectStatusChangeEvent(
     uint64 serverConnectionHandlerID, int newStatus, unsigned int errorNumber) noexcept {
     try {
-        globalRuntime().state().onConnectStatusChange(
-            static_cast<std::uint64_t>(serverConnectionHandlerID), newStatus, errorNumber);
+        globalRuntime().state().runHostCallback([&](auto& state) {
+            state.onConnectStatusChange(
+                static_cast<std::uint64_t>(serverConnectionHandlerID), newStatus, errorNumber);
+        });
     } catch (...) {
     }
 }
@@ -97,8 +101,10 @@ extern "C" __declspec(dllexport) void ts3plugin_onConnectStatusChangeEvent(
 extern "C" __declspec(dllexport) void ts3plugin_onServerStopEvent(
     uint64 serverConnectionHandlerID, const char* shutdownMessage) noexcept {
     try {
-        globalRuntime().state().onServerStop(
-            static_cast<std::uint64_t>(serverConnectionHandlerID), shutdownMessage);
+        globalRuntime().state().runHostCallback([&](auto& state) {
+            state.onServerStop(
+                static_cast<std::uint64_t>(serverConnectionHandlerID), shutdownMessage);
+        });
     } catch (...) {
     }
 }
@@ -106,9 +112,11 @@ extern "C" __declspec(dllexport) void ts3plugin_onServerStopEvent(
 extern "C" __declspec(dllexport) void ts3plugin_onTalkStatusChangeEvent(
     uint64 serverConnectionHandlerID, int status, int isReceivedWhisper, anyID clientID) noexcept {
     try {
-        globalRuntime().state().onTalkStatusChange(
-            static_cast<std::uint64_t>(serverConnectionHandlerID), status, isReceivedWhisper,
-            toClientId(clientID));
+        globalRuntime().state().runHostCallback([&](auto& state) {
+            state.onTalkStatusChange(
+                static_cast<std::uint64_t>(serverConnectionHandlerID), status, isReceivedWhisper,
+                toClientId(clientID));
+        });
     } catch (...) {
     }
 }
@@ -117,10 +125,12 @@ extern "C" __declspec(dllexport) void ts3plugin_onClientMoveEvent(
     uint64 serverConnectionHandlerID, anyID clientID, uint64 oldChannelID, uint64 newChannelID,
     int visibility, const char* moveMessage) noexcept {
     try {
-        globalRuntime().state().onClientMove(
-            static_cast<std::uint64_t>(serverConnectionHandlerID), toClientId(clientID),
-            static_cast<std::uint64_t>(oldChannelID), static_cast<std::uint64_t>(newChannelID),
-            visibility, moveMessage);
+        globalRuntime().state().runHostCallback([&](auto& state) {
+            state.onClientMove(
+                static_cast<std::uint64_t>(serverConnectionHandlerID), toClientId(clientID),
+                static_cast<std::uint64_t>(oldChannelID), static_cast<std::uint64_t>(newChannelID),
+                visibility, moveMessage);
+        });
     } catch (...) {
     }
 }
@@ -133,10 +143,12 @@ extern "C" __declspec(dllexport) void ts3plugin_onClientMoveMovedEvent(
     (void)moverName;
     (void)moverUniqueIdentifier;
     try {
-        globalRuntime().state().onClientMoveMoved(
-            static_cast<std::uint64_t>(serverConnectionHandlerID), toClientId(clientID),
-            static_cast<std::uint64_t>(oldChannelID), static_cast<std::uint64_t>(newChannelID),
-            visibility, moveMessage);
+        globalRuntime().state().runHostCallback([&](auto& state) {
+            state.onClientMoveMoved(
+                static_cast<std::uint64_t>(serverConnectionHandlerID), toClientId(clientID),
+                static_cast<std::uint64_t>(oldChannelID), static_cast<std::uint64_t>(newChannelID),
+                visibility, moveMessage);
+        });
     } catch (...) {
     }
 }
@@ -145,10 +157,12 @@ extern "C" __declspec(dllexport) void ts3plugin_onClientMoveTimeoutEvent(
     uint64 serverConnectionHandlerID, anyID clientID, uint64 oldChannelID, uint64 newChannelID,
     int visibility, const char* timeoutMessage) noexcept {
     try {
-        globalRuntime().state().onClientMoveTimeout(
-            static_cast<std::uint64_t>(serverConnectionHandlerID), toClientId(clientID),
-            static_cast<std::uint64_t>(oldChannelID), static_cast<std::uint64_t>(newChannelID),
-            visibility, timeoutMessage);
+        globalRuntime().state().runHostCallback([&](auto& state) {
+            state.onClientMoveTimeout(
+                static_cast<std::uint64_t>(serverConnectionHandlerID), toClientId(clientID),
+                static_cast<std::uint64_t>(oldChannelID), static_cast<std::uint64_t>(newChannelID),
+                visibility, timeoutMessage);
+        });
     } catch (...) {
     }
 }
@@ -157,10 +171,12 @@ extern "C" __declspec(dllexport) void ts3plugin_onClientMoveSubscriptionEvent(
     uint64 serverConnectionHandlerID, anyID clientID, uint64 oldChannelID, uint64 newChannelID,
     int visibility) noexcept {
     try {
-        globalRuntime().state().onClientMoveSubscription(
-            static_cast<std::uint64_t>(serverConnectionHandlerID), toClientId(clientID),
-            static_cast<std::uint64_t>(oldChannelID), static_cast<std::uint64_t>(newChannelID),
-            visibility);
+        globalRuntime().state().runHostCallback([&](auto& state) {
+            state.onClientMoveSubscription(
+                static_cast<std::uint64_t>(serverConnectionHandlerID), toClientId(clientID),
+                static_cast<std::uint64_t>(oldChannelID), static_cast<std::uint64_t>(newChannelID),
+                visibility);
+        });
     } catch (...) {
     }
 }
@@ -173,10 +189,12 @@ extern "C" __declspec(dllexport) void ts3plugin_onClientKickFromChannelEvent(
     (void)kickerName;
     (void)kickerUniqueIdentifier;
     try {
-        globalRuntime().state().onClientKickFromChannel(
-            static_cast<std::uint64_t>(serverConnectionHandlerID), toClientId(clientID),
-            static_cast<std::uint64_t>(oldChannelID), static_cast<std::uint64_t>(newChannelID),
-            visibility, kickMessage);
+        globalRuntime().state().runHostCallback([&](auto& state) {
+            state.onClientKickFromChannel(
+                static_cast<std::uint64_t>(serverConnectionHandlerID), toClientId(clientID),
+                static_cast<std::uint64_t>(oldChannelID), static_cast<std::uint64_t>(newChannelID),
+                visibility, kickMessage);
+        });
     } catch (...) {
     }
 }
@@ -189,10 +207,12 @@ extern "C" __declspec(dllexport) void ts3plugin_onClientKickFromServerEvent(
     (void)kickerName;
     (void)kickerUniqueIdentifier;
     try {
-        globalRuntime().state().onClientKickFromServer(
-            static_cast<std::uint64_t>(serverConnectionHandlerID), toClientId(clientID),
-            static_cast<std::uint64_t>(oldChannelID), static_cast<std::uint64_t>(newChannelID),
-            visibility, kickMessage);
+        globalRuntime().state().runHostCallback([&](auto& state) {
+            state.onClientKickFromServer(
+                static_cast<std::uint64_t>(serverConnectionHandlerID), toClientId(clientID),
+                static_cast<std::uint64_t>(oldChannelID), static_cast<std::uint64_t>(newChannelID),
+                visibility, kickMessage);
+        });
     } catch (...) {
     }
 }
@@ -207,10 +227,12 @@ extern "C" __declspec(dllexport) void ts3plugin_onClientBanFromServerEvent(
     (void)time;
     (void)kickMessage;
     try {
-        globalRuntime().state().onClientBanFromServer(
-            static_cast<std::uint64_t>(serverConnectionHandlerID), toClientId(clientID),
-            static_cast<std::uint64_t>(oldChannelID), static_cast<std::uint64_t>(newChannelID),
-            visibility);
+        globalRuntime().state().runHostCallback([&](auto& state) {
+            state.onClientBanFromServer(
+                static_cast<std::uint64_t>(serverConnectionHandlerID), toClientId(clientID),
+                static_cast<std::uint64_t>(oldChannelID), static_cast<std::uint64_t>(newChannelID),
+                visibility);
+        });
     } catch (...) {
     }
 }
@@ -218,9 +240,11 @@ extern "C" __declspec(dllexport) void ts3plugin_onClientBanFromServerEvent(
 extern "C" __declspec(dllexport) void ts3plugin_onChannelSubscribeEvent(
     uint64 serverConnectionHandlerID, uint64 channelID) noexcept {
     try {
-        globalRuntime().state().onChannelSubscribe(
-            static_cast<std::uint64_t>(serverConnectionHandlerID),
-            static_cast<std::uint64_t>(channelID));
+        globalRuntime().state().runHostCallback([&](auto& state) {
+            state.onChannelSubscribe(
+                static_cast<std::uint64_t>(serverConnectionHandlerID),
+                static_cast<std::uint64_t>(channelID));
+        });
     } catch (...) {
     }
 }
@@ -228,8 +252,10 @@ extern "C" __declspec(dllexport) void ts3plugin_onChannelSubscribeEvent(
 extern "C" __declspec(dllexport) void ts3plugin_onChannelSubscribeFinishedEvent(
     uint64 serverConnectionHandlerID) noexcept {
     try {
-        globalRuntime().state().onChannelSubscribeFinished(
-            static_cast<std::uint64_t>(serverConnectionHandlerID));
+        globalRuntime().state().runHostCallback([&](auto& state) {
+            state.onChannelSubscribeFinished(
+                static_cast<std::uint64_t>(serverConnectionHandlerID));
+        });
     } catch (...) {
     }
 }
@@ -237,9 +263,11 @@ extern "C" __declspec(dllexport) void ts3plugin_onChannelSubscribeFinishedEvent(
 extern "C" __declspec(dllexport) void ts3plugin_onChannelUnsubscribeEvent(
     uint64 serverConnectionHandlerID, uint64 channelID) noexcept {
     try {
-        globalRuntime().state().onChannelUnsubscribe(
-            static_cast<std::uint64_t>(serverConnectionHandlerID),
-            static_cast<std::uint64_t>(channelID));
+        globalRuntime().state().runHostCallback([&](auto& state) {
+            state.onChannelUnsubscribe(
+                static_cast<std::uint64_t>(serverConnectionHandlerID),
+                static_cast<std::uint64_t>(channelID));
+        });
     } catch (...) {
     }
 }
@@ -247,9 +275,11 @@ extern "C" __declspec(dllexport) void ts3plugin_onChannelUnsubscribeEvent(
 extern "C" __declspec(dllexport) void ts3plugin_onUpdateChannelEvent(
     uint64 serverConnectionHandlerID, uint64 channelID) noexcept {
     try {
-        globalRuntime().state().onUpdateChannel(
-            static_cast<std::uint64_t>(serverConnectionHandlerID),
-            static_cast<std::uint64_t>(channelID));
+        globalRuntime().state().runHostCallback([&](auto& state) {
+            state.onUpdateChannel(
+                static_cast<std::uint64_t>(serverConnectionHandlerID),
+                static_cast<std::uint64_t>(channelID));
+        });
     } catch (...) {
     }
 }
@@ -261,9 +291,11 @@ extern "C" __declspec(dllexport) void ts3plugin_onUpdateChannelEditedEvent(
     (void)invokerName;
     (void)invokerUniqueIdentifier;
     try {
-        globalRuntime().state().onUpdateChannelEdited(
-            static_cast<std::uint64_t>(serverConnectionHandlerID),
-            static_cast<std::uint64_t>(channelID));
+        globalRuntime().state().runHostCallback([&](auto& state) {
+            state.onUpdateChannelEdited(
+                static_cast<std::uint64_t>(serverConnectionHandlerID),
+                static_cast<std::uint64_t>(channelID));
+        });
     } catch (...) {
     }
 }
@@ -275,8 +307,10 @@ extern "C" __declspec(dllexport) void ts3plugin_onUpdateClientEvent(
     (void)invokerName;
     (void)invokerUniqueIdentifier;
     try {
-        globalRuntime().state().onUpdateClient(
-            static_cast<std::uint64_t>(serverConnectionHandlerID), toClientId(clientID));
+        globalRuntime().state().runHostCallback([&](auto& state) {
+            state.onUpdateClient(
+                static_cast<std::uint64_t>(serverConnectionHandlerID), toClientId(clientID));
+        });
     } catch (...) {
     }
 }
@@ -285,8 +319,10 @@ extern "C" __declspec(dllexport) void ts3plugin_onClientSelfVariableUpdateEvent(
     uint64 serverConnectionHandlerID, int flag, const char* oldValue,
     const char* newValue) noexcept {
     try {
-        globalRuntime().state().onClientSelfVariableUpdate(
-            static_cast<std::uint64_t>(serverConnectionHandlerID), flag, oldValue, newValue);
+        globalRuntime().state().runHostCallback([&](auto& state) {
+            state.onClientSelfVariableUpdate(
+                static_cast<std::uint64_t>(serverConnectionHandlerID), flag, oldValue, newValue);
+        });
     } catch (...) {
     }
 }

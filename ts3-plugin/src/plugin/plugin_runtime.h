@@ -28,7 +28,20 @@ public:
     void setEventHandler(state::EventHandler eventHandler);
 
 private:
+    class LifecycleOperation {
+    public:
+        explicit LifecycleOperation(PluginRuntime& runtime);
+        ~LifecycleOperation();
+        bool initialized = false;
+
+    private:
+        PluginRuntime& runtime_;
+    };
+
     std::mutex lifecycleMutex_;
+    std::condition_variable lifecycleChanged_;
+    bool transitioning_ = false;
+    bool initialized_ = false;
     sdk::SdkClient sdk_;
     state::PluginState state_;
     worker::BridgeWorker worker_;

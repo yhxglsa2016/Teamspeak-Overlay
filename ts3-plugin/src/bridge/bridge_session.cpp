@@ -113,15 +113,27 @@ std::uint64_t unixTimeMs() {
         std::chrono::system_clock::now().time_since_epoch()).count());
 }
 
-bool BridgeSession::receiveOnce(std::vector<protocol::Message>& messages) {
+bool BridgeSession::receiveOnce(std::vector<protocol::V2Message>& messages) {
     std::array<std::uint8_t, 8192> buffer;
     const auto count = socket_.tryRead(buffer.data(), static_cast<int>(buffer.size()));
     protocol::ProtocolError error{};
-    return count >= 0 && (count == 0 ||
-        decoder_.feed(buffer.data(), static_cast<std::size_t>(count), messages, error));
+    std::vector<protocol::ReceivedFrame> decoded;
+    if (count < 0 || (count != 0 &&
+        !decoder_.feedReceived(buffer.data(), static_cast<std::size_t>(count),
+                               protocol::Version::V2, decoded, error))) {
+        return false;
+    }
+    for (auto& frame : decoded) {
+        auto* valid = std::get_if<protocol::BridgeFrame>(&frame);
+        if (!valid) {
+            return false;
+        }
+        messages.push_back(std::move(std::get<protocol::V2Message>(*valid)));
+    }
+    return true;
 }
 
-std::optional<protocol::Message> BridgeSession::receive(Tick deadline) {
+std::optional<protocol::V2Message> BridgeSession::receive(Tick deadline) {
     while (std::chrono::steady_clock::now() < deadline) {
         if (pending_.empty() && !receiveOnce(pending_)) {
             return std::nullopt;
@@ -138,12 +150,18 @@ std::optional<protocol::Message> BridgeSession::receive(Tick deadline) {
     return std::nullopt;
 }
 
-bool BridgeSession::poll(std::vector<protocol::Message>& messages) {
+bool BridgeSession::poll(std::vector<protocol::V2Message>& messages) {
     if (!pending_.empty()) {
         messages.swap(pending_);
         return true;
     }
     return receiveOnce(messages);
+}
+
+template <typename T>
+const T* handshakeMessage(const std::optional<protocol::V2Message>& frame) {
+    const auto* common = frame ? std::get_if<protocol::Message>(&*frame) : nullptr;
+    return common ? std::get_if<T>(common) : nullptr;
 }
 
 bool BridgeSession::authenticate(const BridgeConfig& config, std::string_view version,
@@ -158,8 +176,9 @@ bool BridgeSession::authenticate(const BridgeConfig& config, std::string_view ve
         return false;
     }
 
+    // The v2 decoder requires the exact capability list on each handshake leg.
     const auto response = receive(deadline);
-    const auto* challenge = response ? std::get_if<protocol::Challenge>(&*response) : nullptr;
+    const auto* challenge = handshakeMessage<protocol::Challenge>(response);
     if (!challenge) {
         return false;
     }
@@ -173,80 +192,140 @@ bool BridgeSession::authenticate(const BridgeConfig& config, std::string_view ve
         !send(protocol::Auth{*proof}, deadline)) {
         return false;
     }
-
-    auto result = receive(deadline);
-    auto* ok = result ? std::get_if<protocol::AuthOk>(&*result) : nullptr;
+    const auto result = receive(deadline);
+    const auto* ok = handshakeMessage<protocol::AuthOk>(result);
     if (!ok) {
         return false;
     }
-    sessionId_ = std::move(ok->bridgeSessionId);
+    sessionId_ = ok->bridgeSessionId;
     return true;
 }
 
-bool BridgeSession::sendFrame(std::string frame, Tick deadline) {
-    if (frame.size() > protocol::kMaxFrameBytes) {
-        return false;
-    }
-    frame.push_back('\n');
-    return socket_.sendAll(frame, deadline);
+bool BridgeSession::sendFrame(const protocol::V2Message& message, Tick deadline) {
+    std::string line;
+    protocol::ProtocolError error{};
+    return protocol::encodeBridgeLine(message, line, error) && socket_.sendAll(line, deadline);
 }
 
 bool BridgeSession::send(const protocol::Message& message, Tick deadline) {
-    return sendFrame(protocol::encodeMessage(message), deadline);
+    return sendFrame(message, deadline);
 }
 
-bool BridgeSession::sendData(std::string frame, Tick deadline) {
-    if (nextSeq_ == 0 || !sendFrame(std::move(frame), deadline)) {
+SendResult BridgeSession::sendData(protocol::BridgeFrame message, Tick deadline) {
+    if (nextSeq_ == 0) {
+        return SendResult::Failed;
+    }
+    std::string line;
+    protocol::ProtocolError error{};
+    if (!protocol::encodeBridgeLine(message, line, error)) {
+        return error == protocol::ProtocolError::FrameTooLarge ? SendResult::Oversized
+                                                               : SendResult::InvalidData;
+    }
+    message = protocol::Message{protocol::Ping{}};
+    return writeDataLine(line, deadline);
+}
+
+SendResult BridgeSession::writeDataLine(std::string_view line, Tick deadline) {
+    if (nextSeq_ == 0 || !socket_.sendAll(line, deadline)) {
+        return SendResult::Failed;
+    }
+    nextSeq_ = nextSeq_ == (std::numeric_limits<std::uint64_t>::max)() ? 0 : nextSeq_ + 1;
+    return SendResult::Sent;
+}
+
+bool BridgeSession::beginBatch(std::uint64_t batch, const std::vector<std::uint64_t>& ids,
+                               Tick deadline) {
+    return sendData(protocol::V2Message{protocol::SyncBegin{{sessionId_, nextSeq_, batch}, ids}}, deadline) == SendResult::Sent;
+}
+
+bool BridgeSession::endBatch(std::uint64_t batch, Tick deadline) {
+    return sendData(protocol::V2Message{protocol::SyncEnd{{sessionId_, nextSeq_, batch}}}, deadline) == SendResult::Sent;
+}
+
+SendResult BridgeSession::sendEvent(state::StateEvent event, std::optional<std::uint64_t> batch,
+                                    Tick deadline, const BetweenChunks& betweenChunks) {
+    using Kind = state::StateEvent::Kind;
+    protocol::ConnectionHeader header{sessionId_, event.connectionId, event.voiceSessionId,
+                                      event.revision, nextSeq_, batch};
+    if (event.kind == Kind::Removed) {
+        return sendData(protocol::V2Message{protocol::ConnectionFrame{header, protocol::ConnectionRemoved{}}}, deadline);
+    }
+    if (event.kind == Kind::Delta && event.delta) {
+        return sendData(protocol::V2Message{protocol::ConnectionFrame{header, std::move(*event.delta)}}, deadline);
+    }
+    if (event.kind == Kind::Hints) {
+        return sendHints(header, event, deadline) ? SendResult::Sent : SendResult::Failed;
+    }
+    return sendSnapshot(header, event, deadline, betweenChunks);
+}
+
+bool BridgeSession::sendHints(protocol::ConnectionHeader& header, const state::StateEvent& event,
+                              Tick deadline) {
+    header.seq = nextSeq_;
+    if (sendData(protocol::V2Message{protocol::ConnectionFrame{header, protocol::ConnectionMic{event.mic}}},
+                 deadline) != SendResult::Sent) {
         return false;
     }
-    ++nextSeq_;
-    return true;
+    header.seq = nextSeq_;
+    return sendData(protocol::V2Message{protocol::ConnectionFrame{header, protocol::ConnectionFocus{event.current}}},
+                    deadline) == SendResult::Sent;
 }
 
-bool BridgeSession::sendEvent(state::StateEvent event, Tick deadline) {
-    protocol::DataFrameHeader header{sessionId_, event.voiceSessionId, nextSeq_};
-    if (event.kind == state::StateEvent::Kind::Snapshot && event.snapshot) {
-        return sendSnapshot({std::move(header), std::move(*event.snapshot)}, deadline);
+SendResult BridgeSession::sendSnapshot(protocol::ConnectionHeader& header, const state::StateEvent& event,
+                                 Tick deadline, const BetweenChunks& betweenChunks) {
+    const auto invalidate = [&](protocol::InvalidationReason reason) {
+        return sendData(protocol::V2Message{protocol::ConnectionFrame{header, protocol::ConnectionInvalidated{reason}}},
+                        deadline) == SendResult::Sent ? SendResult::Invalidated : SendResult::Failed;
+    };
+    if (!event.snapshot || event.snapshot->syncState != protocol::SyncState::Ready) {
+        return invalidate(event.reason);
     }
-    if (event.kind == state::StateEvent::Kind::Delta && event.delta) {
-        return sendData(protocol::encodeMessage(
-            protocol::DeltaFrame{std::move(header), std::move(*event.delta)}), deadline);
+    const auto payload = protocol::encodeSnapshotPayload(*event.snapshot, header.revision);
+    if (payload.size() > protocol::kMaxSnapshotBytes) {
+        return invalidate(protocol::InvalidationReason::ResourceLimit);
     }
-    return false;
-}
+    std::string line;
+    protocol::ProtocolError error{};
+    if (protocol::encodeV2SnapshotLine(header, payload, line, error)) {
+        if (writeDataLine(line, deadline) != SendResult::Sent) {
+            return SendResult::Failed;
+        }
+        return sendHints(header, event, deadline) ? SendResult::Sent : SendResult::Failed;
+    }
+    if (error != protocol::ProtocolError::FrameTooLarge || !protocol::isValidUtf8(payload)) {
+        return invalidate(protocol::InvalidationReason::CaptureFailed);
+    }
 
-bool BridgeSession::sendSnapshot(protocol::SnapshotFrame snapshot, Tick deadline) {
-    protocol::Message message(std::move(snapshot));
-    auto frame = protocol::encodeMessage(message);
-    if (frame.size() <= protocol::kMaxFrameBytes) {
-        return sendData(std::move(frame), deadline);
+    auto fragments = protocol::ConnectionFrame{header, protocol::ChunkData{}};
+    auto& chunk = std::get<protocol::ChunkData>(fragments.data);
+    fragments.header.seq = (std::numeric_limits<std::uint64_t>::max)();
+    chunk.totalChunks = protocol::kMaxSnapshotChunks;
+    chunk.chunkIndex = chunk.totalChunks - 1;
+    chunk.data = "x";
+    std::string reserved;
+    if (!protocol::encodeBridgeFrame(protocol::V2Message{fragments}, reserved, error)) {
+        return SendResult::Failed;
     }
-    const auto& full = std::get<protocol::SnapshotFrame>(message);
-    const auto payload = protocol::encodeSnapshotPayload(full.payload);
-    if (payload.size() > protocol::kMaxSnapshotBytes || !protocol::isValidUtf8(payload)) {
-        return false;
-    }
-
-    // Reserve room for the widest possible numeric fields and for the actual session identifiers.
-    protocol::SnapshotChunk chunk{full.header, protocol::kMaxSnapshotChunks - 1,
-                                  protocol::kMaxSnapshotChunks, {}};
-    chunk.header.seq = (std::numeric_limits<std::uint64_t>::max)();
-    const auto overhead = protocol::encodeMessage(chunk).size();
-    const auto parts = splitPayload(payload, protocol::kMaxFrameBytes - overhead);
+    const auto parts = splitPayload(payload, protocol::kMaxFrameBytes - reserved.size() + 1);
     if (parts.empty() || parts.size() > protocol::kMaxSnapshotChunks) {
-        return false;
+        return invalidate(protocol::InvalidationReason::ResourceLimit);
     }
+
+    const auto fragmentDeadline = (std::min)(deadline, std::chrono::steady_clock::now() + std::chrono::seconds(5));
     chunk.totalChunks = static_cast<std::uint32_t>(parts.size());
     chunk.chunkIndex = 0;
     for (const auto part : parts) {
-        chunk.header.seq = nextSeq_;
-        chunk.data.assign(part.data(), part.size());
-        if (!sendData(protocol::encodeMessage(chunk), deadline)) {
-            return false;
+        if (!betweenChunks(fragmentDeadline) || std::chrono::steady_clock::now() >= fragmentDeadline) {
+            return SendResult::Failed;
+        }
+        fragments.header.seq = nextSeq_;
+        chunk.data.assign(part);
+        if (sendData(protocol::V2Message{fragments}, fragmentDeadline) != SendResult::Sent) {
+            return SendResult::Failed;
         }
         ++chunk.chunkIndex;
     }
-    return true;
+    return sendHints(header, event, deadline) ? SendResult::Sent : SendResult::Failed;
 }
 
 }  // namespace ts_overlay::bridge

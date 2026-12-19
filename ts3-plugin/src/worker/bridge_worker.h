@@ -18,8 +18,15 @@ namespace ts_overlay::worker {
 // Implementations may read or wake the value queue and its cached snapshot.
 struct EventSource {
     std::function<std::optional<state::StateEvent>(std::chrono::milliseconds)> waitNext;
-    std::function<void()> requestResync;
+    std::function<std::optional<std::vector<std::uint64_t>>(std::size_t)> connectionIds;
+    std::function<std::vector<state::StateEvent>()> takeRemovals;
+    std::function<std::optional<state::StateEvent>(std::uint64_t)> baseline;
+    std::function<void(std::uint64_t)> requestResync;
+    std::function<void(std::size_t)> release;
+    std::function<bool()> healthy;
+    std::function<bool(const state::StateEvent&)> canSend;
     std::function<void()> stop;
+    std::function<void()> drain;
 };
 
 struct WorkerTiming {

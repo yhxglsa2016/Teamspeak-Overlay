@@ -195,7 +195,8 @@ using Message = std::variant<Hello,
 
 bool decodeMessage(const std::string& line, Message& out, ProtocolError& error);
 std::string encodeMessage(const Message& message);
-std::string encodeSnapshotPayload(const SnapshotPayload& payload);
+std::string encodeSnapshotPayload(const SnapshotPayload& payload,
+                                  std::optional<std::uint64_t> revision = {});
 bool parseSnapshotPayloadText(const std::string& text, SnapshotPayload& out);
 
 
@@ -288,6 +289,18 @@ bool decodeBridgeFrame(const std::string& line, std::optional<Version> expected,
                        BridgeFrame& out, ProtocolError& error);
 bool encodeBridgeFrame(const BridgeFrame& frame, std::string& line, ProtocolError& error);
 bool encodeBridgeLine(const BridgeFrame& frame, std::string& line, ProtocolError& error);
+struct DeltaTextSizes {
+    std::size_t patchNickname = 0;
+    std::size_t memberNickname = 0;
+    std::size_t reason = 0;
+};
+DeltaTextSizes measureDeltaText(const DeltaPayload& payload);
+std::size_t deltaJsonBytes(std::size_t sessionLength, std::uint64_t connectionId,
+                           std::uint64_t voiceSessionId, std::uint64_t revision,
+                           const DeltaPayload& payload,
+                           std::optional<DeltaTextSizes> textSizes = {});
+bool encodeV2SnapshotLine(const ConnectionHeader& header, const std::string& payload,
+                          std::string& line, ProtocolError& error);
 bool parseV2SnapshotPayloadText(const std::string& text, SnapshotPayload& out);
 
 struct Negotiated {

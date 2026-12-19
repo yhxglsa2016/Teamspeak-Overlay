@@ -4,10 +4,11 @@
 #include <cstdio>
 #include <future>
 #include <stdexcept>
-#include <utility>
 
 using namespace std::chrono_literals;
-using namespace ts_overlay;
+namespace queue = ts_overlay::queue;
+namespace protocol = ts_overlay::protocol;
+using ts_overlay::state::StateEvent;
 
 namespace {
 
@@ -17,227 +18,165 @@ void check(bool condition, const char* message) {
     }
 }
 
-state::StateEvent snapshot(std::uint64_t session) {
-    state::StateEvent event;
-    event.voiceSessionId = session;
-    event.snapshot.emplace();
+StateEvent marker(std::uint64_t connection, StateEvent::Kind kind = StateEvent::Kind::Snapshot) {
+    StateEvent event;
+    event.connectionId = connection;
+    event.kind = kind;
     return event;
 }
 
-state::StateEvent delta(protocol::DeltaKind kind, std::uint64_t clientId, std::uint64_t time,
-                        std::uint64_t session = 1) {
-    state::StateEvent event;
-    event.kind = state::StateEvent::Kind::Delta;
-    event.voiceSessionId = session;
+StateEvent update(std::uint64_t connection, std::uint64_t client, std::string nickname = {}) {
+    auto event = marker(connection, StateEvent::Kind::Delta);
+    event.voiceSessionId = 1;
+    event.revision = 1;
     event.delta.emplace();
-    event.delta->kind = kind;
-    event.delta->clientId = clientId;
-    event.delta->timestampMs = time;
+    event.delta->kind = protocol::DeltaKind::MemberUpdate;
+    event.delta->clientId = client;
+    event.delta->properties.emplace();
+    if (!nickname.empty()) {
+        event.delta->properties->nickname = std::move(nickname);
+    }
     return event;
 }
 
-void startSession(queue::EventQueue& events) {
-    events.reset();
-    events.push(snapshot(1));
-    check(std::get<state::StateEvent>(events.tryPop()).snapshot.has_value(), "缺少初始快照");
+StateEvent pop(queue::EventQueue& events) {
+    auto event = events.tryPop();
+    check(event.has_value(), "队列应有待发事件");
+    events.release(event->deltaBytes);
+    return std::move(*event);
 }
 
-void testTalkBurst() {
-    queue::EventQueue events(1);
-    startSession(events);
-    for (std::uint64_t tick = 1; tick <= 10000; ++tick) {
-        auto event = delta(protocol::DeltaKind::Talk, 17, tick);
-        auto& patch = event.delta->properties.emplace();
-        if (tick % 2 != 0) {
-            event.delta->talkStatus = protocol::TalkStatus::Talking;
-            patch.talkStartedAtMs.emplace(tick);
-        } else {
-            event.delta->talkStatus = protocol::TalkStatus::Silent;
-            patch.talkStartedAtMs.emplace(std::nullopt);
-            patch.lastTalkEndedAtMs.emplace(tick);
-        }
-        patch.talkStatus = event.delta->talkStatus;
-        events.push(std::move(event));
+void testMergeAndBarriers() {
+    queue::EventQueue events;
+    events.reset();
+    auto first = update(1, 7, "first");
+    first.delta->properties->away = true;
+    first.delta->properties->talkStartedAtMs.emplace(42);
+    events.push(std::move(first));
+    events.push(update(2, 7, "other"));
+    auto next = update(1, 7);
+    next.delta->properties->talkStartedAtMs.emplace(std::nullopt);
+    next.delta->properties->inputMuted = true;
+    events.push(std::move(next));
+    const auto merged = pop(events);
+    const auto& patch = *merged.delta->properties;
+    check(merged.connectionId == 1 && patch.nickname == "first" && patch.away == true &&
+          patch.inputMuted == true && patch.talkStartedAtMs && !*patch.talkStartedAtMs,
+          "队尾合并须保留缺省字段并应用显式 null");
+    check(pop(events).delta->properties->nickname == "other" && !events.tryPop(),
+          "同 clientId 不能跨连接合并");
+
+    events.push(update(1, 7, "before"));
+    auto leave = update(1, 7);
+    leave.delta->kind = protocol::DeltaKind::MemberLeft;
+    leave.delta->properties.reset();
+    events.push(std::move(leave));
+    events.push(update(1, 7, "after"));
+    check(pop(events).delta->properties->nickname == "before" &&
+          pop(events).delta->kind == protocol::DeltaKind::MemberLeft &&
+          pop(events).delta->properties->nickname == "after", "成员进出是合并屏障");
+
+    events.push(update(1, 7));
+    auto newVoice = update(1, 7);
+    newVoice.voiceSessionId = 2;
+    events.push(std::move(newVoice));
+    check(pop(events).voiceSessionId == 1 && pop(events).voiceSessionId == 2,
+          "语音会话不同不能合并");
+
+    events.push(update(1, 7));
+    events.push(marker(1));
+    events.push(update(1, 7));
+    check(pop(events).kind == StateEvent::Kind::Snapshot && !events.tryPop(),
+          "快照清除该连接的旧增量");
+    events.push(update(1, 7));
+    events.push(marker(1, StateEvent::Kind::Removed));
+    check(pop(events).kind == StateEvent::Kind::Removed && !events.tryPop(),
+          "移除清除该连接的旧增量");
+}
+
+void testCountBudgetAndFairness() {
+    queue::EventQueue events;
+    events.reset();
+    for (std::uint64_t id = 1; id <= 256; ++id) {
+        events.push(update(1, id));
     }
-    const auto result = std::get<state::StateEvent>(events.tryPop());
-    const auto& latest = *result.delta;
-    check(latest.talkStatus == protocol::TalkStatus::Silent && latest.timestampMs == 10000 &&
-              latest.properties->talkStatus == protocol::TalkStatus::Silent &&
-              latest.properties->talkStartedAtMs.has_value() &&
-              !latest.properties->talkStartedAtMs->has_value() &&
-              latest.properties->lastTalkEndedAtMs->value_or(0) == 10000 &&
-              std::holds_alternative<std::monostate>(events.tryPop()),
-          "高频开始与停止应始终合并为最后的静音状态及时间戳");
-}
+    auto inFlight = events.tryPop();
+    check(inFlight && inFlight->delta, "满队列首个增量");
+    events.push(update(2, 7));
+    events.release(inFlight->deltaBytes);
+    auto quiet = pop(events);
+    check(quiet.connectionId == 2 && quiet.delta, "竞争时先隔离热服并继续推进轮询游标");
+    auto hot = pop(events);
+    check(hot.connectionId == 1 && hot.kind == StateEvent::Kind::Snapshot && !events.tryPop(),
+          "在途增量也占用条数额度，热服只保留局部重拍");
 
-void testPatchMerge() {
-    queue::EventQueue events(1);
-    startSession(events);
-    auto before = delta(protocol::DeltaKind::MemberUpdate, 19, 1);
-    auto& original = before.delta->properties.emplace();
-    original.nickname = "Alice";
-    original.inputMuted = true;
-    original.away = true;
-    original.talkStartedAtMs.emplace(1);
-    original.lastTalkEndedAtMs.emplace(0);
-    events.push(std::move(before));
-
-    auto after = delta(protocol::DeltaKind::MemberUpdate, 19, 2);
-    auto& patch = after.delta->properties.emplace();
-    patch.inputMuted = false;
-    patch.outputMuted = true;
-    patch.talkStartedAtMs.emplace(std::nullopt);
-    events.push(std::move(after));
-
-    const auto merged = std::get<state::StateEvent>(events.tryPop());
-    const auto& result = *merged.delta->properties;
-    check(merged.delta->timestampMs == 2 && result.nickname == "Alice" &&
-              result.inputMuted == false && result.outputMuted == true && result.away == true &&
-              result.talkStartedAtMs.has_value() && !result.talkStartedAtMs->has_value() &&
-              result.lastTalkEndedAtMs->value_or(1) == 0 &&
-              std::holds_alternative<std::monostate>(events.tryPop()),
-          "属性合并必须保留未更新字段，并应用 false 与显式 null");
-}
-
-void testQueueOrderAndOverflow() {
-    queue::EventQueue events(2);
-    startSession(events);
-    events.push(delta(protocol::DeltaKind::MemberLeft, 19, 1));
-    auto joined = delta(protocol::DeltaKind::MemberJoined, 19, 2);
-    joined.delta->member.emplace().clientId = 19;
-    events.push(std::move(joined));
-    check(std::get<state::StateEvent>(events.tryPop()).delta->kind ==
-              protocol::DeltaKind::MemberLeft,
-          "同一成员离开后重新进入必须保持顺序");
-    events.push(delta(protocol::DeltaKind::MemberLeft, 51, 3));
-    check(std::get<state::StateEvent>(events.tryPop()).delta->kind ==
-              protocol::DeltaKind::MemberJoined &&
-              std::get<state::StateEvent>(events.tryPop()).delta->clientId == 51,
-          "环形队列回绕后必须保持先进先出");
-
-    const auto talk = [](std::uint64_t clientId, std::uint64_t time) {
-        auto event = delta(protocol::DeltaKind::Talk, clientId, time);
-        event.delta->talkStatus = protocol::TalkStatus::Talking;
-        return event;
-    };
-    events.push(talk(19, 4));
-    events.push(talk(51, 5));
-    events.push(delta(protocol::DeltaKind::MemberLeft, 19, 6));
-    events.push(talk(70, 7));
-    check(std::holds_alternative<queue::ResyncNeeded>(events.tryPop()) &&
-              std::holds_alternative<std::monostate>(events.tryPop()),
-          "容量满时不可合并事件应触发单次重同步，并清空失效增量");
-
-    events.push(snapshot(2));
-    events.push(talk(19, 8));
-    check(std::get<state::StateEvent>(events.tryPop()).voiceSessionId == 2 &&
-              std::holds_alternative<std::monostate>(events.tryPop()),
-          "旧语音会话的迟到增量应被丢弃");
-}
-
-void testResetGeneration() {
-    queue::EventQueue events(2);
-    events.reset();
-    events.push(snapshot(1));
-    const auto oldWait = events.waitForWork(0ms);
-    check(oldWait.has_value(), "有快照待发时等待应立即返回");
-    events.stop();
-    events.reset();
-    events.push(snapshot(2));
-    check(std::holds_alternative<std::monostate>(events.tryPop(oldWait)) &&
-              std::get<state::StateEvent>(events.tryPop()).voiceSessionId == 2,
-          "旧等待者不能取到 stop/reset 后的新数据");
-
-    std::promise<void> enteringWait;
-    auto entered = enteringWait.get_future();
-    auto reader = std::async(std::launch::async, [&] {
-        enteringWait.set_value();
-        return events.waitForWork(3s);
-    });
-    entered.wait();
-    const auto before = reader.wait_for(30ms);
-    const auto deadline = std::chrono::steady_clock::now() + 1s;
-    std::future_status after;
-    do {
-        events.reset();
-        after = reader.wait_for(10ms);
-    } while (after != std::future_status::ready && std::chrono::steady_clock::now() < deadline);
-    events.stop();
-    check(before == std::future_status::timeout && after == std::future_status::ready &&
-              !reader.get(),
-          "reset 应唤醒当前空队列的等待者");
-}
-
-void testConcurrentProductionAndStop() {
-    queue::EventQueue events(8);
-    startSession(events);
-    std::atomic<bool> stopProducers{false};
-    auto runProducer = [&](std::uint64_t clientId, std::promise<void>& firstEvent) {
-        std::uint64_t tick = 0;
-        while (!stopProducers.load()) {
-            auto event = delta(protocol::DeltaKind::Talk, clientId, ++tick);
-            event.delta->talkStatus = protocol::TalkStatus::Talking;
-            events.push(std::move(event));
-            if (tick == 1) {
-                firstEvent.set_value();
-            }
+    for (std::uint64_t client = 1; client <= 2; ++client) {
+        for (std::uint64_t id = 1; id <= 5; ++id) {
+            events.push(update(id, client));
         }
-    };
-    std::promise<void> aStarted;
-    std::promise<void> bStarted;
-    auto producerA = std::async(std::launch::async, [&] { runProducer(17, aStarted); });
-    auto producerB = std::async(std::launch::async, [&] { runProducer(18, bStarted); });
-    std::promise<void> firstRead;
+    }
+    for (auto id : {2U, 3U, 4U, 5U, 1U, 2U, 3U, 4U, 5U, 1U}) {
+        check(pop(events).connectionId == id, "五服轮询每轮只能消费一路一个增量");
+    }
+}
+
+void testByteBudget() {
+    queue::EventQueue events;
+    events.reset();
+    queue::RetiredEvents discarded;
+    events.beginTransport(5, discarded);
+    events.push(update(2, 7, "quiet"));
+    for (std::uint64_t client = 1; client <= 17; ++client) {
+        events.push(update(1, client, std::string(64000, 'x')));
+    }
+    check(pop(events).kind == StateEvent::Kind::Snapshot, "1 MiB 字节先触顶，应隔离热服");
+    check(pop(events).connectionId == 2 && !events.tryPop(), "字节溢出不得清理其他服");
+    events.push(update(1, 7, std::string(33000, '\\')));
+    check(pop(events).kind == StateEvent::Kind::Snapshot && !events.tryPop(),
+          "超 65536 字节需按最后一层 JSON 转义计费并重拍");
+}
+
+void testWakeAndBoundedStop() {
+    queue::EventQueue events;
+    events.reset();
+    std::atomic<bool> producing{true};
+    auto producer = std::async(std::launch::async, [&] {
+        while (producing) {
+            events.push(update(1, 2));
+        }
+    });
     auto consumer = std::async(std::launch::async, [&] {
-        std::size_t reads = 0;
-        while (const auto generation = events.waitForWork(5s)) {
-            const auto next = events.tryPop(generation);
-            if (!std::holds_alternative<std::monostate>(next) && ++reads == 1) {
-                firstRead.set_value();
+        while (events.healthy()) {
+            events.waitForWork(5s);
+            if (auto event = events.tryPop()) {
+                events.release(event->deltaBytes);
             }
         }
-        return reads;
     });
-    aStarted.get_future().wait();
-    bStarted.get_future().wait();
-    const auto read = firstRead.get_future().wait_for(1s);
     events.stop();
-    stopProducers.store(true);
-    const auto joined = consumer.wait_for(1s);
-    producerA.get();
-    producerB.get();
-    check(read == std::future_status::ready && joined == std::future_status::ready &&
-              consumer.get() > 0 && std::holds_alternative<std::monostate>(events.tryPop()),
-          "并发生产和消费期间 stop 应清空队列并拒绝后续入队");
-
+    producing = false;
+    check(producer.wait_for(500ms) == std::future_status::ready &&
+          consumer.wait_for(500ms) == std::future_status::ready && !events.tryPop(),
+          "停止应拒收增量并唤醒消费者");
+    producer.get();
+    consumer.get();
     events.reset();
-    auto wait = [&] { return events.waitForWork(5s); };
-    auto blockedA = std::async(std::launch::async, wait);
-    auto blockedB = std::async(std::launch::async, wait);
-    const auto pendingA = blockedA.wait_for(30ms);
-    const auto pendingB = blockedB.wait_for(30ms);
-    events.stop();
-    const auto wokenA = blockedA.wait_for(1s);
-    const auto wokenB = blockedB.wait_for(1s);
-    check(pendingA == std::future_status::timeout && pendingB == std::future_status::timeout &&
-              wokenA == std::future_status::ready && wokenB == std::future_status::ready &&
-              !blockedA.get() && !blockedB.get(),
-          "stop 应唤醒所有正在空队列等待的消费者");
+    events.push(marker(2));
+    check(pop(events).connectionId == 2, "重新初始化应接受新任务");
 }
 
 }  // namespace
 
 int main() {
     try {
-        testTalkBurst();
-        testPatchMerge();
-        testQueueOrderAndOverflow();
-        testResetGeneration();
-        testConcurrentProductionAndStop();
+        testMergeAndBarriers();
+        testCountBudgetAndFairness();
+        testByteBudget();
+        testWakeAndBoundedStop();
+        std::puts("queue_tests: 4/4 通过");
+        return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "测试失败: %s\n", error.what());
         return 1;
     }
-    std::puts("queue_tests: 5/5 通过");
-    return 0;
 }

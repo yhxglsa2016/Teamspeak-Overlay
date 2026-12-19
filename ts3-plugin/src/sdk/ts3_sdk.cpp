@@ -19,6 +19,33 @@ std::optional<std::uint64_t> SdkClient::currentServerConnectionHandler() const {
     return static_cast<std::uint64_t>(functions_.getCurrentServerConnectionHandlerID());
 }
 
+std::optional<std::vector<std::uint64_t>> SdkClient::serverConnectionHandlers() const {
+    if (!functions_.getServerConnectionHandlerList || !functions_.freeMemory) {
+        return {};
+    }
+    uint64* raw = nullptr;
+    const auto result = functions_.getServerConnectionHandlerList(&raw);
+    const SdkOwnedMemory<uint64> owned(raw, functions_.freeMemory);
+    if (result != ERROR_ok || !raw) {
+        return {};
+    }
+    std::vector<std::uint64_t> ids;
+    for (auto current = raw; *current != 0; ++current) {
+        ids.push_back(*current);
+    }
+    return ids;
+}
+
+std::optional<bool> SdkClient::sendingWhisper(std::uint64_t handler,
+                                              std::uint32_t clientId) const {
+    int result = 0;
+    if (!functions_.isWhispering || clientId > (std::numeric_limits<anyID>::max)() ||
+        functions_.isWhispering(handler, static_cast<anyID>(clientId), &result) != ERROR_ok) {
+        return {};
+    }
+    return result != 0;
+}
+
 std::optional<int> SdkClient::connectionStatus(std::uint64_t handler) const {
     if (functions_.getConnectionStatus == nullptr) {
         return std::nullopt;
@@ -148,7 +175,7 @@ ClientAttributes SdkClient::clientAttributes(std::uint64_t handler,
 
     if (const auto value = clientInt(handler, clientId,
                                      static_cast<std::size_t>(CLIENT_FLAG_TALKING))) {
-        attributes.talking = *value != 0;
+        attributes.talking = *value == STATUS_TALKING;
     }
     if (const auto value = clientInt(handler, clientId,
                                      static_cast<std::size_t>(CLIENT_INPUT_MUTED))) {

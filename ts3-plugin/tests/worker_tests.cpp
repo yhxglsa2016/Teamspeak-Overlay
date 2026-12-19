@@ -7,13 +7,16 @@
 #include "bridge/bridge_config.h"
 #include "protocol/protocol.h"
 #include "queue/event_queue.h"
+#include "sdk/ts3_sdk.h"
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fstream>
 #include <future>
+#include <map>
 #include <iostream>
 #include <stdexcept>
 #include <thread>
@@ -89,9 +92,16 @@ public:
         }), "回环服务发送失败");
     }
 
-    void sendFrame(const protocol::Message& message) { write(protocol::encodeMessage(message) + '\n'); }
+    void sendV2(const protocol::V2Message& message) {
+        std::string line;
+        protocol::ProtocolError error{};
+        check(protocol::encodeBridgeLine(message, line, error), "测试服务编码 v2 帧失败");
+        write(line);
+    }
 
-    std::optional<protocol::Message> readFrame(std::chrono::milliseconds timeout = 2000ms) {
+    void sendFrame(const protocol::Message& message) { sendV2(message); }
+
+    std::optional<protocol::V2Message> readFrame(std::chrono::milliseconds timeout = 2000ms) {
         const auto deadline = Clock::now() + timeout;
         while (frames_.empty()) {
             const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
@@ -103,12 +113,15 @@ public:
                 check(decoder_.pendingBytes() == 0, "收到截断的插件帧");
                 return std::nullopt;
             }
-            std::vector<protocol::Message> messages;
+            std::vector<protocol::ReceivedFrame> messages;
             protocol::ProtocolError error{};
-            check(decoder_.feed(buffer.data(), static_cast<std::size_t>(count), messages, error),
+            check(decoder_.feedReceived(buffer.data(), static_cast<std::size_t>(count),
+                                        protocol::Version::V2, messages, error),
                   "插件帧未通过 NDJSON/UTF-8/长度校验");
             for (auto& message : messages) {
-                frames_.push_back(std::move(message));
+                check(std::holds_alternative<protocol::BridgeFrame>(message), "插件发送了无效连接数据");
+                frames_.push_back(std::get<protocol::V2Message>(
+                    std::move(std::get<protocol::BridgeFrame>(message))));
             }
         }
         auto result = std::move(frames_.front());
@@ -119,7 +132,16 @@ public:
     template <typename T>
     T expect() {
         auto message = readFrame();
-        check(message && std::holds_alternative<T>(*message), "收到非预期的协议帧");
+        check(message && std::holds_alternative<protocol::Message>(*message), "应收到 v2 公共帧");
+        auto common = std::get<protocol::Message>(std::move(*message));
+        check(std::holds_alternative<T>(common), "收到非预期的公共帧");
+        return std::get<T>(std::move(common));
+    }
+
+    template <typename T>
+    T expectV2() {
+        auto message = readFrame();
+        check(message && std::holds_alternative<T>(*message), "收到非预期的 v2 帧");
         return std::get<T>(std::move(*message));
     }
 
@@ -132,7 +154,7 @@ public:
 private:
     Socket socket_;
     protocol::FrameDecoder decoder_;
-    std::deque<protocol::Message> frames_;
+    std::deque<protocol::V2Message> frames_;
 };
 
 class Listener {
@@ -254,60 +276,110 @@ public:
     EventSource source() {
         return {
             [this](std::chrono::milliseconds timeout) -> std::optional<StateEvent> {
-                auto generation = queue_.waitForWork(timeout);
-                if (!generation) {
-                    return std::nullopt;
-                }
+                queue_.waitForWork(timeout);
                 std::lock_guard<std::mutex> lock(mutex_);
-                auto next = queue_.tryPop(generation);
-                if (auto* event = std::get_if<StateEvent>(&next)) {
-                    return std::move(*event);
+                auto event = queue_.tryPop();
+                if (event && event->kind == StateEvent::Kind::Snapshot) {
+                    return baseline(event->connectionId);
                 }
-                if (std::holds_alternative<ts_overlay::queue::ResyncNeeded>(next)) {
-                    return snapshotEvent();
-                }
-                return std::nullopt;
+                return event;
             },
-            [this] { queue_.requestResync(); },
+            [this](std::size_t length) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (length) {
+                    ts_overlay::queue::RetiredEvents retired;
+                    queue_.beginTransport(length, retired);
+                }
+                std::vector<std::uint64_t> ids;
+                for (const auto& entry : snapshots_) {
+                    ids.push_back(entry.first);
+                }
+                return std::optional<std::vector<std::uint64_t>>(std::move(ids));
+            },
+            [this] {
+                std::lock_guard<std::mutex> lock(mutex_);
+                return queue_.takeRemovals();
+            },
+            [this](std::uint64_t id) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                return baseline(id);
+            },
+            [this](std::uint64_t id) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (snapshots_.count(id)) {
+                    queue_.push(marker(id));
+                }
+            },
+            [this](std::size_t bytes) { queue_.release(bytes); },
+            [this] { return queue_.healthy(); },
+            [](const StateEvent&) { return true; },
             [this] { queue_.stop(); },
+            [] {},
         };
     }
 
     void publishSnapshot(protocol::SnapshotPayload snapshot) {
         std::lock_guard<std::mutex> lock(mutex_);
-        snapshot_ = std::move(snapshot);
-        queue_.push(snapshotEvent());
+        const auto id = snapshot.connectionId;
+        auto& cache = snapshots_[id];
+        snapshot.revision = cache.revision;
+        cache = std::move(snapshot);
+        queue_.push(marker(id));
     }
 
-    void talkBurst(std::initializer_list<protocol::TalkStatus> statuses, std::uint64_t timestamp) {
+    void remove(std::uint64_t id) {
         std::lock_guard<std::mutex> lock(mutex_);
-        for (auto status : statuses) {
-            auto& member = snapshot_.members[0];
-            member.talkStatus = status;
-            protocol::DeltaPayload delta;
-            // Alternate kinds so queue overflow cannot be prevented by tail coalescing.
-            delta.kind = status == protocol::TalkStatus::Talking ? protocol::DeltaKind::Talk :
-                                                                  protocol::DeltaKind::MemberUpdate;
-            delta.clientId = member.clientId;
-            delta.timestampMs = timestamp++;
-            if (delta.kind == protocol::DeltaKind::Talk) {
-                delta.talkStatus = status;
-            } else {
-                delta.properties.emplace().talkStatus = status;
-            }
-            queue_.push({StateEvent::Kind::Delta, 11, std::nullopt, std::move(delta)});
-        }
+        auto event = marker(id);
+        event.kind = StateEvent::Kind::Removed;
+        event.revision = snapshots_.at(id).revision;
+        snapshots_.erase(id);
+        queue_.push(std::move(event));
+    }
+
+    void rename(std::uint64_t id, std::string nickname) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& snapshot = snapshots_.at(id);
+        auto event = marker(id);
+        event.kind = StateEvent::Kind::Delta;
+        event.revision = snapshot.revision;
+        auto& delta = event.delta.emplace();
+        delta.kind = protocol::DeltaKind::MemberUpdate;
+        delta.clientId = snapshot.selfClientId;
+        delta.timestampMs = 40;
+        snapshot.members[0].nickname = nickname;
+        delta.properties.emplace().nickname = std::move(nickname);
+        queue_.push(std::move(event));
+    }
+
+    std::uint64_t revision(std::uint64_t id) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return snapshots_.at(id).revision;
     }
 
 private:
-    StateEvent snapshotEvent() {
-        ++snapshot_.revision;
-        return {StateEvent::Kind::Snapshot, 11, snapshot_, std::nullopt};
+    static StateEvent marker(std::uint64_t id) {
+        StateEvent event;
+        event.connectionId = id;
+        event.voiceSessionId = 11;
+        return event;
+    }
+
+    std::optional<StateEvent> baseline(std::uint64_t id) {
+        const auto it = snapshots_.find(id);
+        if (it == snapshots_.end()) {
+            return {};
+        }
+        ts_overlay::queue::RetiredEvents retired;
+        queue_.rebase(id, retired);
+        auto event = marker(id);
+        event.revision = ++it->second.revision;
+        event.snapshot = std::make_shared<protocol::SnapshotPayload>(it->second);
+        return event;
     }
 
     std::mutex mutex_;
     EventQueue queue_;
-    protocol::SnapshotPayload snapshot_;
+    std::map<std::uint64_t, protocol::SnapshotPayload> snapshots_;
 };
 
 protocol::SnapshotPayload snapshotWith(std::size_t count = 1, std::size_t repetitions = 0) {
@@ -339,7 +411,10 @@ protocol::Hello challenge(Peer& peer, const std::vector<std::uint8_t>& key, bool
     if (!valid) {
         proof.back() = proof.back() == '0' ? '1' : '0';
     }
-    const auto line = protocol::encodeMessage(protocol::Challenge{nonce, proof}) + '\n';
+    std::string line;
+    protocol::ProtocolError error{};
+    check(protocol::encodeBridgeLine(protocol::V2Message{protocol::Message{
+              protocol::Challenge{nonce, proof}}}, line, error), "测试 challenge 编码失败");
     peer.write(std::string_view(line).substr(0, 17));
     peer.write(std::string_view(line).substr(17));
     if (valid) {
@@ -350,11 +425,75 @@ protocol::Hello challenge(Peer& peer, const std::vector<std::uint8_t>& key, bool
     return hello;
 }
 
-void expectHeader(const protocol::DataFrameHeader& header, const char* session,
-                  std::uint64_t seq) {
-    check(header.bridgeSessionId == session && header.voiceSessionId == 11 && header.seq == seq,
-          "数据帧会话或 seq 不连续");
-}
+class DataReader {
+public:
+    DataReader(Peer& peer, std::string session) : peer_(peer), session_(std::move(session)) {}
+
+    protocol::V2Message next() {
+        for (;;) {
+            auto frame = peer_.readFrame();
+            check(frame.has_value(), "数据批次提前断开");
+            if (const auto* control = std::get_if<protocol::Message>(&*frame)) {
+                if (const auto* ping = std::get_if<protocol::Ping>(control)) {
+                    peer_.sendFrame(protocol::Pong{ping->tsMs});
+                }
+                continue;
+            }
+            std::visit([&](const auto& data) {
+                using T = std::decay_t<decltype(data)>;
+                if constexpr (std::is_same_v<T, protocol::SyncBegin> || std::is_same_v<T, protocol::SyncEnd> ||
+                              std::is_same_v<T, protocol::ConnectionFrame>) {
+                    check(data.header.bridgeSessionId == session_ && data.header.seq == nextSeq_++,
+                          "所有数据帧必须共享连续 seq");
+                } else {
+                    check(false, "收到非预期数据帧");
+                }
+            }, *frame);
+            return std::move(*frame);
+        }
+    }
+
+    template <typename T>
+    T expect() { return std::get<T>(next()); }
+
+    protocol::SnapshotPayload snapshot(std::uint64_t id, std::optional<std::uint64_t> batch,
+                                       bool fragmented = false) {
+        protocol::ChunkAssembler assembler;
+        std::optional<protocol::SnapshotPayload> completed;
+        std::size_t chunks = 0;
+        do {
+            auto frame = expect<protocol::ConnectionFrame>();
+            check(frame.header.connectionId == id && frame.header.batchId == batch,
+                  "快照 Header 的连接或批次错误");
+            if (auto* direct = std::get_if<protocol::SnapshotPayload>(&frame.data)) {
+                check(!fragmented && chunks == 0, "快照应按预期分片");
+                completed = std::move(*direct);
+            } else {
+                protocol::ProtocolError error{};
+                check(fragmented && std::holds_alternative<protocol::ChunkData>(frame.data) &&
+                          assembler.push(frame, completed, error), "分片被其他数据穿插或重组失败");
+                ++chunks;
+            }
+        } while (!completed);
+        check(!fragmented || chunks > 1, "大快照至少应有两片");
+        for (int hint = 0; hint < 2; ++hint) {
+            const auto frame = expect<protocol::ConnectionFrame>();
+            check(frame.header.connectionId == id && frame.header.revision == completed->revision &&
+                      frame.header.batchId == batch &&
+                      (hint == 0 ? std::holds_alternative<protocol::ConnectionMic>(frame.data)
+                                 : std::holds_alternative<protocol::ConnectionFocus>(frame.data)),
+                  "基线后的麦克风和焦点提示必须匹配基线版本");
+        }
+        return std::move(*completed);
+    }
+
+    std::uint64_t nextSeq() const { return nextSeq_; }
+
+private:
+    Peer& peer_;
+    std::string session_;
+    std::uint64_t nextSeq_ = 1;
+};
 
 void expectFastStop(BridgeWorker& worker) {
     const auto before = Clock::now();
@@ -398,84 +537,153 @@ void testLifecycle() {
     TempIni ini;
     Listener listener;
     ini.replace(listener.port(), kFirstKey);
-    CachedQueue queue(2);
-    queue.publishSnapshot(snapshotWith());
+    CachedQueue queue;
+    auto large = snapshotWith(100, 160);
+    queue.publishSnapshot(large);
+    auto second = snapshotWith(95, 160);
+    second.connectionId = 4;
+    queue.publishSnapshot(second);
     BridgeWorker worker(queue.source(), "1.0.0", 26, ini.path());
     check(worker.start(), "工作线程启动失败");
     auto peer = listener.acceptPeer();
     challenge(peer, kFirstKey);
     check(!peer.readable(75ms), "auth_ok 前发送了语音数据");
+    peer.sendFrame(protocol::AuthOk{"first"});
+    peer.sendFrame(protocol::Ping{100});
+    DataReader reader(peer, "first");
 
-    peer.write(protocol::encodeMessage(protocol::AuthOk{"first"}) + '\n' +
-               protocol::encodeMessage(protocol::Ping{100}) + '\n');
-    const auto first = peer.readFrame();
-    const auto second = peer.readFrame();
-    check(first && second, "鉴权后未收到快照与 Pong");
-    const bool receivedPongFirst = std::holds_alternative<protocol::Pong>(*first);
-    const auto* pong = std::get_if<protocol::Pong>(&*(receivedPongFirst ? first : second));
-    const auto* receivedSnapshot =
-        std::get_if<protocol::SnapshotFrame>(&*(receivedPongFirst ? second : first));
-    check(pong && pong->tsMs == 100 && receivedSnapshot, "鉴权后未收到快照或未回显 Ping 时间戳");
-    const auto& initial = *receivedSnapshot;
-    expectHeader(initial.header, "first", 1);
-    check(initial.payload.members.size() == 1, "鉴权后首帧应是最新完整快照");
+    const auto begin = reader.expect<protocol::SyncBegin>();
+    check(begin.header.batchId == 1 && begin.connectionIds == std::vector<std::uint64_t>({3, 4}),
+          "首批必须声明两服且排序");
+    auto received = reader.snapshot(3, 1, true);
+    large.revision = received.revision;
+    check(protocol::encodeSnapshotPayload(received) == protocol::encodeSnapshotPayload(large),
+          "含 UTF-8 和转义的分片内容不一致");
+    reader.snapshot(4, 1, true);
+    check(reader.expect<protocol::SyncEnd>().header.batchId == 1, "首批未结束");
 
-    queue.talkBurst({protocol::TalkStatus::Talking}, 40);
-    const auto delta = peer.expect<protocol::DeltaFrame>();
-    expectHeader(delta.header, "first", 2);
-    check(delta.payload.talkStatus == protocol::TalkStatus::Talking, "未发送发言增量");
+    peer.sendV2(protocol::ScopedResync{"first", protocol::ResyncConnection{3}});
+    const auto local = reader.snapshot(3, {}, true);
+    check(local.revision > received.revision && queue.revision(4) == 1,
+          "局部恢复不应更新其他服基线");
 
-    peer.sendFrame(protocol::ResyncReq{"first", protocol::ResyncReason::ServerRequest});
-    const auto resync = peer.expect<protocol::SnapshotFrame>();
-    expectHeader(resync.header, "first", 3);
-    check(resync.payload.revision > initial.payload.revision &&
-              resync.payload.members[0].talkStatus == protocol::TalkStatus::Talking,
-          "服务端重同步未得到最新缓存");
+    protocol::DeltaPayload probe;
+    probe.kind = protocol::DeltaKind::MemberUpdate;
+    probe.clientId = 1;
+    probe.timestampMs = 40;
+    probe.properties.emplace().nickname = "";
+    const auto overhead = [&](std::uint64_t id, std::uint64_t revision) {
+        return protocol::deltaJsonBytes(5, id, 11, revision, probe) -
+               (20 - std::to_string(reader.nextSeq()).size());
+    };
+    queue.rename(4, std::string(protocol::kMaxFrameBytes - overhead(4, 1), 'x'));
+    const auto exact = reader.expect<protocol::ConnectionFrame>();
+    std::string exactJson;
+    protocol::ProtocolError error{};
+    check(exact.header.connectionId == 4 && std::holds_alternative<protocol::DeltaPayload>(exact.data) &&
+              protocol::encodeBridgeFrame(protocol::V2Message{exact}, exactJson, error) &&
+              exactJson.size() == protocol::kMaxFrameBytes,
+          "JSON 恰好 65536 字节的增量必须正常发送");
 
-    queue.talkBurst({protocol::TalkStatus::Silent, protocol::TalkStatus::Talking,
-                     protocol::TalkStatus::Silent}, 41);
-    const auto recovered = peer.expect<protocol::SnapshotFrame>();
-    expectHeader(recovered.header, "first", 4);
-    check(recovered.payload.members[0].talkStatus == protocol::TalkStatus::Silent,
-          "T303 溢出后未恢复为最新静默状态");
+    queue.rename(3, std::string(protocol::kMaxFrameBytes + 1 - overhead(3, local.revision), 'x'));
+    const auto recovered = reader.snapshot(3, {}, true);
+    check(recovered.revision > local.revision && recovered.members[0].nickname.size() > 60000,
+          "超限增量须不占 seq 并从最新缓存重拍");
+    queue.rename(4, "working");
+    auto delta = reader.expect<protocol::ConnectionFrame>();
+    check(delta.header.connectionId == 4 &&
+              std::get<protocol::DeltaPayload>(delta.data).properties->nickname == "working",
+          "超限增量不得阻止另一连接发送");
 
-    auto large = snapshotWith(100, 160);
-    queue.publishSnapshot(large);
-    protocol::SnapshotReassembler reassembler;
-    std::optional<protocol::ReassembledSnapshot> reassembled;
-    std::uint64_t seq = 5;
-    std::uint32_t chunks = 0;
-    do {
-        const auto chunk = peer.expect<protocol::SnapshotChunk>();
-        expectHeader(chunk.header, "first", seq++);
-        protocol::ProtocolError error{};
-        check(protocol::isValidUtf8(chunk.data) && chunk.chunkIndex == chunks++ &&
-                  reassembler.push(chunk, reassembled, error),
-              "快照分片 UTF-8、解码或顺序错误");
-    } while (!reassembled);
-    large.revision = reassembled->payload.revision;
-    check(chunks > 1 && protocol::encodeSnapshotPayload(reassembled->payload) ==
-                        protocol::encodeSnapshotPayload(large),
-          "含 UTF-8 文本与转义字符的大快照重组后内容不一致");
+    large.members[0].nickname.assign(protocol::kMaxSnapshotBytes, 'x');
+    queue.publishSnapshot(std::move(large));
+    auto invalidated = reader.expect<protocol::ConnectionFrame>();
+    check(invalidated.header.connectionId == 3 &&
+              std::get<protocol::ConnectionInvalidated>(invalidated.data).reason ==
+                  protocol::InvalidationReason::ResourceLimit,
+          "超出 512 KiB 的重拍应显式失效该连接");
 
-    queue.talkBurst({protocol::TalkStatus::Talking}, 44);
-    expectHeader(peer.expect<protocol::DeltaFrame>().header, "first", seq++);
+    peer.sendV2(protocol::ScopedResync{"first", protocol::ResyncAll{}});
+    const auto all = reader.expect<protocol::SyncBegin>();
+    check(all.header.batchId == 2 && all.connectionIds == begin.connectionIds,
+          "全量请求应重建权威清单");
+    invalidated = reader.expect<protocol::ConnectionFrame>();
+    check(invalidated.header.batchId == 2 && invalidated.header.connectionId == 3 &&
+              std::holds_alternative<protocol::ConnectionInvalidated>(invalidated.data),
+          "批次应显式终结超限连接");
+    reader.snapshot(4, 2, true);
+    check(reader.expect<protocol::SyncEnd>().header.batchId == 2, "全量重同步未完成");
 
-    auto exact = snapshotWith();
-    exact.revision = large.revision + 1;
-    exact.channelName = "";
-    const auto baseSize = protocol::encodeMessage(
-        protocol::SnapshotFrame{{"first", 11, seq}, exact}).size();
-    exact.channelName->assign(protocol::kMaxFrameBytes - baseSize, 'x');
-    queue.publishSnapshot(exact);
-    const auto limit = peer.expect<protocol::SnapshotFrame>();
-    expectHeader(limit.header, "first", seq++);
-    check(protocol::encodeMessage(limit).size() == protocol::kMaxFrameBytes,
-          "恰好 65536 字节的快照被错误分片");
+    queue.remove(3);
+    const auto removed = reader.expect<protocol::ConnectionFrame>();
+    check(removed.header.connectionId == 3 && std::holds_alternative<protocol::ConnectionRemoved>(removed.data),
+          "断线应发送移除屏障");
+    expectFastStop(worker);
+}
 
-    exact.members[0].nickname.assign(protocol::kMaxSnapshotBytes, 'x');
-    queue.publishSnapshot(std::move(exact));
-    check(!peer.readFrame(), "超出 512 KiB 的快照发送了分片");
+void testBatchLifecycleCut() {
+    TempIni ini;
+    Listener listener;
+    ini.replace(listener.port(), kFirstKey);
+    CachedQueue queue;
+    queue.publishSnapshot(snapshotWith());
+    auto second = snapshotWith();
+    second.connectionId = 4;
+    queue.publishSnapshot(second);
+    auto source = queue.source();
+    const auto capture = source.baseline;
+    source.baseline = [&](std::uint64_t id) {
+        if (id == 4) {
+            queue.remove(3);
+            queue.remove(4);
+            auto added = snapshotWith();
+            added.connectionId = 5;
+            queue.publishSnapshot(std::move(added));
+        }
+        return capture(id);
+    };
+    BridgeWorker worker(std::move(source), "1.0.0", 26, ini.path());
+    check(worker.start(), "工作线程启动失败");
+    auto peer = listener.acceptPeer();
+    challenge(peer, kFirstKey);
+    peer.sendFrame(protocol::AuthOk{"cut"});
+    DataReader reader(peer, "cut");
+    check(reader.expect<protocol::SyncBegin>().connectionIds == std::vector<std::uint64_t>({3, 4}),
+          "起始清单取批次开始截点");
+    reader.snapshot(3, 1);
+    for (auto id : {3U, 4U}) {
+        const auto frame = reader.expect<protocol::ConnectionFrame>();
+        check(frame.header.connectionId == id && frame.header.batchId == 1 &&
+                  std::holds_alternative<protocol::ConnectionRemoved>(frame.data),
+              "批次内移除应覆盖已发送或尚未抓取的快照");
+    }
+    reader.expect<protocol::SyncEnd>();
+    reader.snapshot(5, {});
+    expectFastStop(worker);
+}
+
+void testEmptyBatchAndLegacyRejection() {
+    TempIni ini;
+    Listener listener;
+    ini.replace(listener.port(), kFirstKey);
+    CachedQueue queue;
+    BridgeWorker worker(queue.source(), "1.0.0", 26, ini.path());
+    check(worker.start(), "工作线程启动失败");
+    {
+        auto legacy = listener.acceptPeer();
+        legacy.expect<protocol::Hello>();
+        legacy.write(protocol::encodeMessage(protocol::AuthErr{
+                         protocol::AuthErrorCode::UnsupportedVersion, std::nullopt}) + '\n');
+        check(!legacy.readFrame(), "v2 插件应断开旧端点");
+    }
+    auto peer = listener.acceptPeer();
+    challenge(peer, kFirstKey);
+    peer.sendFrame(protocol::AuthOk{"empty"});
+    DataReader reader(peer, "empty");
+    const auto begin = reader.expect<protocol::SyncBegin>();
+    check(begin.connectionIds.empty() && begin.header.batchId == 1 &&
+              reader.expect<protocol::SyncEnd>().header.batchId == 1,
+          "空集合仍必须完整发送 begin/end");
     expectFastStop(worker);
 }
 
@@ -517,7 +725,10 @@ void testReconnect() {
         auto peer = first.acceptPeer();
         firstNonce = challenge(peer, kFirstKey).clientNonce;
         peer.sendFrame(protocol::AuthOk{"old"});
-        expectHeader(peer.expect<protocol::SnapshotFrame>().header, "old", 1);
+        DataReader reader(peer, "old");
+        reader.expect<protocol::SyncBegin>();
+        reader.snapshot(3, 1);
+        reader.expect<protocol::SyncEnd>();
         ini.replace(unavailable.port(), kFirstKey);
     }
 
@@ -531,17 +742,20 @@ void testReconnect() {
         check(challenge(peer, kSecondKey).clientNonce != firstNonce,
               "C02 新连接未刷新 Nonce");
         peer.sendFrame(protocol::AuthOk{"replacement"});
-        expectHeader(peer.expect<protocol::SnapshotFrame>().header, "replacement", 1);
-
-        peer.sendFrame(protocol::ResyncReq{"replacement", protocol::ResyncReason::SeqGap});
-        expectHeader(peer.expect<protocol::SnapshotFrame>().header, "replacement", 2);
-        peer.sendFrame(protocol::ResyncReq{"replacement", protocol::ResyncReason::SeqGap});
-        check(!peer.readFrame(), "重复序列断层未触发重新鉴权");
+        DataReader reader(peer, "replacement");
+        reader.expect<protocol::SyncBegin>();
+        reader.snapshot(3, 1);
+        reader.expect<protocol::SyncEnd>();
+        peer.sendV2(protocol::ScopedResync{"old", protocol::ResyncAll{}});
+        check(!peer.readFrame(), "旧认证世代的请求应被拒绝");
     }
     auto peer = replacement.acceptPeer();
     challenge(peer, kSecondKey);
     peer.sendFrame(protocol::AuthOk{"recovered"});
-    expectHeader(peer.expect<protocol::SnapshotFrame>().header, "recovered", 1);
+    DataReader reader(peer, "recovered");
+    reader.expect<protocol::SyncBegin>();
+    reader.snapshot(3, 1);
+    reader.expect<protocol::SyncEnd>();
     expectFastStop(worker);
 }
 
@@ -561,7 +775,10 @@ void testHeartbeat() {
     auto peer = listener.acceptPeer();
     challenge(peer, kFirstKey);
     peer.sendFrame(protocol::AuthOk{"heartbeat"});
-    expectHeader(peer.expect<protocol::SnapshotFrame>().header, "heartbeat", 1);
+    DataReader reader(peer, "heartbeat");
+    reader.expect<protocol::SyncBegin>();
+    reader.snapshot(3, 1);
+    reader.expect<protocol::SyncEnd>();
 
     const auto started = Clock::now();
     while (Clock::now() - started <= timing.idleTimeout) {
@@ -571,9 +788,9 @@ void testHeartbeat() {
     }
     const auto lastPong = Clock::now();
     // A partial inbound line must not count as a complete heartbeat frame.
-    peer.write("{\"v\":1,");
+    peer.write("{\"v\":2,");
     while (const auto message = peer.readFrame()) {
-        check(std::holds_alternative<protocol::Ping>(*message), "空闲期间收到额外数据帧");
+        check(std::holds_alternative<protocol::Ping>(std::get<protocol::Message>(*message)), "空闲期间收到额外数据帧");
     }
     const auto idle = Clock::now() - lastPong;
     check(idle >= 280ms && idle < 1000ms, "无完整帧超时不符合配置");
@@ -640,8 +857,11 @@ void testStopDuringTraffic() {
     Listener listener(true, true);
     ini.replace(listener.port(), kFirstKey);
     CachedQueue queue;
-    auto large = snapshotWith(110, 200);
+    auto large = snapshotWith(150, 210);
     queue.publishSnapshot(large);
+    auto second = large;
+    second.connectionId = 4;
+    queue.publishSnapshot(second);
     BridgeWorker worker(queue.source(), "1.0.0", 26, ini.path());
     check(worker.start(), "高频发送工作线程启动失败");
     auto peer = listener.acceptPeer();
@@ -652,6 +872,7 @@ void testStopDuringTraffic() {
     std::thread producer([&] {
         while (producing) {
             queue.publishSnapshot(large);
+            queue.publishSnapshot(second);
             std::this_thread::yield();
         }
     });
@@ -732,6 +953,81 @@ void verifyDllMetadata(const wchar_t* dll, std::wstring_view version) {
     check(plugin.function<int (*)()>("ts3plugin_apiVersion")() == 26, "DLL SDK API 版本不匹配");
 }
 
+TS3Functions largeChannelSdk() {
+    TS3Functions sdk{};
+    sdk.freeMemory = [](void* pointer) -> unsigned int {
+        std::free(pointer);
+        return ERROR_ok;
+    };
+    sdk.getServerConnectionHandlerList = [](uint64** result) -> unsigned int {
+        *result = static_cast<uint64*>(std::malloc(3 * sizeof(uint64)));
+        if (!*result) {
+            return ERROR_parameter_invalid;
+        }
+        (*result)[0] = 7;
+        (*result)[1] = 8;
+        (*result)[2] = 0;
+        return ERROR_ok;
+    };
+    sdk.getCurrentServerConnectionHandlerID = []() -> uint64 { return 7; };
+    sdk.getConnectionStatus = [](uint64, int* result) -> unsigned int {
+        *result = STATUS_CONNECTION_ESTABLISHED;
+        return ERROR_ok;
+    };
+    sdk.getClientID = [](uint64, anyID* result) -> unsigned int {
+        *result = 1;
+        return ERROR_ok;
+    };
+    sdk.getChannelOfClient = [](uint64, anyID, uint64* result) -> unsigned int {
+        *result = 9;
+        return ERROR_ok;
+    };
+    sdk.getChannelClientList = [](uint64, uint64, anyID** result) -> unsigned int {
+        constexpr anyID members = 350;
+        *result = static_cast<anyID*>(std::malloc((members + 1) * sizeof(anyID)));
+        if (!*result) {
+            return ERROR_parameter_invalid;
+        }
+        for (anyID i = 0; i < members; ++i) {
+            (*result)[i] = static_cast<anyID>(i + 1);
+        }
+        (*result)[members] = 0;
+        return ERROR_ok;
+    };
+    sdk.getClientVariableAsString = [](uint64, anyID, std::size_t, char** result) -> unsigned int {
+        constexpr std::size_t nameLength = 540;
+        *result = static_cast<char*>(std::malloc(nameLength + 1));
+        if (!*result) {
+            return ERROR_parameter_invalid;
+        }
+        std::memset(*result, '\\', nameLength);
+        (*result)[nameLength] = '\0';
+        return ERROR_ok;
+    };
+    return sdk;
+}
+
+void testDllShutdownDuringMultiHandlerSend(const wchar_t* dll) {
+    TempIni ini;
+    Listener listener(true, true);
+    ini.replace(listener.port(), kFirstKey);
+    check(SetEnvironmentVariableW(L"APPDATA", ini.root().c_str()) != FALSE, "无法隔离 APPDATA");
+    LoadedPlugin plugin(dll);
+    plugin.function<void (*)(TS3Functions)>("ts3plugin_setFunctionPointers")(largeChannelSdk());
+    check(plugin.function<int (*)()>("ts3plugin_init")() == 0, "双 Handler DLL 初始化失败");
+    auto peer = listener.acceptPeer();
+    challenge(peer, kFirstKey);
+    peer.sendFrame(protocol::AuthOk{"dll-traffic"});
+    const auto begin = peer.expectV2<protocol::SyncBegin>();
+    check(begin.connectionIds == std::vector<std::uint64_t>({1, 2}), "真实 DLL 两服清单错误");
+    const auto first = peer.expectV2<protocol::ConnectionFrame>();
+    check(std::holds_alternative<protocol::ChunkData>(first.data), "测试必须进入大快照分片");
+    const auto before = Clock::now();
+    plugin.function<void (*)()>("ts3plugin_shutdown")();
+    plugin.unload();
+    check(Clock::now() - before < 500ms, "真实 DLL 在多服发送期间未能有界 join/卸载");
+}
+
 void testDllShutdown(const wchar_t* dll) {
     TempIni ini;
     Listener listener;
@@ -767,6 +1063,8 @@ int wmain(int argc, wchar_t** argv) {
         const std::pair<const char*, void (*)()> cases[] = {
             {"DPAPI / INI", testConfig},
             {"握手 / 快照 / 分片 / 增量 / T303", testLifecycle},
+            {"批次期间新增与移除", testBatchLifecycleCut},
+            {"空清单与旧桌面端拒绝", testEmptyBatchAndLegacyRejection},
             {"B02 / 退避取消", testBadProofAndBackoff},
             {"C02 / 序列恢复", testReconnect},
             {"心跳 / 读超时", testHeartbeat},
@@ -780,6 +1078,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         std::cout << "[RUN] T302 DLL LoadLibrary/FreeLibrary" << std::endl;
         testDllShutdown(argv[1]);
+        testDllShutdownDuringMultiHandlerSend(argv[1]);
         std::cout << "Bridge worker lifecycle tests passed." << std::endl;
         return 0;
     } catch (const std::exception& error) {

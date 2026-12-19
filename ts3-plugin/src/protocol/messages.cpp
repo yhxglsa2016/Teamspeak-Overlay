@@ -3,6 +3,7 @@
 #include "sha256.h"
 
 #include <algorithm>
+#include <charconv>
 #include <array>
 
 #include "json.h"
@@ -631,11 +632,37 @@ bool decodeDeltaPayload(const JsonValue& value, DeltaPayload& out, ProtocolError
     return true;
 }
 
-void appendU64(std::string& out, std::uint64_t value) {
-    out += std::to_string(value);
+// Delta admission measures the same encoding without building a wire buffer.
+class DeltaCounter {
+public:
+    explicit DeltaCounter(DeltaTextSizes sizes) : text(sizes) {}
+
+    void operator+=(std::string_view value) { bytes += value.size(); }
+    void operator+=(char) { ++bytes; }
+
+    std::size_t bytes = 0;
+    const DeltaTextSizes text;
+};
+
+using TextSize = std::size_t DeltaTextSizes::*;
+
+void appendSizedString(std::string& out, const std::string& value, TextSize) {
+    appendJsonString(out, value);
 }
 
-void appendNullableU64(std::string& out, const std::optional<std::uint64_t>& value) {
+void appendSizedString(DeltaCounter& out, const std::string&, TextSize size) {
+    out.bytes += out.text.*size;
+}
+
+template <typename Output>
+void appendU64(Output& out, std::uint64_t value) {
+    char digits[20];
+    const auto written = std::to_chars(digits, digits + sizeof(digits), value);
+    out += std::string_view(digits, static_cast<std::size_t>(written.ptr - digits));
+}
+
+template <typename Output>
+void appendNullableU64(Output& out, const std::optional<std::uint64_t>& value) {
     if (value) {
         appendU64(out, *value);
     } else {
@@ -643,11 +670,12 @@ void appendNullableU64(std::string& out, const std::optional<std::uint64_t>& val
     }
 }
 
-void appendSnapshotMember(std::string& out, const SnapshotMember& member) {
+template <typename Output>
+void appendSnapshotMember(Output& out, const SnapshotMember& member) {
     out += "{\"clientId\":\"";
     appendU64(out, member.clientId);
     out += "\",\"nickname\":";
-    appendJsonString(out, member.nickname);
+    appendSizedString(out, member.nickname, &DeltaTextSizes::memberNickname);
     out += ",\"isSelf\":";
     out += member.isSelf ? "true" : "false";
     out += ",\"talkStatus\":\"";
@@ -671,7 +699,8 @@ void appendSnapshotMember(std::string& out, const SnapshotMember& member) {
     out += "}";
 }
 
-void appendMemberPatch(std::string& out, const MemberPatch& patch) {
+template <typename Output>
+void appendMemberPatch(Output& out, const MemberPatch& patch) {
     out += "{";
     bool needsComma = false;
     auto separator = [&out, &needsComma]() {
@@ -683,7 +712,7 @@ void appendMemberPatch(std::string& out, const MemberPatch& patch) {
     if (patch.nickname) {
         separator();
         out += "\"nickname\":";
-        appendJsonString(out, *patch.nickname);
+        appendSizedString(out, *patch.nickname, &DeltaTextSizes::patchNickname);
     }
     if (patch.talkStatus) {
         separator();
@@ -735,7 +764,8 @@ void appendHeader(std::string& out, const char* kind, const DataFrameHeader& hea
     appendU64(out, header.seq);
 }
 
-void encodeDeltaPayloadInto(std::string& out, const DeltaPayload& payload) {
+template <typename Output>
+void encodeDeltaPayloadInto(Output& out, const DeltaPayload& payload) {
     out += "{\"kind\":\"";
     out += deltaKindText(payload.kind);
     out += "\",\"clientId\":\"";
@@ -757,7 +787,7 @@ void encodeDeltaPayloadInto(std::string& out, const DeltaPayload& payload) {
     }
     if (payload.reason) {
         out += ",\"reason\":";
-        appendJsonString(out, *payload.reason);
+        appendSizedString(out, *payload.reason, &DeltaTextSizes::reason);
     }
     out += "}";
 }
@@ -806,7 +836,8 @@ const char* errorCode(ProtocolError error) {
     return "unknown";
 }
 
-std::string encodeSnapshotPayload(const SnapshotPayload& payload) {
+std::string encodeSnapshotPayload(const SnapshotPayload& payload,
+                                  std::optional<std::uint64_t> revision) {
     std::string out;
     out += "{\"connectionId\":\"";
     appendU64(out, payload.connectionId);
@@ -815,7 +846,7 @@ std::string encodeSnapshotPayload(const SnapshotPayload& payload) {
     out += "\",\"syncState\":\"";
     out += syncStateText(payload.syncState);
     out += "\",\"revision\":";
-    appendU64(out, payload.revision);
+    appendU64(out, revision.value_or(payload.revision));
     out += ",\"serverName\":";
     if (payload.serverName) {
         appendJsonString(out, *payload.serverName);
@@ -1482,14 +1513,24 @@ bool decodeV2(const JsonValue& root, const std::string& kind, ReceivedFrame& out
     return true;
 }
 
-void appendV2Prefix(std::string& out, const char* kind, const std::string& session) {
-    out = R"({"v":2,"type":")";
-    out += kind;
-    out += R"(","bridgeSessionId":)";
+void appendSessionId(std::string& out, const std::string& session) {
     appendJsonString(out, session);
 }
 
-void appendId(std::string& out, std::uint64_t id) {
+void appendSessionId(DeltaCounter& out, const std::string&) {
+    out.bytes += 2;
+}
+
+template <typename Output>
+void appendV2Prefix(Output& out, const char* kind, const std::string& session) {
+    out += R"({"v":2,"type":")";
+    out += kind;
+    out += R"(","bridgeSessionId":)";
+    appendSessionId(out, session);
+}
+
+template <typename Output>
+void appendId(Output& out, std::uint64_t id) {
     out += '"';
     appendU64(out, id);
     out += '"';
@@ -1503,7 +1544,8 @@ void appendBatch(std::string& out, const char* kind, const BatchHeader& header) 
     appendId(out, header.batchId);
 }
 
-void appendConnection(std::string& out, const char* kind, const ConnectionHeader& header) {
+template <typename Output>
+void appendConnection(Output& out, const char* kind, const ConnectionHeader& header) {
     appendV2Prefix(out, kind, header.bridgeSessionId);
     out += R"(,"connectionId":)";
     appendId(out, header.connectionId);
@@ -1674,6 +1716,40 @@ bool decodeBridgeFrame(const std::string& line, std::optional<Version> expected,
     return true;
 }
 
+DeltaTextSizes measureDeltaText(const DeltaPayload& payload) {
+    const auto size = [](std::string_view text) {
+        std::size_t bytes = 2;  // Quotes
+        for (const unsigned char value : text) {
+            switch (value) {
+                case '"': case '\\': case '\b': case '\f': case '\n': case '\r': case '\t':
+                    bytes += 2;
+                    break;
+                default:
+                    bytes += value < 0x20U ? 6 : 1;
+                    break;
+            }
+        }
+        return bytes;
+    };
+    return {
+        payload.properties && payload.properties->nickname ? size(*payload.properties->nickname) : 0,
+        payload.member ? size(payload.member->nickname) : 0,
+        payload.reason ? size(*payload.reason) : 0,
+    };
+}
+
+std::size_t deltaJsonBytes(std::size_t sessionLength, std::uint64_t connectionId,
+                           std::uint64_t voiceSessionId, std::uint64_t revision,
+                           const DeltaPayload& payload, std::optional<DeltaTextSizes> textSizes) {
+    DeltaCounter out(textSizes ? *textSizes : measureDeltaText(payload));
+    appendConnection(out, "delta", {{}, connectionId, voiceSessionId, revision,
+                                     (std::numeric_limits<std::uint64_t>::max)(), {}});
+    out.bytes += sessionLength;
+    out += R"(,"payload":)";
+    encodeDeltaPayloadInto(out, payload);
+    return out.bytes + 1;
+}
+
 bool encodeBridgeFrame(const BridgeFrame& frame, std::string& line, ProtocolError& error) {
     std::string encoded = std::holds_alternative<Message>(frame)
                               ? encodeMessage(std::get<Message>(frame))
@@ -1695,6 +1771,26 @@ bool encodeBridgeLine(const BridgeFrame& frame, std::string& line, ProtocolError
         return false;
     }
     line += '\n';
+    return true;
+}
+
+bool encodeV2SnapshotLine(const ConnectionHeader& header, const std::string& payload,
+                          std::string& line, ProtocolError& error) {
+    std::string encoded;
+    appendConnection(encoded, "snapshot", header);
+    encoded += R"(,"payload":)";
+    if (encoded.size() + payload.size() + 1 > kMaxFrameBytes) {
+        error = ProtocolError::FrameTooLarge;
+        return false;
+    }
+    encoded += payload;
+    encoded += '}';
+    BridgeFrame validated;
+    if (!decodeBridgeFrame(encoded, Version::V2, validated, error)) {
+        return false;
+    }
+    encoded += '\n';
+    line = std::move(encoded);
     return true;
 }
 
