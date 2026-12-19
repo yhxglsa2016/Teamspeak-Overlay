@@ -1429,11 +1429,11 @@ flowchart TD
 | 应用主图标原稿 | 已就绪 `assets/icons/raw/app-icon.jpg` |
 | 托盘图标原稿 | 已就绪 `assets/icons/raw/tray-icon.jpg` |
 | 状态图标参考合图 | 已就绪 `assets/icons/raw/status-icons-sheet.jpg` |
-| 当前实施阶段 | **v1.0.0 正式放行**（M0～M4 全部 28 项任务完成，正在初始化 GitHub 私人仓库与 CI/CD 自动化构建） |
+| 当前实施阶段 | **v1.0.0 正式放行**（M0～M4 全部 28 项任务与 GitHub 仓库/CI 初始化均已完成，准备按 v1.1 路线图启动技术探针） |
 | 已完成原子任务 | 28 / 28（M0～M4 全量完成；干净机与 5m/8h 长稳性能由用户持 `E:\Code\Teamspeak-Overlay-Test` 后续自测） |
 | 已通过阶段门禁 | 5 / 5（G0～G4 经用户确认放行） |
 | 最终验收用例 | 19 / 19（前五阶段实机与自动化全量通过；干净机与 8h 长稳由用户独立补跑） |
-| 下一批可执行任务 | 创建 GitHub 私人仓库、完善简体中文 README 与 GitHub Actions 自动化构建发布；后续按 `docs/v1.1-v1.2-roadmap` 启动 v1.1 |
+| 下一批可执行任务 | 按 [ROADMAP_V1.1_V1.2.md](./ROADMAP_V1.1_V1.2.md) 阶段 A 启动 v1.1 技术探针（`MS-T01` TS6 多服探针、`MS-T02` TS3 多 Handler 探针，及独立的 `LY-T0` / `AV-T0`），完成 4 项 P0 契约冻结后再进入业务编码 |
 | 当前跨阶段阻塞 | 无 |
 
 **TeamSpeak Overlay v1.0.0 已正式放行（`dev @ e923138`，Rust 300 + 前端 180 + 性能统计 9 + C++ `ctest` 4/4 + M0 样本 5/5 + 完整 `build-release.ps1` 冻结 NSIS `60469952...` 与插件包 `9226d0ab...`），独立性能测试包已输出至 `E:\Code\Teamspeak-Overlay-Test`。**
@@ -1475,3 +1475,4 @@ flowchart TD
 | 2026-12-19 | v1.27 | 完成 G4 一轮只读终审（`codex/gpt-6.3-astra`，0 P0 / 6 P1 / 9 P2）、两批次闭环修复（`3f0edbc`、`4ddf08a`）、二轮只读复审与 5 处尾项收口（`5becfcc`），重新通过完整 `scripts/release/build-release.ps1` 冻结最终 1.0.0 候选安装包（NSIS `7d72ca46...`、插件包 `9226d0ab...`，Rust 297 + 前端 155 + 性能统计 9 + C++ `ctest` 4/4 全 PASS），进入 M4-T5 统一实机验收。 |
 | 2026-12-19 | v1.28 | 完成 T05 第一～五阶段（除干净机与长稳）实机反馈 7 项统一修复并合入 `dev`（`43d68b7`：首次关闭习惯弹窗、物理键位+11 标点键录制免疫中文 IME、错误弹窗化、TS3 监听日志可读与 TS6 重连降噪、锁定/编辑固定槽位零抖动、动态条 `4px` 紧邻间距、TS3 初始发言标志核查），全量门禁（Rust 300 + 前端 178 + 性能 9 + CTest 4/4）PASS 并重新冻结 1.0.0 安装包（NSIS `87cfdb3c...`）。 |
 | 2026-12-19 | v1.29 | 修复编辑态顶栏 `76px` 空白并同步 Win32 命中区合入 `dev`（`e923138`，Rust 300 + 前端 180 + CTest 4/4 + NSIS `60469952...`），独立性能/长稳测试包输出至 `E:\Code\Teamspeak-Overlay-Test`；经用户批准正式放行 v1.0.0（28/28，G0～G4 PASS；干净机与 5m/8h 长稳由用户自测），进入 GitHub 私人仓库与 CI/CD 完善。 |
+| 2026-12-19 | v1.30 | 更新 §11 看板：标记 GitHub 仓库与 CI/CD 已完成，将下一步任务指向已吸收 `codex/gpt-6.3-astra` 审核意见的 [ROADMAP_V1.1_V1.2.md](./ROADMAP_V1.1_V1.2.md) 阶段 A 技术探针（保留 v1.0 放行历史记录不变）。 |
