@@ -572,6 +572,8 @@ mod tests {
             auth_state: Ts6AuthState::Ready,
             in_server: true,
             ready: true,
+            ready_connection_count: 1,
+            syncing: false,
             last_error: None,
         }
     }
@@ -676,9 +678,11 @@ mod tests {
             plugin_authenticated: true,
             in_server: true,
             ready: true,
+            ready_connection_count: 1,
             port: Some(23579),
             syncing: false,
             plugin_version: Some("1.0.0".into()),
+            bridge_protocol_version: None,
             last_error: None,
         }
     }
@@ -786,6 +790,8 @@ mod tests {
                     auth_state: Ts6AuthState::Disconnected,
                     in_server: false,
                     ready: false,
+                    ready_connection_count: 0,
+                    syncing: false,
                     last_error: None,
                 },
                 5_000,

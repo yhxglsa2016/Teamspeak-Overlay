@@ -216,6 +216,11 @@ impl VoiceStateStore {
             patch: None,
             member: None,
             timestamp_ms,
+            view_epoch: None,
+            collection_revision: None,
+            connection_key: None,
+            source: None,
+            server_label: None,
         };
         let members = &mut state.snapshot.members;
         let index = members.iter().position(|member| member.id == *member_id);
@@ -267,6 +272,12 @@ impl VoiceStateStore {
                 nickname,
                 reason,
                 timestamp_ms,
+                view_epoch: None,
+                collection_revision: None,
+                connection_key: None,
+                revision: None,
+                sequence: None,
+                server_label: None,
             }));
         }
         Ok(Some(delta))

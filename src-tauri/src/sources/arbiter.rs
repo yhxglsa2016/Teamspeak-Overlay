@@ -235,9 +235,15 @@ impl SourceArbiter {
     }
 
     fn build_status(&self) -> SourceStatus {
+        let active_sources = if self.active_source == DataSourceKind::None {
+            Vec::new()
+        } else {
+            vec![self.active_source]
+        };
         SourceStatus {
             mode: self.mode,
             active_source: self.active_source,
+            active_sources,
             ts6: self.ts6.clone(),
             ts3: self.ts3.clone(),
             mock_enabled: self.mock_enabled,
@@ -953,7 +959,7 @@ mod tests {
     enum Recorded {
         Snapshot,
         Delta,
-        Activity(ChannelActivityEvent),
+        Activity(Box<ChannelActivityEvent>),
         Status,
     }
 
@@ -971,7 +977,9 @@ mod tests {
                 let recorded = match event {
                     VoiceEvent::Snapshot { .. } => Recorded::Snapshot,
                     VoiceEvent::Delta { .. } => Recorded::Delta,
-                    VoiceEvent::Activity(activity) => Recorded::Activity(activity.clone()),
+                    VoiceEvent::Activity(activity) => {
+                        Recorded::Activity(Box::new(activity.clone()))
+                    }
                     VoiceEvent::SourceStatus(_) => Recorded::Status,
                 };
                 if let Ok(mut guard) = sink.lock() {
@@ -1002,7 +1010,7 @@ mod tests {
                 .unwrap()
                 .iter()
                 .filter_map(|event| match event {
-                    Recorded::Activity(activity) => Some(activity.clone()),
+                    Recorded::Activity(activity) => Some((**activity).clone()),
                     _ => None,
                 })
                 .collect()
@@ -1028,6 +1036,8 @@ mod tests {
             auth_state: Ts6AuthState::Ready,
             in_server: true,
             ready: true,
+            ready_connection_count: 1,
+            syncing: false,
             last_error: None,
         }
     }
@@ -1039,9 +1049,11 @@ mod tests {
             plugin_authenticated: true,
             in_server: true,
             ready: true,
+            ready_connection_count: 1,
             port: Some(23579),
             syncing: false,
             plugin_version: Some("1.0.0".into()),
+            bridge_protocol_version: None,
             last_error: None,
         }
     }
@@ -1101,6 +1113,11 @@ mod tests {
             patch: None,
             member: None,
             timestamp_ms,
+            view_epoch: None,
+            collection_revision: None,
+            connection_key: None,
+            source: None,
+            server_label: None,
         }
     }
 
@@ -1166,6 +1183,12 @@ mod tests {
             nickname: "Guest".into(),
             reason: "test".into(),
             timestamp_ms,
+            view_epoch: None,
+            collection_revision: None,
+            connection_key: None,
+            revision: None,
+            sequence: None,
+            server_label: None,
         }
     }
 
@@ -1298,6 +1321,8 @@ mod tests {
             auth_state: Ts6AuthState::Ready,
             in_server: true,
             ready: false,
+            ready_connection_count: 0,
+            syncing: false,
             last_error: None,
         };
         let ts3_not_ready = Ts3Status {
@@ -1306,9 +1331,11 @@ mod tests {
             plugin_authenticated: true,
             in_server: true,
             ready: false,
+            ready_connection_count: 0,
             port: Some(23579),
             syncing: false,
             plugin_version: Some("1.0.0".into()),
+            bridge_protocol_version: None,
             last_error: None,
         };
         let outcome = h
@@ -2521,9 +2548,11 @@ mod tests {
             plugin_authenticated: true,
             in_server: true,
             ready: true,
+            ready_connection_count: 1,
             port: Some(23579),
             syncing: false,
             plugin_version: Some("1.0.0".into()),
+            bridge_protocol_version: None,
             last_error: None,
         };
         h.arbiter.update_ts3_status(ts3, 1_000).unwrap();
@@ -2547,6 +2576,8 @@ mod tests {
                     auth_state: Ts6AuthState::Disconnected,
                     in_server: false,
                     ready: false,
+                    ready_connection_count: 0,
+                    syncing: false,
                     last_error: None,
                 },
                 3_000,

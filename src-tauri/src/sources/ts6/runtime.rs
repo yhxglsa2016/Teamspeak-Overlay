@@ -330,6 +330,8 @@ impl Driver {
             auth_state: self.auth_state.state,
             in_server,
             ready,
+            ready_connection_count: u64::from(ready),
+            syncing: false,
             last_error: self.auth_state.last_error.clone(),
         };
         if !status.ready {
@@ -503,6 +505,11 @@ impl Driver {
             patch: None,
             member,
             timestamp_ms: now,
+            view_epoch: None,
+            collection_revision: None,
+            connection_key: None,
+            source: None,
+            server_label: None,
         };
         if let Err(error) = self
             .coordinator
@@ -2755,9 +2762,11 @@ mod tests {
             plugin_authenticated: true,
             in_server: true,
             ready: true,
+            ready_connection_count: 1,
             port: Some(23579),
             syncing: false,
             plugin_version: Some("1.0.0".into()),
+            bridge_protocol_version: None,
             last_error: None,
         };
         coordinator.update_ts3_status_at(ts3_ready, 1_000).unwrap();
@@ -2941,9 +2950,11 @@ mod tests {
                     plugin_authenticated: true,
                     in_server: true,
                     ready: true,
+                    ready_connection_count: 1,
                     port: Some(23579),
                     syncing: false,
                     plugin_version: Some("1.0.0".into()),
+                    bridge_protocol_version: None,
                     last_error: None,
                 },
                 1_000,

@@ -1098,6 +1098,11 @@ fn apply_member_change(
         patch,
         member,
         timestamp_ms: now_ms,
+        view_epoch: None,
+        collection_revision: None,
+        connection_key: None,
+        source: None,
+        server_label: None,
     };
     Ok(coordinator.submit_delta_at(DataSourceKind::Mock, delta, reason, now_ms)?)
 }

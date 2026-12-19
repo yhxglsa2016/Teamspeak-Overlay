@@ -229,6 +229,11 @@ impl Ts3Runtime {
                     .member
                     .map(|member| map_member(connection, self_client, member)),
                 timestamp_ms: payload.timestamp_ms,
+                view_epoch: None,
+                collection_revision: None,
+                connection_key: None,
+                source: None,
+                server_label: None,
             },
             payload.reason,
         )

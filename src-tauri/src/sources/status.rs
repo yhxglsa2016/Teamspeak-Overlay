@@ -278,10 +278,13 @@ mod tests {
         let status = SourceStatus {
             mode: DataSourceMode::Auto,
             active_source: DataSourceKind::None,
+            active_sources: vec![],
             ts6: Ts6Status {
                 auth_state: Ts6AuthState::Ready,
                 in_server: true,
                 ready: true,
+                ready_connection_count: 1,
+                syncing: false,
                 last_error: None,
             },
             ts3: Ts3Status::default(),
@@ -321,6 +324,8 @@ mod tests {
             auth_state: Ts6AuthState::Ready,
             in_server: true,
             ready: true,
+            ready_connection_count: 1,
+            syncing: false,
             last_error: Some("err".into()),
         };
         assert!(apply_status_update(
@@ -339,9 +344,11 @@ mod tests {
             plugin_authenticated: true,
             in_server: true,
             ready: true,
+            ready_connection_count: 1,
             port: Some(23579),
             syncing: false,
             plugin_version: Some("1.0.0".into()),
+            bridge_protocol_version: None,
             last_error: None,
         };
         assert!(apply_status_update(
@@ -390,6 +397,11 @@ mod tests {
             }),
             member: None,
             timestamp_ms: 1,
+            view_epoch: None,
+            collection_revision: None,
+            connection_key: None,
+            source: None,
+            server_label: None,
         };
         let input = SourceDeltaInput::new(DataSourceKind::Ts6, patch_delta.clone());
         assert_eq!(input.session_id(), DecimalId(7));
@@ -434,6 +446,12 @@ mod tests {
             nickname: "Joined".into(),
             reason: "joined".into(),
             timestamp_ms: 2,
+            view_epoch: None,
+            collection_revision: None,
+            connection_key: None,
+            revision: None,
+            sequence: None,
+            server_label: None,
         };
         let activity_input = SourceActivityInput::new(DataSourceKind::Ts6, activity.clone());
         assert_eq!(activity_input.session_id(), DecimalId(7));

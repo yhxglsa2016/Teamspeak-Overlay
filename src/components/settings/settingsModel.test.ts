@@ -45,11 +45,24 @@ import {
   withVoicePatch,
 } from "./settingsModel";
 
-function makeSourceStatus(overrides: Partial<SourceStatus> = {}): SourceStatus {
-  return {
+type SourceStatusOverrides = Partial<Omit<SourceStatus, "ts6" | "ts3">> & {
+  ts6?: Partial<SourceStatus["ts6"]>;
+  ts3?: Partial<SourceStatus["ts3"]>;
+};
+
+function makeSourceStatus(overrides: SourceStatusOverrides = {}): SourceStatus {
+  const base: SourceStatus = {
     mode: "auto",
     activeSource: "none",
-    ts6: { authState: "disconnected", inServer: false, ready: false, lastError: null },
+    activeSources: [],
+    ts6: {
+      authState: "disconnected",
+      inServer: false,
+      ready: false,
+      readyConnectionCount: 0,
+      syncing: false,
+      lastError: null,
+    },
     ts3: {
       port: 23579,
       syncing: false,
@@ -58,11 +71,19 @@ function makeSourceStatus(overrides: Partial<SourceStatus> = {}): SourceStatus {
       pluginAuthenticated: false,
       inServer: false,
       ready: false,
+      readyConnectionCount: 0,
       pluginVersion: null,
+      bridgeProtocolVersion: null,
       lastError: null,
     },
     mockEnabled: false,
-    ...overrides,
+  };
+  const { ts6, ts3, ...rest } = overrides;
+  return {
+    ...base,
+    ...rest,
+    ts6: { ...base.ts6, ...ts6 },
+    ts3: { ...base.ts3, ...ts3 },
   };
 }
 

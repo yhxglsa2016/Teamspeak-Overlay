@@ -179,10 +179,13 @@ fn set_source_mode_updates_only_mode_without_overwriting_mock_or_active_source()
     let initial = SourceStatus {
         mode: DataSourceMode::Auto,
         active_source: DataSourceKind::Mock,
+        active_sources: vec![DataSourceKind::Mock],
         ts6: Ts6Status {
             auth_state: Ts6AuthState::Ready,
             in_server: true,
             ready: true,
+            ready_connection_count: 1,
+            syncing: false,
             last_error: Some("prev".into()),
         },
         ts3: Ts3Status {
@@ -191,9 +194,11 @@ fn set_source_mode_updates_only_mode_without_overwriting_mock_or_active_source()
             plugin_authenticated: true,
             in_server: false,
             ready: false,
+            ready_connection_count: 0,
             port: Some(23579),
             syncing: false,
             plugin_version: Some("1.0.0".into()),
+            bridge_protocol_version: None,
             last_error: None,
         },
         mock_enabled: true,

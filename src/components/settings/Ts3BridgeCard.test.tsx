@@ -14,8 +14,16 @@ beforeEach(() => ipc.mockReset());
 const base: SourceStatus = {
   mode: "auto",
   activeSource: "none",
+  activeSources: [],
   mockEnabled: false,
-  ts6: { authState: "disconnected", ready: false, inServer: false, lastError: null },
+  ts6: {
+    authState: "disconnected",
+    ready: false,
+    inServer: false,
+    readyConnectionCount: 0,
+    syncing: false,
+    lastError: null,
+  },
   ts3: {
     port: 23580,
     serverListening: true,
@@ -24,7 +32,9 @@ const base: SourceStatus = {
     inServer: false,
     syncing: false,
     ready: false,
+    readyConnectionCount: 0,
     pluginVersion: null,
+    bridgeProtocolVersion: null,
     lastError: null,
   },
 };

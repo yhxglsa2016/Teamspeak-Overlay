@@ -14,13 +14,34 @@ export type Ts6AuthState =
   | "rejected"
   | "incompatible";
 
+/** 跨 IPC 的 64 位 ID 与五层计数：规范无前导零十进制字符串 */
+export type DecimalU64 = string;
+
+/** 连接键来源，不包含 "none" */
+export type ConnectionSource = "ts6" | "ts3" | "mock";
+export type ConnectionSourceKind = ConnectionSource;
+
+/** TS3 Bridge 鉴权协商后固定的实际线协议版本 */
+export type BridgeProtocolVersion = 1 | 2;
+
+export type ActiveSourceKind = ConnectionSource;
+
+export interface ConnectionKey {
+  source: ConnectionSource;
+  connectionId: DecimalU64;
+}
+
 export interface SourceStatus {
   mode: DataSourceMode;
   activeSource: DataSourceKind;
+  /** 本次 Arbiter 展示集合有效 Ready 组来源去重，固定顺序 TS6 → TS3 → Mock */
+  activeSources: ActiveSourceKind[];
   ts6: {
     authState: Ts6AuthState;
     inServer: boolean;
     ready: boolean;
+    readyConnectionCount: number;
+    syncing: boolean;
     lastError: string | null;
   };
   ts3: {
@@ -31,7 +52,11 @@ export interface SourceStatus {
     inServer: boolean;
     syncing: boolean;
     ready: boolean;
+    readyConnectionCount: number;
+    /** 当前已认证插件报告的软件版本 */
     pluginVersion: string | null;
+    /** 当前 TCP 鉴权成功后固定的实际线协议版本 */
+    bridgeProtocolVersion: BridgeProtocolVersion | null;
     lastError: string | null;
   };
   mockEnabled: boolean;
@@ -88,6 +113,13 @@ export interface VoiceDeltaEvent {
   patch?: VoiceMemberPatch;
   member?: ChannelMember;
   timestampMs: number;
+  /** v1.1 连接归属路由（可选，保持 v1.0 现有构造兼容） */
+  viewEpoch?: DecimalU64;
+  collectionRevision?: DecimalU64;
+  connectionKey?: ConnectionKey;
+  source?: ConnectionSource;
+  /** 服务器简称前缀，如 "主服" 或运行内稳定短编号 */
+  serverLabel?: string;
 }
 
 export type ActivityKind = "join" | "leave";
@@ -101,6 +133,258 @@ export interface ChannelActivityEvent {
   nickname: string;
   reason: string;
   timestampMs: number;
+  /** v1.1 连接归属路由与动态条前缀（可选，保持 v1.0 兼容） */
+  viewEpoch?: DecimalU64;
+  collectionRevision?: DecimalU64;
+  connectionKey?: ConnectionKey;
+  revision?: DecimalU64;
+  sequence?: DecimalU64;
+  serverLabel?: string;
 }
 
+/** 与 ChannelActivityEvent 同义的 v1.1 命名 */
+export type VoiceActivityEvent = ChannelActivityEvent;
+
 export type VoiceMemberPatch = Partial<Omit<ChannelMember, "id">>;
+
+/** 麦克风证据三态；缺失/未知必须落到 "none"，不得退化为 true */
+export type MicEvidence = "high" | "medium" | "none";
+
+/** 已入选分组进入 2s 断线占位的保留时长 */
+export const RECONNECTING_PLACEHOLDER_TTL_MS = 2_000;
+
+/** 五层版本计数（v1.1 IPC 均使用规范十进制字符串） */
+export interface VoiceVersionCounters {
+  viewEpoch: DecimalU64;
+  collectionRevision: DecimalU64;
+  sessionId: DecimalU64;
+  revision: DecimalU64;
+  sequence: DecimalU64;
+}
+
+/** 集合版本 (viewEpoch, collectionRevision) */
+export interface VoiceCollectionVersion {
+  viewEpoch: DecimalU64;
+  collectionRevision: DecimalU64;
+}
+
+/** 组级版本游标 (sessionId, revision, sequence) */
+export interface VoiceGroupCursor {
+  sessionId: DecimalU64;
+  revision: DecimalU64;
+  sequence: DecimalU64;
+}
+
+/** 集合模式分组快照：字段与 VoiceSnapshot 一一对应，revision 为十进制字符串 */
+export interface VoiceCollectionGroupSnapshot {
+  sessionId: DecimalU64;
+  source: ConnectionSource;
+  connectionId: DecimalU64;
+  selfClientId: DecimalU64 | null;
+  syncState: SyncState;
+  revision: DecimalU64;
+  serverName: string | null;
+  channelId: DecimalU64 | null;
+  channelName: string | null;
+  members: ChannelMember[];
+  updatedAtMs: number;
+}
+
+export type VoiceGroupSnapshot = VoiceCollectionGroupSnapshot;
+
+export interface VoiceCollectionGroup {
+  key: ConnectionKey;
+  snapshot: VoiceCollectionGroupSnapshot;
+  sequence: DecimalU64;
+  micEvidence: MicEvidence;
+  reconnecting: boolean;
+}
+
+export interface MultiServerLayout {
+  enabled: boolean;
+  maxVisibleServers: number;
+  maxVisibleUsersPerGroup: number;
+  maxVisibleUsersTotal: number;
+}
+
+export interface VoiceCollectionLayout {
+  multiServer: MultiServerLayout;
+  maxVisibleUsers: number;
+  scale: number;
+  activityFeedEnabled: boolean;
+  /** 通过来源与隐藏过滤、因组数上限未入选的合格连接数 */
+  overflowServerCount: number;
+  /** 高至低排列，与展示顺序分离；仅随集合结构提交重采样 */
+  heightPriorityKeys: ConnectionKey[];
+}
+
+/** 集合快照 { viewEpoch, collectionRevision, groups, layout } */
+export interface VoiceCollectionSnapshot {
+  viewEpoch: DecimalU64;
+  collectionRevision: DecimalU64;
+  groups: VoiceCollectionGroup[];
+  layout: VoiceCollectionLayout;
+}
+
+/** voice://collection 集合变更事件 */
+export interface VoiceCollectionEvent {
+  viewEpoch: DecimalU64;
+  collectionRevision: DecimalU64;
+  keys: ConnectionKey[];
+  addedGroups: VoiceCollectionGroup[];
+  /** 本次转为断线占位的既有组基线 */
+  updatedGroups: VoiceCollectionGroup[];
+  layout: VoiceCollectionLayout;
+}
+
+export type VoiceCollectionChangedEvent = VoiceCollectionEvent;
+
+export type VoiceCollectionDeltaKind =
+  | "talk_changed"
+  | "member_updated"
+  | "member_joined"
+  | "member_left"
+  | "group_updated";
+
+/** voice://delta 的 v1.1 严格字符串版本结构 */
+export interface VoiceCollectionDeltaEvent {
+  viewEpoch: DecimalU64;
+  collectionRevision: DecimalU64;
+  key: ConnectionKey;
+  sessionId: DecimalU64;
+  revision: DecimalU64;
+  sequence: DecimalU64;
+  kind: VoiceCollectionDeltaKind;
+  source?: ConnectionSource;
+  serverLabel?: string;
+  memberId?: string;
+  patch?: VoiceMemberPatch;
+  member?: ChannelMember;
+  micEvidence?: MicEvidence;
+  timestampMs: number;
+}
+
+/** 单组局部重拉请求令牌 */
+export interface VoiceGroupRecoveryRequest {
+  token: DecimalU64;
+  viewEpoch: DecimalU64;
+  collectionRevision: DecimalU64;
+  key: ConnectionKey;
+  /** 该键本次入选的集合版本（同次入选标识） */
+  admission: DecimalU64;
+  knownCursor: VoiceGroupCursor;
+}
+
+export interface VoiceGroupRecoveryResponse {
+  token: DecimalU64;
+  viewEpoch: DecimalU64;
+  collectionRevision: DecimalU64;
+  key: ConnectionKey;
+  admission: DecimalU64;
+  group: VoiceCollectionGroup | null;
+}
+
+/** 移除屏障记录 (viewEpoch, key, removalCollectionRevision) */
+export interface VoiceCollectionRemovalBarrier {
+  viewEpoch: DecimalU64;
+  key: ConnectionKey;
+  removalCollectionRevision: DecimalU64;
+}
+
+/** 连接管理只读投影项；不含原始 Server UID、地址或传输标识 */
+export interface VoiceConnectionStatus {
+  key: ConnectionKey;
+  serverName: string | null;
+  inServer: boolean;
+  syncState: SyncState;
+  selected: boolean;
+  hidden: boolean;
+  reconnecting: boolean;
+}
+
+/** get_voice_connections() 只读响应，按连接 ID 整数升序 */
+export interface VoiceConnectionsSnapshot {
+  connections: VoiceConnectionStatus[];
+}
+
+/** set_voice_connection_hidden({ key, hidden }) 请求载荷 */
+export interface SetVoiceConnectionHiddenRequest {
+  key: ConnectionKey;
+  hidden: boolean;
+}
+
+/** activeSources 固定顺序：TS6 → TS3 → Mock */
+export const ACTIVE_SOURCE_ORDER: readonly ActiveSourceKind[] = ["ts6", "ts3", "mock"];
+
+/** 去重、过滤 "none" 并按固定顺序归一化活动来源列表 */
+export function canonicalActiveSources(sources: readonly DataSourceKind[]): ActiveSourceKind[] {
+  const present = new Set<ActiveSourceKind>();
+  for (const source of sources) {
+    if (source === "ts6" || source === "ts3" || source === "mock") {
+      present.add(source);
+    }
+  }
+  return ACTIVE_SOURCE_ORDER.filter((source) => present.has(source));
+}
+
+/** v1.0 兼容 activeSource 投影：取首项，空列表为 "none" */
+export function projectLegacyActiveSource(
+  activeSources: readonly DataSourceKind[],
+): DataSourceKind {
+  return activeSources.find((source) => source !== "none") ?? "none";
+}
+
+const U64_MAX = 18446744073709551615n;
+const CANONICAL_U64_PATTERN = /^(0|[1-9][0-9]*)$/;
+
+/** 严格解析规范十进制 u64；非法格式、负数、小数、溢出或安全整数外浮点返回 null */
+export function parseDecimalU64(value: string): bigint | null {
+  if (!CANONICAL_U64_PATTERN.test(value)) return null;
+  const parsed = BigInt(value);
+  return parsed <= U64_MAX ? parsed : null;
+}
+
+/** 按整数数值比较规范十进制 u64，禁止字符串字典序或浮点比较 */
+export function compareDecimalU64(left: string, right: string): number {
+  const a = parseDecimalU64(left);
+  const b = parseDecimalU64(right);
+  if (a === null || b === null) {
+    throw new RangeError("expected canonical decimal u64 strings");
+  }
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** 缺失或非法麦克风证据必须落到 "none"，不得退化为可用/true */
+export function normalizeMicEvidence(value: unknown): MicEvidence {
+  return value === "high" || value === "medium" ? value : "none";
+}
+
+/** 按整数数值比较集合版本 (viewEpoch, collectionRevision) */
+export function compareVoiceCollectionVersion(
+  left: Pick<VoiceCollectionVersion, "viewEpoch" | "collectionRevision">,
+  right: Pick<VoiceCollectionVersion, "viewEpoch" | "collectionRevision">,
+): number {
+  const epoch = compareDecimalU64(left.viewEpoch, right.viewEpoch);
+  return epoch !== 0
+    ? epoch
+    : compareDecimalU64(left.collectionRevision, right.collectionRevision);
+}
+
+/** 按整数数值元组比较组游标 (sessionId, revision, sequence) */
+export function compareVoiceGroupCursor(
+  left: VoiceGroupCursor,
+  right: VoiceGroupCursor,
+): number {
+  const session = compareDecimalU64(left.sessionId, right.sessionId);
+  if (session !== 0) return session;
+  const revision = compareDecimalU64(left.revision, right.revision);
+  if (revision !== 0) return revision;
+  return compareDecimalU64(left.sequence, right.sequence);
+}
+
+export function isVoiceGroupCursorNewer(
+  next: VoiceGroupCursor,
+  current: VoiceGroupCursor,
+): boolean {
+  return compareVoiceGroupCursor(next, current) > 0;
+}
