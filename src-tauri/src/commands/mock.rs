@@ -2,7 +2,9 @@ use tauri::{State, WebviewWindow};
 
 use crate::{
     config::{ConfigError, ConfigStore},
-    sources::mock::{MockAction, MockEngine, MockPreset, MockRuntimeState, MockScriptId},
+    sources::mock::{
+        MockAction, MockEngine, MockError, MockPreset, MockRuntimeState, MockScriptId,
+    },
     window_auth::{WindowAccessDenied, WindowRole},
 };
 
@@ -42,14 +44,16 @@ pub fn run_mock_script(
     max_visible_users: Option<u8>,
 ) -> Result<MockRuntimeState, String> {
     require_main_window(window.label())?;
-    let max_visible_users = match max_visible_users {
-        Some(value) => value,
-        None => store
+    let config = store.as_ref().ok().and_then(|store| store.get().ok());
+    if script.is_multi()
+        && !config
             .as_ref()
-            .ok()
-            .and_then(|store| store.get().ok())
-            .map_or(8, |config| config.overlays.voice.max_visible_users),
-    };
+            .is_some_and(|config| config.overlays.voice.multi_server.enabled)
+    {
+        return Err(MockError::MultiServerDisabled.to_string());
+    }
+    let max_visible_users = max_visible_users
+        .unwrap_or_else(|| config.map_or(8, |config| config.overlays.voice.max_visible_users));
     engine
         .run_script_for_max_visible_users(script, max_visible_users)
         .map_err(|error| error.to_string())

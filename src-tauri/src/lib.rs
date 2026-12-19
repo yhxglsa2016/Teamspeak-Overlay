@@ -263,11 +263,11 @@ pub fn run() -> Result<(), StartupError> {
                         }
                         voice::VoiceEvent::Activity(_) => {}
                         voice::VoiceEvent::SourceStatus(status) => {
-                            let active_source = status.active_source;
+                            let sources = tray::TraySources::from(status);
                             let app = handle.clone();
                             if let Err(error) = handle.run_on_main_thread(move || {
                                 if let Some(tray) = app.try_state::<tray::TrayController>() {
-                                    tray.sync_active_source(active_source);
+                                    tray.sync_active_source(sources);
                                 }
                             }) {
                                 tracing::warn!(%error, "调度托盘状态同步失败");
@@ -371,17 +371,13 @@ pub fn run() -> Result<(), StartupError> {
             app.state::<overlay::OverlayManager>()
                 .initialize_voice_window(window.hwnd()?.0)?;
 
-            let active_source = app
+            let sources = app
                 .state::<Arc<voice::VoiceStateStore>>()
                 .source_status()
-                .map(|status| status.active_source)
+                .map(|status| tray::TraySources::from(&status))
                 .unwrap_or_default();
-            let tray = tray::TrayController::new(
-                app.handle(),
-                true,
-                initial_voice_visible,
-                active_source,
-            )?;
+            let tray =
+                tray::TrayController::new(app.handle(), true, initial_voice_visible, sources)?;
             app.manage(tray);
             let bridge_runtime = if config_ready {
                 let driver = std::sync::Mutex::new(sources::ts3::runtime::Ts3Runtime::new(

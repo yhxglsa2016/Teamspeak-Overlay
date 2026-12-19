@@ -42,7 +42,7 @@ const base: SourceStatus = {
 function render(ts3: Partial<SourceStatus["ts3"]>, activeSource = base.activeSource) {
   return renderToStaticMarkup(
     <Ts3BridgeCard
-      sourceStatus={{ ...base, ts3: { ...base.ts3, ...ts3 }, activeSource }}
+      sourceStatus={{ ...base, ts3: { ...base.ts3, ...ts3 }, activeSource, activeSources: activeSource === "none" ? [] : [activeSource] }}
       configuredPort={23579}
       ts6Port={5899}
       onPortSaved={vi.fn()}
@@ -63,10 +63,11 @@ test.each([
 });
 
 test("shows the runtime port, authenticated version and Windows installation controls", () => {
-  const markup = render({ pluginAuthenticated: true, pluginVersion: "1.2.3", ready: true }, "ts3");
+  const markup = render({ pluginAuthenticated: true, pluginVersion: "1.2.3", bridgeProtocolVersion: 2, ready: true }, "ts3");
   expect(markup).toContain("<dt>监听端口</dt><dd>23580</dd>");
   expect(markup).toContain("<dt>插件版本</dt><dd>1.2.3</dd>");
   expect(markup).toContain('value="23580"');
+  expect(markup).toContain("<dt>Bridge 协议版本</dt><dd>2</dd>");
   expect(markup).toContain("正在驱动语音悬浮窗");
   expect(markup).toContain("打开插件目录");
   expect(markup).toContain("package_inst.exe");

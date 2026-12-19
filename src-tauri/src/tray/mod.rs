@@ -7,7 +7,11 @@ use tauri::{
     AppHandle, Manager, Wry,
 };
 
-use crate::{domain::DataSourceKind, instance, overlay::OverlayManager};
+use crate::{
+    domain::{DataSourceKind, SourceStatus},
+    instance,
+    overlay::OverlayManager,
+};
 
 pub const TRAY_ID: &str = "main-tray";
 pub const TRAY_MENU_TOGGLE_VISIBLE: &str = "tray-toggle-visible";
@@ -91,7 +95,7 @@ pub fn tray_menu_state(user_visible: bool, locked: bool) -> TrayMenuState {
 pub struct TrayRuntimeState {
     pub locked: bool,
     pub user_visible: bool,
-    pub active_source: DataSourceKind,
+    pub sources: TraySources,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,17 +112,61 @@ pub fn diff_tray_sync(previous: TrayRuntimeState, next: TrayRuntimeState) -> Tra
         };
     }
     let update_menu = tray_menu_state(previous.user_visible, previous.locked)
-        != tray_menu_state(next.user_visible, next.locked);
-    let update_visual = resolve_tray_visual_state(previous.locked, previous.active_source)
-        != resolve_tray_visual_state(next.locked, next.active_source);
+        != tray_menu_state(next.user_visible, next.locked)
+        || previous.sources != next.sources;
+    let update_visual =
+        previous.sources.visual(previous.locked) != next.sources.visual(next.locked);
     TraySyncPlan {
         update_menu,
         update_visual,
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TraySources {
+    primary: DataSourceKind,
+    mixed: bool,
+}
+
+impl From<&SourceStatus> for TraySources {
+    fn from(status: &SourceStatus) -> Self {
+        Self {
+            primary: status.active_sources.first().copied().unwrap_or_default(),
+            mixed: status.active_sources.contains(&DataSourceKind::Ts6)
+                && status.active_sources.contains(&DataSourceKind::Ts3),
+        }
+    }
+}
+
+impl TraySources {
+    fn label(self) -> &'static str {
+        if self.mixed {
+            return "TS6 + TS3";
+        }
+        match self.primary {
+            DataSourceKind::Ts6 => "TS6",
+            DataSourceKind::Ts3 => "TS3",
+            DataSourceKind::Mock => "Mock 预览",
+            DataSourceKind::None => "无活动来源",
+        }
+    }
+
+    fn visual(self, locked: bool) -> TrayVisualState {
+        let mut visual = resolve_tray_visual_state(locked, self.primary);
+        if self.mixed {
+            visual.tooltip = if locked {
+                "已连入 · TS6 + TS3"
+            } else {
+                "编辑模式 · TS6 + TS3"
+            };
+        }
+        visual
+    }
+}
+
 pub struct TrayController {
     tray: TrayIcon<Wry>,
+    source_item: MenuItem<Wry>,
     visible_item: CheckMenuItem<Wry>,
     lock_item: CheckMenuItem<Wry>,
     runtime: Mutex<TrayRuntimeState>,
@@ -129,10 +177,12 @@ impl TrayController {
         app: &AppHandle,
         locked: bool,
         user_visible: bool,
-        active_source: DataSourceKind,
+        sources: TraySources,
     ) -> tauri::Result<Self> {
         let menu_state = tray_menu_state(user_visible, locked);
-        let visual = resolve_tray_visual_state(locked, active_source);
+        let visual = sources.visual(locked);
+        let source_item =
+            MenuItem::with_id(app, "tray-source", sources.label(), false, None::<&str>)?;
         let visible_item = CheckMenuItem::with_id(
             app,
             TRAY_MENU_TOGGLE_VISIBLE,
@@ -160,6 +210,7 @@ impl TrayController {
             MenuItem::with_id(app, TRAY_MENU_OPEN_SETTINGS, "打开设置", true, None::<&str>)?;
         let quit_item = MenuItem::with_id(app, TRAY_MENU_QUIT, "退出程序", true, None::<&str>)?;
         let menu = MenuBuilder::new(app)
+            .item(&source_item)
             .item(&visible_item)
             .item(&lock_item)
             .item(&recover_item)
@@ -197,12 +248,13 @@ impl TrayController {
 
         Ok(Self {
             tray,
+            source_item,
             visible_item,
             lock_item,
             runtime: Mutex::new(TrayRuntimeState {
                 locked,
                 user_visible,
-                active_source,
+                sources,
             }),
         })
     }
@@ -212,17 +264,17 @@ impl TrayController {
             TrayRuntimeState {
                 locked: true,
                 user_visible: true,
-                active_source: DataSourceKind::None,
+                sources: TraySources::default(),
             },
             |guard| *guard,
         )
     }
 
-    pub fn sync(&self, locked: bool, user_visible: bool, active_source: DataSourceKind) {
+    pub fn sync(&self, locked: bool, user_visible: bool, sources: TraySources) {
         self.sync_with(|state| {
             state.locked = locked;
             state.user_visible = user_visible;
-            state.active_source = active_source;
+            state.sources = sources;
         });
     }
 
@@ -235,9 +287,9 @@ impl TrayController {
     }
 
     /// Sync the active data source while keeping overlay runtime state.
-    pub fn sync_active_source(&self, active_source: DataSourceKind) {
+    pub fn sync_active_source(&self, sources: TraySources) {
         self.sync_with(|state| {
-            state.active_source = active_source;
+            state.sources = sources;
         });
     }
 
@@ -259,6 +311,9 @@ impl TrayController {
 
         if plan.update_menu {
             let menu = tray_menu_state(next.user_visible, next.locked);
+            if let Err(error) = self.source_item.set_text(next.sources.label()) {
+                tracing::warn!(%error, "更新托盘来源失败");
+            }
             if let Err(error) = self.visible_item.set_text(menu.visible_label) {
                 tracing::warn!(%error, "更新托盘显隐菜单文案失败");
             }
@@ -273,7 +328,7 @@ impl TrayController {
             }
         }
         if plan.update_visual {
-            let visual = resolve_tray_visual_state(next.locked, next.active_source);
+            let visual = next.sources.visual(next.locked);
             match Image::from_bytes(visual.icon_bytes) {
                 Ok(image) => {
                     if let Err(error) = self.tray.set_icon(Some(image)) {
@@ -427,7 +482,7 @@ mod tests {
         let base = TrayRuntimeState {
             locked: true,
             user_visible: true,
-            active_source: DataSourceKind::None,
+            sources: TraySources::default(),
         };
         assert_eq!(
             diff_tray_sync(base, base),
@@ -452,22 +507,25 @@ mod tests {
             }
         );
 
-        // Only active_source changes while locked -> visual updates, menu skipped.
+        // A source change updates the source menu and locked tooltip.
         assert_eq!(
             diff_tray_sync(
                 base,
                 TrayRuntimeState {
-                    active_source: DataSourceKind::Mock,
+                    sources: TraySources {
+                        primary: DataSourceKind::Mock,
+                        mixed: false
+                    },
                     ..base
                 }
             ),
             TraySyncPlan {
-                update_menu: false,
+                update_menu: true,
                 update_visual: true,
             }
         );
 
-        // Active source changes while unlocked (editing amber dominates) -> neither changes visually!
+        // A single-source change while editing only updates the source menu.
         let editing = TrayRuntimeState {
             locked: false,
             ..base
@@ -476,12 +534,15 @@ mod tests {
             diff_tray_sync(
                 editing,
                 TrayRuntimeState {
-                    active_source: DataSourceKind::Mock,
+                    sources: TraySources {
+                        primary: DataSourceKind::Mock,
+                        mixed: false
+                    },
                     ..editing
                 }
             ),
             TraySyncPlan {
-                update_menu: false,
+                update_menu: true,
                 update_visual: false,
             }
         );

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-import type { AppConfig, VoiceOverlayConfig } from "../../types/config";
+import { CONFIG_RANGES, type AppConfig, type VoiceOverlayConfigPatch } from "../../types/config";
 import type { OverlayStateSnapshot } from "../../types/overlay";
 import {
   ACCENT_PRESETS,
@@ -21,6 +21,12 @@ import {
   ToggleSwitch,
 } from "./SettingsControls";
 
+const MULTI_SERVER_LIMITS = [
+  ["maxVisibleServers", "最多显示服务器", "组"],
+  ["maxVisibleUsersPerGroup", "每组最多显示人数", "人"],
+  ["maxVisibleUsersTotal", "全局最多显示人数", "人"],
+] as const;
+
 const SWATCH_CLASS: Record<string, string> = {
   "#22C55E": "settings-swatch--green",
   "#38BDF8": "settings-swatch--sky",
@@ -38,7 +44,7 @@ export interface VoiceOverlayPageProps {
   onResetPosition: () => void;
   onRecoverTopmost: () => void;
   onAlert: (message: string, tone?: "error" | "warning") => void;
-  onVoicePatch: (patch: Partial<VoiceOverlayConfig>) => void;
+  onVoicePatch: (patch: VoiceOverlayConfigPatch) => void;
 }
 
 export function VoiceOverlayPage({
@@ -88,6 +94,38 @@ export function VoiceOverlayPage({
         </p>
       </header>
 
+      <SettingsCard>
+        <div className="settings-card-head">
+          <div className="settings-card-title">多服务器同屏展示</div>
+        </div>
+        <SettingRow title="多服务器同屏展示" description="在同一个语音悬浮窗中按服务器分组显示。">
+          <ToggleSwitch
+            checked={voiceConfig.multiServer.enabled}
+            onChange={(enabled) => onVoicePatch({ multiServer: { enabled } })}
+            label="多服务器同屏展示"
+          />
+        </SettingRow>
+        {MULTI_SERVER_LIMITS.map(([key, label, unit]) => {
+          const { min, max } = CONFIG_RANGES[key];
+          return (
+            <SettingRow key={key} title={label} description={`范围 ${min}～${max} ${unit}`}>
+              <RangeControl
+                min={min}
+                max={max}
+                step={1}
+                value={voiceConfig.multiServer[key]}
+                ariaLabel={label}
+                formatValue={(value) => `${value} ${unit}`}
+                onChange={(value) => {
+                  if (Number.isInteger(value) && value >= min && value <= max) {
+                    onVoicePatch({ multiServer: { [key]: value } });
+                  }
+                }}
+              />
+            </SettingRow>
+          );
+        })}
+      </SettingsCard>
       <SettingsCard>
         <div className="settings-card-head">
           <span className="settings-card-title">快捷控制与实时状态</span>

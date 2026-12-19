@@ -56,6 +56,9 @@ export function Ts3BridgeCard({
       </div>
       <dl className="settings-mock-meta">
         <div><dt>插件版本</dt><dd>{ts3?.pluginVersion ?? "—"}</dd></div>
+        <div><dt>Bridge 协议版本</dt><dd>{ts3?.bridgeProtocolVersion ?? "—"}</dd></div>
+        <div><dt>就绪连接</dt><dd>{ts3?.readyConnectionCount ?? "—"}</dd></div>
+        {ts3?.syncing && <div><dt>同步状态</dt><dd>有连接正在同步</dd></div>}
         <div><dt>监听端口</dt><dd>{ts3?.serverListening ? currentPort : "—"}</dd></div>
       </dl>
       <form className="settings-row settings-bridge-port" onSubmit={(event) => { event.preventDefault(); void save(); }}>

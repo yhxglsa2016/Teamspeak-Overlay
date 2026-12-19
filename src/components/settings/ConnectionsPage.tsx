@@ -1,3 +1,4 @@
+import type { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { useEffect, useState } from "react";
 
 import type { AppConfig, DataSourceMode, PreferredSource } from "../../types/config";
@@ -23,10 +24,12 @@ import {
   StatusPill,
 } from "./SettingsControls";
 
+import { VoiceConnectionsCard } from "./VoiceConnectionsCard";
 import { Ts3BridgeCard } from "./Ts3BridgeCard";
 
 export interface ConnectionsPageProps {
   config: AppConfig;
+  windowHandle?: WebviewWindow;
   sourceStatus: SourceStatus | null;
   mockState: MockRuntimeState | null;
   mockBusy: boolean;
@@ -46,6 +49,7 @@ export interface ConnectionsPageProps {
 
 export function ConnectionsPage({
   config,
+  windowHandle,
   sourceStatus,
   mockState,
   mockBusy,
@@ -76,6 +80,7 @@ export function ConnectionsPage({
   const activeSource = describeActiveSource(sourceStatus);
   const mockSummary = describeMockState(mockState);
   const mockEnabled = mockState?.enabled ?? false;
+  const multiMockActive = mockState?.activeScript?.startsWith("m") ?? false;
 
   function applyTs6Port() {
     if (!portValidation.ok) onAlert(portValidation.error, "warning");
@@ -158,6 +163,8 @@ export function ConnectionsPage({
               <dt>同步就绪</dt>
               <dd>{ts6Details.ready === null ? "—" : ts6Details.ready ? "就绪" : "未就绪"}</dd>
             </div>
+            <div><dt>就绪连接</dt><dd>{sourceStatus?.ts6.readyConnectionCount ?? "—"}</dd></div>
+            {sourceStatus?.ts6.syncing && <div><dt>同步状态</dt><dd>有连接正在同步</dd></div>}
             <div>
               <dt>授权状态</dt>
               <dd>{sourceStatus ? sourceStatus.ts6.authState : "—"}</dd>
@@ -221,6 +228,8 @@ export function ConnectionsPage({
           onAlert={onAlert}
         />
       </div>
+
+      {windowHandle && <VoiceConnectionsCard windowHandle={windowHandle} onAlert={onAlert} />}
 
       <SettingsCard className="settings-mock-card">
         <div className="settings-card-head">
@@ -292,6 +301,17 @@ export function ConnectionsPage({
               </button>
             ))}
           </div>
+          <div className="settings-subtitle">多服固定剧本</div>
+          <p className="settings-row-desc">请先在语音悬浮窗设置中开启多服务器同屏展示。剧本临时使用固定容量。</p>
+          <div className="settings-button-grid">
+            {mockState?.scripts.filter(({ id }) => id.startsWith("m")).map((script) => (
+              <button key={script.id} type="button" className="settings-btn" title={script.description}
+                disabled={mockBusy || !config.overlays.voice.multiServer.enabled}
+                onClick={() => onMockScript(script.id)}>
+                {script.name}
+              </button>
+            ))}
+          </div>
           <div className="settings-random-row">
             <input
               className="settings-input settings-input--mono"
@@ -326,7 +346,7 @@ export function ConnectionsPage({
                 className="settings-btn"
                 disabled={
                   mockBusy ||
-                  (item.action.type !== "reset" && !mockEnabled)
+                  (item.action.type !== "reset" && (!mockEnabled || multiMockActive))
                 }
                 onClick={() => onMockAction(item.action)}
               >

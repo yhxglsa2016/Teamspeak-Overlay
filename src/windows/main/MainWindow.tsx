@@ -26,7 +26,7 @@ import type {
   AppConfigPatch,
   DataSourceMode,
   PreferredSource,
-  VoiceOverlayConfig,
+  VoiceOverlayConfigPatch,
 } from "../../types/config";
 import {
   MOCK_STATE_EVENT,
@@ -353,6 +353,10 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
     setMockBusy(true);
     setNotice("");
     try {
+      if (command === "run_mock_script" && typeof args?.script === "string" && args.script.startsWith("m")) {
+        patchSchedulerRef.current?.flush();
+        await patchSchedulerRef.current?.whenIdle();
+      }
       const next = await invoke<MockRuntimeState>(command, args);
       setMockState(next);
       void invoke<SourceStatus>("get_source_status").then(
@@ -408,6 +412,15 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
       setTs6RepairBusy(false);
     }
   }
+
+  const [legacyPluginNotice, setLegacyPluginNotice] = useState<"waiting" | "shown" | "dismissed">("waiting");
+  const legacyPluginConnected = sourceStatus?.ts3.pluginAuthenticated === true
+    && sourceStatus.ts3.bridgeProtocolVersion === 1;
+  useEffect(() => {
+    if (legacyPluginConnected) {
+      setLegacyPluginNotice((current) => current === "waiting" ? "shown" : current);
+    }
+  }, [legacyPluginConnected]);
 
   const ts3Error = sourceStatus?.ts3.lastError;
   const ts6State = sourceStatus?.ts6.authState;
@@ -513,9 +526,18 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
           </div>
         )}
 
+        {legacyPluginNotice === "shown" && (
+          <div className="settings-banner settings-status-guide">
+            <p className="settings-row-desc" role="status">已连接旧版 TS3 插件（协议 v1）。请升级桥接插件以启用 TS3 多服务器支持。TS6 多服可继续使用。</p>
+            <button type="button" className="settings-btn" onClick={() => setLegacyPluginNotice("dismissed")}>
+              关闭升级提示
+            </button>
+          </div>
+        )}
         {page === "connections" && (
           <ConnectionsPage
             config={config}
+            windowHandle={windowHandle}
             sourceStatus={sourceStatus}
             mockState={mockState}
             mockBusy={mockBusy}
@@ -548,7 +570,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
             onResetPosition={handleResetPosition}
             onRecoverTopmost={handleRecoverTopmost}
             onAlert={reportAlert}
-            onVoicePatch={(patch: Partial<VoiceOverlayConfig>) =>
+            onVoicePatch={(patch: VoiceOverlayConfigPatch) =>
               updateConfigPatch(createVoicePatch(patch))
             }
           />

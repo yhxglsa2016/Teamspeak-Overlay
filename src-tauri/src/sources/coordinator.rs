@@ -15,8 +15,9 @@ use tokio::{sync::watch, task::JoinHandle};
 #[cfg(test)]
 use crate::domain::ConnectionSource;
 use crate::domain::{
-    DataSourceKind, DataSourceMode, DecimalId, SourceStatus, TalkStatus, Ts3Status, Ts6Status,
-    VoiceCollectionLayout, VoiceDeltaEvent, VoiceSnapshot,
+    DataSourceKind, DataSourceMode, DecimalId, MultiServerLayout, SourceStatus, TalkStatus,
+    Ts3Status, Ts6Status, VoiceCollectionGroup, VoiceCollectionLayout, VoiceDeltaEvent,
+    VoiceSnapshot,
 };
 use crate::sources::arbiter::{
     ArbiterError, ArbiterOutcome, ResyncReason, SessionResetTrigger, SourceArbiter,
@@ -24,8 +25,8 @@ use crate::sources::arbiter::{
 };
 use crate::sources::status::{PreferredSource, SourceDeltaInput, SourceSnapshotInput};
 use crate::voice::{
-    ActivityDelivery, CollectionClock, ConnectionChange, StoreError, Ts3ConnectionUpdate,
-    VoiceStateStore,
+    ActivityDelivery, CollectionClock, ConnectionChange, ConnectionSnapshotInput, StoreError,
+    Ts3ConnectionUpdate, VoiceStateStore,
 };
 
 const DEADLINE_TIMER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -621,6 +622,22 @@ impl SourceCoordinator {
     ///
     /// `fresh` 为 `true` 时即使 Mock 已启用也会强制建立全新会话，
     /// 确保切换预设/剧本时不残留旧成员与旧动态条。
+    pub(crate) fn activate_multi_mock(
+        &self,
+        layout: MultiServerLayout,
+        inputs: Vec<ConnectionSnapshotInput>,
+        now: u64,
+    ) -> Result<(DecimalId, Vec<VoiceCollectionGroup>), StoreError> {
+        let mut inner = self.lock()?;
+        let groups = self.store.stage_mock_connections(layout, inputs)?;
+        let outcome = inner
+            .arbiter
+            .set_mock_enabled(true, now)
+            .map_err(map_arbiter_error)?;
+        self.after_arbiter_locked(&inner, &outcome);
+        Ok((outcome.session_id, groups))
+    }
+
     pub fn activate_mock(&self, fresh: bool) -> Result<DecimalId, StoreError> {
         self.activate_mock_at(fresh, self.now_ms())
     }

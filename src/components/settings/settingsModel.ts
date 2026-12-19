@@ -4,7 +4,6 @@ import {
   type AppConfigPatch,
   type DataSourceConfigPatch,
   type DataSourceMode,
-  type MultiServerConfig,
   type OverlayAlign,
   type PreferredSource,
   type VoiceOverlayConfig,
@@ -223,14 +222,14 @@ type VoiceOverlayPatchSource = {
   align?: OverlayAlign;
   activityFeedEnabled?: boolean;
   activityFeedDurationSec?: number;
-  multiServer?: MultiServerConfig | VoiceOverlayConfigPatch["multiServer"];
+  multiServer?: VoiceOverlayConfigPatch["multiServer"];
 };
 
 /** 仅保留可经 `patch_config` 提交的白名单字段，绝不携带 visible/x/y/monitorId/locked。 */
 export function pickVoiceOverlayPatch(
   patch: VoiceOverlayPatchSource,
-): Omit<VoiceOverlayConfigPatch, "multiServer"> {
-  const result: Omit<VoiceOverlayConfigPatch, "multiServer"> = {};
+): VoiceOverlayConfigPatch {
+  const result: VoiceOverlayConfigPatch = {};
   if (patch.maxVisibleUsers !== undefined) result.maxVisibleUsers = patch.maxVisibleUsers;
   if (patch.bgOpacity !== undefined) result.bgOpacity = patch.bgOpacity;
   if (patch.scale !== undefined) result.scale = patch.scale;
@@ -241,6 +240,9 @@ export function pickVoiceOverlayPatch(
   }
   if (patch.activityFeedDurationSec !== undefined) {
     result.activityFeedDurationSec = patch.activityFeedDurationSec;
+  }
+  if (patch.multiServer && Object.keys(patch.multiServer).length > 0) {
+    result.multiServer = patch.multiServer;
   }
   return result;
 }
@@ -260,7 +262,7 @@ export function createDataSourcePatch(patch: DataSourceConfigPatch): AppConfigPa
   return Object.keys(dataSource).length > 0 ? { dataSource } : {};
 }
 
-export function createVoicePatch(patch: Partial<VoiceOverlayConfig>): AppConfigPatch {
+export function createVoicePatch(patch: VoiceOverlayConfigPatch): AppConfigPatch {
   const voice = pickVoiceOverlayPatch(patch);
   return Object.keys(voice).length > 0 ? { overlays: { voice } } : {};
 }
@@ -284,6 +286,7 @@ export function mergeConfigPatch(
   const voice = pickVoiceOverlayPatch({
     ...(current?.overlays?.voice ?? {}),
     ...(next.overlays?.voice ?? {}),
+    multiServer: { ...current?.overlays?.voice?.multiServer, ...next.overlays?.voice?.multiServer },
   });
   const merged: AppConfigPatch = {};
   if (Object.keys(dataSource).length > 0) merged.dataSource = dataSource;
@@ -304,7 +307,11 @@ export function applyConfigPatch(config: AppConfig, patch: AppConfigPatch): AppC
       ? { ...config.dataSource, ...dataSource }
       : config.dataSource,
     overlays: hasVoice
-      ? { ...config.overlays, voice: { ...config.overlays.voice, ...voice } }
+      ? { ...config.overlays, voice: {
+          ...config.overlays.voice,
+          ...voice,
+          multiServer: { ...config.overlays.voice.multiServer, ...voice.multiServer },
+        } }
       : config.overlays,
   };
 }
@@ -473,10 +480,10 @@ export function ts6StatusGuidance(status: SourceStatus): string {
       return "已授权，正在等待进入服务器频道并同步当前成员、发言与属性状态；同步完成前不会生成进出动态。";
     case "ready":
       if (ready) {
-        if (status.activeSource === "ts6") {
+        if (activeSources(status).includes("ts6")) {
           return "TS6 频道同步完成，当前频道成员与发言状态已实时驱动语音悬浮窗。";
         }
-        if (status.activeSource === "mock") {
+        if (activeSources(status).includes("mock")) {
           return "TS6 频道同步已就绪（当前由 Mock 模拟预览接管），关闭 Mock 后将自动恢复。";
         }
         return "TS6 频道同步后台已就绪（当前未作为活动数据源）。";
@@ -535,6 +542,11 @@ export interface ActiveSourceModel {
   tone: StatusTone;
 }
 
+function activeSources(status: SourceStatus) {
+  // 兼容尚未提供集合字段的旧状态载荷。
+  return status.activeSources ?? (status.activeSource === "none" ? [] : [status.activeSource]);
+}
+
 export function describeActiveSource(status: SourceStatus | null): ActiveSourceModel {
   if (!status) {
     return {
@@ -544,7 +556,11 @@ export function describeActiveSource(status: SourceStatus | null): ActiveSourceM
       tone: "off",
     };
   }
-  switch (status.activeSource) {
+  const sources = activeSources(status);
+  if (sources.includes("ts6") && sources.includes("ts3")) {
+    return { kind: "ts6", label: "TS6 + TS3", detail: "两种数据源正在同屏展示。", tone: "ok" };
+  }
+  switch (sources.at(0) ?? "none") {
     case "ts6":
       return {
         kind: "ts6",
@@ -587,7 +603,7 @@ export function describeTs3Status(status: SourceStatus | null): {
   if (ts3.lastError) return { pill: { label: "监听异常", tone: "error" }, guidance: "检查端口占用后保存端口，或改用其他端口。" };
   if (ts3.ready) return {
     pill: { label: "已就绪", tone: "ok" },
-    guidance: status.activeSource === "ts3"
+    guidance: activeSources(status).includes("ts3")
       ? "已同步当前频道，正在驱动语音悬浮窗。"
       : "已同步当前频道，正在后台更新。",
   };
@@ -668,12 +684,8 @@ export function deriveNavBadges(
   let connections: StatusPillModel;
   if (mockActive) {
     connections = { label: "Mock", tone: "ok" };
-  } else if (
-    sourceStatus &&
-    sourceStatus.activeSource !== "none" &&
-    sourceStatus.activeSource !== "mock"
-  ) {
-    connections = { label: "已连入", tone: "ok" };
+  } else if (sourceStatus && activeSources(sourceStatus).length > 0) {
+    connections = { label: activeSources(sourceStatus).length > 1 ? "TS6 + TS3" : "已连入", tone: "ok" };
   } else {
     connections = { label: "未连接", tone: "off" };
   }

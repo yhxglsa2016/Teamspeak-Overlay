@@ -37,6 +37,8 @@ pub enum MockError {
     UnknownMember,
     #[error("Mock 频道中已存在指定成员")]
     MemberExists,
+    #[error("请先在语音悬浮窗设置中开启多服务器同屏展示")]
+    MultiServerDisabled,
     #[error("Mock 会话已失效")]
     SessionLost,
     #[error("无法启动 Mock 模拟线程")]
@@ -463,6 +465,17 @@ impl MockEngine {
     pub fn trigger_action(&self, action: MockAction) -> Result<MockRuntimeState, MockError> {
         let _op = self.lock_op()?;
         let now = unix_ms();
+        if self
+            .lock_inner()?
+            .active_script
+            .is_some_and(MockScriptId::is_multi)
+            && !matches!(
+                action,
+                MockAction::Reset | MockAction::LoadPreset5 | MockAction::LoadPreset12
+            )
+        {
+            return Err(MockError::NotActive);
+        }
         match action {
             MockAction::Reset => self.stop_inner(now),
             MockAction::LoadPreset5 => self.start_preset_inner(MockPreset::Preset5, now),
@@ -562,6 +575,9 @@ impl MockEngine {
         now: u64,
     ) -> Result<MockRuntimeState, MockError> {
         self.stop_active_task()?;
+        if let Some(scenario) = super::multi::definition(script_id) {
+            return self.run_multi_script(script_id, scenario, self.coordinator.current_time_ms());
+        }
         let definition = script_definition_for(script_id, max_visible_users);
         let members = script_initial_members_for(script_id, max_visible_users);
         let channel_name = script_channel_name(script_id, members.len());
@@ -598,6 +614,79 @@ impl MockEngine {
             handle,
         });
         Ok(self.build_state(&inner))
+    }
+
+    fn run_multi_script(
+        &self,
+        script_id: MockScriptId,
+        scenario: super::multi::Scenario,
+        now: u64,
+    ) -> Result<MockRuntimeState, MockError> {
+        let (session, mut keys) = scenario.start(&self.coordinator, now)?;
+        let mut inner = self.lock_inner()?;
+        inner.enabled = true;
+        inner.active_preset = None;
+        inner.active_script = Some(script_id);
+        inner.random_seed = None;
+        inner.session_id = Some(session);
+        inner.guest_counter = 1;
+        if scenario.steps.is_empty() {
+            return Ok(self.build_state(&inner));
+        }
+
+        let coordinator = Arc::clone(&self.coordinator);
+        let shared = Arc::downgrade(&self.shared);
+        let generation = self.shared.advance_generation(&mut inner);
+        let cancel = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_cancel = Arc::clone(&cancel);
+        let started = Instant::now();
+        let handle = thread::Builder::new()
+            .name(format!("mock-script-{}", script_id.as_str()))
+            .spawn(move || {
+                let mut reconnect_after = Duration::ZERO;
+                for &(offset, action) in &scenario.steps {
+                    let mut scheduled = Duration::from_millis(offset);
+                    if matches!(action, super::multi::Action::Reconnect(_)) {
+                        scheduled = scheduled.max(reconnect_after);
+                    }
+                    let wait = scheduled.saturating_sub(started.elapsed());
+                    if wait_for_cancel(&worker_cancel, wait) {
+                        return;
+                    }
+                    if let Err(error) = scenario.apply(
+                        &coordinator,
+                        &mut keys,
+                        action,
+                        coordinator.current_time_ms(),
+                    ) {
+                        tracing::warn!(%error, "多服 Mock 剧本步骤执行失败");
+                        break;
+                    }
+                    if matches!(action, super::multi::Action::Disconnect(_)) {
+                        reconnect_after = started.elapsed()
+                            + Duration::from_millis(crate::domain::RECONNECTING_PLACEHOLDER_TTL_MS);
+                    }
+                }
+                if let Some(shared) = shared.upgrade() {
+                    shared.finish_task(generation, TaskKind::Script);
+                }
+            });
+        match handle {
+            Ok(handle) => {
+                inner.task = Some(ActiveTask {
+                    generation,
+                    kind: TaskKind::Script,
+                    cancel,
+                    handle,
+                });
+                Ok(self.build_state(&inner))
+            }
+            Err(error) => {
+                drop(inner);
+                self.stop_inner(now)?;
+                Err(MockError::ThreadSpawn(error))
+            }
+        }
     }
 
     fn start_random_inner(
@@ -925,16 +1014,22 @@ impl MockEngine {
 
 impl Drop for MockEngine {
     fn drop(&mut self) {
-        let task = {
+        let (task, multi) = {
             let mut inner = match self.shared.inner.lock() {
                 Ok(inner) => inner,
                 Err(poisoned) => poisoned.into_inner(),
             };
             self.shared.advance_generation(&mut inner);
-            inner.task.take()
+            (
+                inner.task.take(),
+                inner.active_script.is_some_and(MockScriptId::is_multi),
+            )
         };
         if let Some(task) = task {
             task.cancel_and_join();
+        }
+        if multi {
+            let _ = self.coordinator.deactivate_mock();
         }
     }
 }

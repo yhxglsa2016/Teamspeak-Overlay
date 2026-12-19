@@ -15,11 +15,12 @@ import type {
 
 test("mock presets and script ids match the Rust serde wire values", () => {
   expect(MOCK_PRESETS).toEqual(["preset5", "preset12"]);
-  expect(MOCK_SCRIPT_IDS).toEqual(["s01", "s02", "s03", "showcase"]);
+  expect(MOCK_SCRIPT_IDS).toEqual(["s01", "s02", "s03", "showcase", "m01", "m02", "m03", "m04", "m05", "m06", "m07", "m08"]);
   expect(MOCK_STATE_EVENT).toBe("mock://state");
   expectTypeOf<MockPreset>().toEqualTypeOf<"preset5" | "preset12">();
   expectTypeOf<MockScriptId>().toEqualTypeOf<
     "s01" | "s02" | "s03" | "showcase"
+    | "m01" | "m02" | "m03" | "m04" | "m05" | "m06" | "m07" | "m08"
   >();
 });
 

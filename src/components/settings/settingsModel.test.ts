@@ -54,7 +54,7 @@ function makeSourceStatus(overrides: SourceStatusOverrides = {}): SourceStatus {
   const base: SourceStatus = {
     mode: "auto",
     activeSource: "none",
-    activeSources: [],
+    activeSources: overrides.activeSource && overrides.activeSource !== "none" ? [overrides.activeSource] : [],
     ts6: {
       authState: "disconnected",
       inServer: false,
@@ -838,4 +838,30 @@ test("exposes complete accent presets and Mock control catalogs", () => {
   ]);
   const config: AppConfig = createDefaultConfig();
   expect(config.overlays.voice.maxVisibleUsers).toBe(8);
+});
+
+
+test("multi-server edits merge while preserving sibling settings", () => {
+  const config = createDefaultConfig();
+  const enabled = createVoicePatch({ multiServer: { enabled: true } });
+  const servers = createVoicePatch({ multiServer: { maxVisibleServers: 5 } });
+  const limits = createVoicePatch({ multiServer: { maxVisibleUsersPerGroup: 10, maxVisibleUsersTotal: 4 } });
+  const merged = mergeConfigPatch(mergeConfigPatch(enabled, servers), limits);
+  expect(applyConfigPatch(config, merged).overlays.voice.multiServer).toEqual({
+    enabled: true,
+    maxVisibleServers: 5,
+    maxVisibleUsersPerGroup: 10,
+    maxVisibleUsersTotal: 4,
+  });
+  expect(applyConfigPatch(config, servers).overlays.voice.multiServer).toEqual({
+    ...config.overlays.voice.multiServer,
+    maxVisibleServers: 5,
+  });
+});
+
+test("activeSources takes precedence over the legacy projection", () => {
+  const mixed = makeSourceStatus({ activeSource: "ts6", activeSources: ["ts6", "ts3"] });
+  expect(describeActiveSource(mixed).label).toBe("TS6 + TS3");
+  expect(deriveNavBadges(mixed, null, null).connections.label).toBe("TS6 + TS3");
+  expect(describeActiveSource({ ...mixed, activeSources: [] }).kind).toBe("none");
 });

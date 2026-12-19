@@ -2,7 +2,10 @@ export type MockPreset = "preset5" | "preset12";
 
 export const MOCK_STATE_EVENT = "mock://state";
 
-export type MockScriptId = "s01" | "s02" | "s03" | "showcase";
+export const MULTI_SERVER_MOCK_SCRIPT_IDS = ["m01", "m02", "m03", "m04", "m05", "m06", "m07", "m08"] as const;
+
+export type MockScriptId = "s01" | "s02" | "s03" | "showcase"
+  | (typeof MULTI_SERVER_MOCK_SCRIPT_IDS)[number];
 
 export const MOCK_PRESETS: readonly MockPreset[] = ["preset5", "preset12"];
 
@@ -11,6 +14,7 @@ export const MOCK_SCRIPT_IDS: readonly MockScriptId[] = [
   "s02",
   "s03",
   "showcase",
+  ...MULTI_SERVER_MOCK_SCRIPT_IDS,
 ];
 
 export interface MockScriptInfo {

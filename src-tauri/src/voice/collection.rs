@@ -5,12 +5,13 @@ use serde::Serialize;
 
 use crate::domain::{
     ActivityKind, ChannelMember, ConnectionKey, ConnectionSource, DataSourceMode, DecimalId,
-    DecimalU64, MicEvidence, SourceStatus, SyncState, Ts3Status, VoiceCollectionDeltaEvent,
-    VoiceCollectionDeltaKind, VoiceCollectionEvent, VoiceCollectionGroup,
-    VoiceCollectionGroupSnapshot, VoiceCollectionLayout, VoiceCollectionRemovalBarrier,
-    VoiceCollectionSnapshot, VoiceCollectionVersion, VoiceConnectionStatus,
-    VoiceConnectionsSnapshot, VoiceDeltaKind, VoiceGroupCursor, VoiceGroupRecoveryRequest,
-    VoiceGroupRecoveryResponse, VoiceSnapshot, RECONNECTING_PLACEHOLDER_TTL_MS,
+    DecimalU64, MicEvidence, MultiServerLayout, SourceStatus, SyncState, Ts3Status,
+    VoiceCollectionDeltaEvent, VoiceCollectionDeltaKind, VoiceCollectionEvent,
+    VoiceCollectionGroup, VoiceCollectionGroupSnapshot, VoiceCollectionLayout,
+    VoiceCollectionRemovalBarrier, VoiceCollectionSnapshot, VoiceCollectionVersion,
+    VoiceConnectionStatus, VoiceConnectionsSnapshot, VoiceDeltaKind, VoiceGroupCursor,
+    VoiceGroupRecoveryRequest, VoiceGroupRecoveryResponse, VoiceSnapshot,
+    RECONNECTING_PLACEHOLDER_TTL_MS,
 };
 
 use crate::sources::{
@@ -267,6 +268,8 @@ pub(super) struct Connections {
     recovery_floor: DecimalU64,
     published_connections: VoiceConnectionsSnapshot,
     managed: Option<ManagedProjection>,
+    staged_mock: Option<(MultiServerLayout, Vec<Connection>)>,
+    mock_layout: Option<MultiServerLayout>,
     ts3_keys: BTreeMap<u64, (ConnectionKey, Option<u64>)>,
     ts3_batch_syncing: bool,
     legacy_keys: BTreeMap<ConnectionSource, (Option<DecimalId>, ConnectionKey)>,
@@ -288,6 +291,8 @@ impl Default for Connections {
             recovery_floor: DecimalU64(0),
             published_connections: VoiceConnectionsSnapshot::default(),
             managed: None,
+            staged_mock: None,
+            mock_layout: None,
             ts3_keys: BTreeMap::new(),
             ts3_batch_syncing: false,
             legacy_keys: BTreeMap::new(),
@@ -562,20 +567,35 @@ impl VoiceStateStore {
             return Err(StoreError::InvalidProjection);
         }
         let mut state = self.lock()?;
-        let policy = state
-            .connections
-            .managed
-            .get_or_insert_with(|| ManagedProjection {
-                layout: VoiceCollectionLayout::default(),
-                preferred,
-                clock: Arc::clone(clock),
-                mode: status.mode,
-                mock_enabled: false,
-                arbiter: CollectionArbiter::default(),
-                last_evaluated_ms: now,
-            });
+        let book = &mut state.connections;
+        let staged_mock = status
+            .mock_enabled
+            .then(|| book.staged_mock.take())
+            .flatten();
+        let mock_replaced = staged_mock.is_some();
+        if let Some((layout, entries)) = staged_mock {
+            book.entries
+                .retain(|key, _| key.source != ConnectionSource::Mock);
+            book.legacy_keys.remove(&ConnectionSource::Mock);
+            book.mock_layout = Some(layout);
+            for entry in entries {
+                book.entries.insert(entry.group.key.clone(), entry);
+            }
+        } else if !status.mock_enabled {
+            book.mock_layout = None;
+        }
+        let policy = book.managed.get_or_insert_with(|| ManagedProjection {
+            layout: VoiceCollectionLayout::default(),
+            preferred,
+            clock: Arc::clone(clock),
+            mode: status.mode,
+            mock_enabled: false,
+            arbiter: CollectionArbiter::default(),
+            last_evaluated_ms: now,
+        });
         let mock_stopped = policy.mock_enabled && !status.mock_enabled;
-        let explicit = policy.mode != status.mode
+        let explicit = mock_replaced
+            || policy.mode != status.mode
             || policy.mock_enabled != status.mock_enabled
             || policy.layout.multi_server != layout.multi_server;
         policy.mode = status.mode;
@@ -601,6 +621,45 @@ impl VoiceStateStore {
         self.commit_source_status(&mut state, status);
         self.publish_connection_status(&mut state);
         Ok(state.source_status.clone())
+    }
+
+    /// Reserve fresh Mock lifetimes for the next coordinator reconciliation.
+    /// Until that reconciliation, readers continue to see the previous view.
+    pub(crate) fn stage_mock_connections(
+        &self,
+        layout: MultiServerLayout,
+        inputs: Vec<ConnectionSnapshotInput>,
+    ) -> Result<Vec<VoiceCollectionGroup>, StoreError> {
+        let mut state = self.lock()?;
+        let book = &mut state.connections;
+        if !book
+            .managed
+            .as_ref()
+            .is_some_and(|policy| policy.layout.multi_server.enabled)
+        {
+            return Err(StoreError::InvalidProjection);
+        }
+        let mut id = book.next_connection_id;
+        let mut session = book.last_session;
+        let mut entries = Vec::with_capacity(inputs.len());
+        for mut input in inputs {
+            let key = ConnectionKey {
+                source: ConnectionSource::Mock,
+                connection_id: id,
+            };
+            id = increment(id)?;
+            session = increment(session)?;
+            for member in &mut input.members {
+                rekey_legacy_member(&mut member.id, DecimalId(1), &key);
+            }
+            validate_members(&input.members)?;
+            entries.push(Connection::from_input(key, session, DecimalU64(1), input));
+        }
+        let groups = entries.iter().map(|entry| entry.group.clone()).collect();
+        book.next_connection_id = id;
+        book.last_session = session;
+        book.staged_mock = Some((layout, entries));
+        Ok(groups)
     }
 
     // Compatibility input from the current-connection-only runtimes. The
@@ -777,6 +836,8 @@ impl VoiceStateStore {
             .filter(|key| key.source == ConnectionSource::Mock)
             .cloned()
             .collect();
+        state.connections.mock_layout = None;
+        state.connections.staged_mock = None;
         self.remove_connections(&mut state, &keys)?;
         state
             .connections
@@ -861,6 +922,13 @@ impl VoiceStateStore {
             })
             .collect();
         let mut layout = policy.layout.clone();
+        if let Some(mock_layout) = book
+            .mock_layout
+            .as_ref()
+            .filter(|_| policy.mock_enabled && layout.multi_server.enabled)
+        {
+            layout.multi_server.clone_from(mock_layout);
+        }
         layout.height_priority_keys.clear();
         layout.overflow_server_count = 0;
         let projection = policy.arbiter.select(
@@ -970,13 +1038,19 @@ impl VoiceStateStore {
         source: ConnectionSource,
         input: ConnectionSnapshotInput,
     ) -> Result<VoiceCollectionGroup, StoreError> {
-        validate_members(&input.members)?;
+        let mut input = input;
         let mut state = self.lock()?;
         let book = &mut state.connections;
         let key = ConnectionKey {
             source,
             connection_id: book.next_connection_id,
         };
+        if source == ConnectionSource::Mock {
+            for member in &mut input.members {
+                rekey_legacy_member(&mut member.id, DecimalId(1), &key);
+            }
+        }
+        validate_members(&input.members)?;
         let next_id = increment(book.next_connection_id)?;
         let session = increment(book.last_session)?;
         let entry = Connection::from_input(key.clone(), session, DecimalU64(1), input);

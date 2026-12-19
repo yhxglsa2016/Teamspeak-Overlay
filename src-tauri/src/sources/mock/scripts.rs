@@ -44,6 +44,22 @@ pub enum MockScriptId {
     S03ThresholdCrossing,
     #[serde(rename = "showcase")]
     Showcase,
+    #[serde(rename = "m01")]
+    M01,
+    #[serde(rename = "m02")]
+    M02,
+    #[serde(rename = "m03")]
+    M03,
+    #[serde(rename = "m04")]
+    M04,
+    #[serde(rename = "m05")]
+    M05,
+    #[serde(rename = "m06")]
+    M06,
+    #[serde(rename = "m07")]
+    M07,
+    #[serde(rename = "m08")]
+    M08,
 }
 
 impl MockScriptId {
@@ -54,12 +70,35 @@ impl MockScriptId {
         Self::Showcase,
     ];
 
+    pub const MULTI: [Self; 8] = [
+        Self::M01,
+        Self::M02,
+        Self::M03,
+        Self::M04,
+        Self::M05,
+        Self::M06,
+        Self::M07,
+        Self::M08,
+    ];
+
+    pub fn is_multi(self) -> bool {
+        Self::MULTI.contains(&self)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::S01RapidInterrupt => "s01",
             Self::S02FullTalkingPriority => "s02",
             Self::S03ThresholdCrossing => "s03",
             Self::Showcase => "showcase",
+            Self::M01 => "m01",
+            Self::M02 => "m02",
+            Self::M03 => "m03",
+            Self::M04 => "m04",
+            Self::M05 => "m05",
+            Self::M06 => "m06",
+            Self::M07 => "m07",
+            Self::M08 => "m08",
         }
     }
 
@@ -69,6 +108,14 @@ impl MockScriptId {
             Self::S02FullTalkingPriority => "S02 · 满席发言与优先发言者插话",
             Self::S03ThresholdCrossing => "S03 · 人数跨越 N 阈值",
             Self::Showcase => "综合演示剧本",
+            Self::M01 => "M01 · TS6 与 TS3 三服同屏",
+            Self::M02 => "M02 · 多组满席并发发言",
+            Self::M03 => "M03 · 跨服同成员编号",
+            Self::M04 => "M04 · 断线占位与恢复",
+            Self::M05 => "M05 · 五服各十人高度降级",
+            Self::M06 => "M06 · 多服动态条风暴",
+            Self::M07 => "M07 · 四服竞争与保持期切换",
+            Self::M08 => "M08 · 同名服务器稳定短编号",
         }
     }
 
@@ -81,6 +128,14 @@ impl MockScriptId {
             Self::S03ThresholdCrossing => {
                 "频道人数在 N 与 N+1 之间反复进出，触发真实进出频道动态事件。"
             }
+            Self::M01 => "预览两个 TS6 模拟服务器与一个 TS3 模拟服务器。",
+            Self::M02 => "三组同时发言，观察各组席位独立变化。",
+            Self::M03 => "两服复用成员编号，依次切换各服的发言状态。",
+            Self::M04 => "第二组断线，保留 2 秒重连占位后恢复。",
+            Self::M05 => "五组各十人，验证全局人数上限与工作区高度降级。",
+            Self::M06 => "三组在 500 毫秒内连续产生进出事件。",
+            Self::M07 => "四服竞争三个槽位，新发言连接在 10 秒保持期结束时入选。",
+            Self::M08 => "三个同名服务器，首服退出并重新入场，观察短编号稳定性。",
             Self::Showcase => {
                 "覆盖 12 人频道、普通发言、耳语、进出频道、闭麦、闭耳、硬件禁用、Away、录音与优先发言者。"
             }
@@ -138,7 +193,7 @@ pub fn preset_members(preset: MockPreset) -> Vec<ChannelMember> {
     build_members(preset.member_count())
 }
 
-fn build_members(count: usize) -> Vec<ChannelMember> {
+pub(super) fn build_members(count: usize) -> Vec<ChannelMember> {
     (0..count.min(ROSTER.len()))
         .map(|index| ChannelMember {
             id: member_id_at(index),
@@ -162,11 +217,15 @@ fn build_members(count: usize) -> Vec<ChannelMember> {
 pub fn script_infos() -> Vec<MockScriptInfo> {
     MockScriptId::ALL
         .into_iter()
+        .chain(MockScriptId::MULTI)
         .map(|id| MockScriptInfo {
             id,
             name: id.name().to_string(),
             description: id.description().to_string(),
-            step_count: script_definition(id).steps.len(),
+            step_count: super::multi::definition(id).map_or_else(
+                || script_definition(id).steps.len(),
+                |scene| scene.steps.len(),
+            ),
         })
         .collect()
 }
@@ -209,6 +268,12 @@ pub fn script_definition_for(
         MockScriptId::S02FullTalkingPriority => s02_full_talking_priority(),
         MockScriptId::S03ThresholdCrossing => s03_threshold_crossing(max_visible_users),
         MockScriptId::Showcase => showcase(),
+        _ => MockScriptDefinition {
+            id: script_id,
+            initial_preset: None,
+            initial_member_count: 0,
+            steps: Vec::new(),
+        },
     }
 }
 

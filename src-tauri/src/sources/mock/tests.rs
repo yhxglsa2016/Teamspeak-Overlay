@@ -444,7 +444,10 @@ fn start_preset_and_load_preset_actions_reset_sessions_and_status() {
             .iter()
             .map(|script| script.id)
             .collect::<Vec<_>>(),
-        MockScriptId::ALL.to_vec()
+        MockScriptId::ALL
+            .into_iter()
+            .chain(MockScriptId::MULTI)
+            .collect::<Vec<_>>()
     );
 
     let state5 = engine.start_preset(MockPreset::Preset5).unwrap();
@@ -1015,7 +1018,7 @@ fn random_simulation_is_seed_deterministic_emits_events_and_cancels_cleanly() {
 
 #[test]
 fn wire_contract_uses_camel_case_tags_and_ids() {
-    for script in MockScriptId::ALL {
+    for script in MockScriptId::ALL.into_iter().chain(MockScriptId::MULTI) {
         let wire = serde_json::to_value(script).unwrap();
         assert_eq!(wire, json!(script.as_str()));
         assert_eq!(
