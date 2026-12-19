@@ -468,7 +468,7 @@ export interface ChannelActivityEvent {
   - Tauri v2 Capabilities 与自定义 Command 均显式按窗口鉴权（校验 `window.label()`）：`overlay-voice` 仅允许只读拉取状态、保存自身拖拽坐标与触发自身锁定；配置修改/配对/托盘控制仅限 `main` 窗口调用。
   - 配置 IPC 中，`main` 可调用 `get_config`、`update_config({ config })` 读取及完整替换配置，或调用 `patch_config({ patch })` 仅提交字段级补丁并获取合并后的最新完整配置（`patch_config` 同样仅限 `main`）。两窗口均可调用 `save_voice_overlay_position({ position: { x, y, monitorId } })`，此命令只保存语音窗逻辑坐标与显示器标识。完整配置、补丁与位置对象均拒绝未知字段，补丁额外拒绝 `locked`、密钥与运行态坐标/显隐字段。
   - 仅 `main` 可调用 `get_system_status`、`set_system_setting({ change: { setting, value } })` 与 `set_hotkey_recording({ session, active })`。系统设置通过专用命令逐字段提交，提交后通过 `system://status` 定向刷新设置页。通用全量更新须保留当前 `system`，通用补丁拒绝 `system`。开机自启以配置为准，在应用启动时同步当前用户的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `TeamSpeakOverlay` 值。启动项使用双引号包住当前可执行文件绝对路径，附固定的 `--autostart` 参数。自启或快捷键变更在系统操作成功后原子写盘，系统操作失败保留原配置；写盘失败恢复原启动项或快捷键。启动同步失败在设置页显示中文错误。
-  - 仅 `main` 可调用 `open_logs_directory` 与 `get_diagnostics_info`。日志固定输出至 `%APPDATA%\TeamSpeakOverlay\logs\teamspeak-overlay.log`，基于 `tracing` + `tracing-appender` 非阻塞写入并实现精确字节轮转：单文件上限 `5 MiB`（`5,242,880` 字节），最多保留 `5` 个文件（当前文件与 `.1`～`.4` 历史文件，超出自动删除最旧文件），应用退出前冲刷剩余日志。所有日志级别（含 `DEBUG` / `TRACE`）写入磁盘前逐行强制脱敏 `apiKey`、`token`、`tokenDpapi`、`clientProof`、`serverProof`、`authorization`、`secret` 等凭据与认证证明，且 `INFO` 及以上不写入完整昵称、服务器地址或唯一 UID（默认仅使用长度摘要 helper）；命令边界错误统一经 `src-tauri/src/errors.rs` 转换为脱敏后的可读简体中文提示。
+  - 仅 `main` 可调用 `open_logs_directory` 与 `get_diagnostics_info`。日志固定输出至 `%APPDATA%\TeamSpeakOverlay\logs\teamspeak-overlay.log`，基于 `tracing` + `tracing-appender` 有界非阻塞写入并实现精确字节轮转：单文件上限 `5 MiB`（`5,242,880` 字节），最多保留 `5` 个文件（当前文件与 `.1`～`.4` 历史文件，超出自动删除最旧文件），普通日志行若写入后将超过上限则先整体轮转再写入新文件，仅单行本身超限时按合法 UTF-8 字符边界（`is_char_boundary`）安全拆分；轮转失败进入有界退避恢复态，保留已推进步骤不重复淘汰历史文件、重新打开当前文件并按实际文件长度校准字节数并记录丢弃字节与轮转错误计数，故障解除后恢复写入与轮转；非阻塞队列采用有损饱和策略（`lossy(true)`），极端积压时丢弃新日志并计数而不阻塞业务线程；应用退出前冲刷剩余日志，主线程调度失败时仍执行保存配置与日志冲刷等非 UI 收尾后退出。所有日志级别（含 `DEBUG` / `TRACE`）在 `tracing` 字段访问阶段即按字段名整体遮蔽 `apiKey`、`token`、`tokenDpapi`、`clientProof`、`serverProof`、`authorization`、`secret`、`cookie` 等凭据、个人标识与无法确认安全性的原始载荷字段，其余字段与消息文本经文本过滤并在写入磁盘前逐行二次脱敏（覆盖未加引号多词值、跨行字段与多次转义嵌套 JSON），且 `INFO` 及以上不写入完整昵称、服务器地址或唯一 UID（默认仅使用长度摘要 helper）；命令边界错误统一经 `src-tauri/src/errors.rs` 转换为脱敏后的可读简体中文提示；打开日志目录失败提示“无法在资源管理器中打开日志目录”，插件目录失败提示“无法在资源管理器中打开插件目录”。
 
 > M1-T4 起由 `OverlayManager` 与 `OverlayRegistry` 统一管理窗口生命周期：仅创建 `main` 与 `overlay-voice`（`overlay-lyrics` 仅作预留登记，不创建窗口）。语音悬浮窗隐藏创建并默认锁定，前端确认文档透明后调用 `overlay_ready`；锁定且无有效数据时自动隐藏，解锁编辑态显示 4 条静态占位成员并支持无激活拖拽与快捷锁定。其余模块按里程碑接入。
 >
@@ -504,9 +504,9 @@ export interface ChannelActivityEvent {
 | **发言延迟** | 从后端收到协议事件至悬浮窗**首次视觉变化**，P95 `< 50 ms`（不以 120~180ms 动画结束计） |
 | **稳定性** | 连续运行 8 小时无持续内存/句柄泄漏；100+ 人大频道快照不崩溃 |
 
-Release 验收通过 `scripts/perf/measure-release.ps1` 采样。CPU 以各进程累计 CPU 时间增量除以有效墙钟采样时长和逻辑处理器数，空闲与 20 人交替场景使用主进程及其关联 WebView2 树合计值。内存分别记录工作集和私有字节，句柄按进程组合计。进程更替或读取缺口须带入结论。长稳报告提供每小时斜率与各时段中位数，验收时结合全程原始序列复核。运行方式及实测记录见 [M4 性能验收](verification/M4-performance.md)。
+Release 验收通过 `scripts/perf/measure-release.ps1` 采样。CPU 以各进程累计 CPU 时间增量除以有效墙钟采样时长和逻辑处理器数，空闲与 20 人交替场景使用主进程及其关联 WebView2 树合计值。内存分别记录工作集和私有字节，句柄按进程组合计。进程更替或读取缺口须带入结论；汇总按计划采样间隔检查覆盖率与最大相邻时间戳缺口，缺口超限、覆盖不足或 WebView2 缺失时明确标记 `incomplete`，不给出误导性通过结论。合成压测在 `ts3_bridge.ini` 出现后于有界 `5` 秒内轮询确认目标 `PID` 真正持有 Bridge 监听端口后再启动负载。长稳报告提供每小时斜率与各时段中位数，验收时结合全程原始序列复核。运行方式及实测记录见 [M4 性能验收](verification/M4-performance.md)。
 
-显式设置 `TS_OVERLAY_PERF_FILE` 为尚不存在的绝对路径时，TS3 才记录性能样本。计时从包含完整帧末尾的 TCP 读取开始，覆盖解码、增量更新、仲裁与 Store 发布。分片快照另以完整发送至 Bridge 心跳回包的往返测量覆盖所有分片。发言首帧仅采集由静音开始、进入可见席位并完成 React 提交的事件，于首次 `requestAnimationFrame` 后的任务回报。突发中合并、未提交或不可见事件单独计数。P50、P95、P99 使用最近秩，自动结果仍需用实机画面复核。CSV 仅包含时间、当前测试连接的帧序号、固定事件类别和成员计数。采样回报命令仅授予 `overlay-voice`，禁止写入凭据与成员标识。默认运行时不创建采样文件、采样数据或帧回调。
+显式设置 `TS_OVERLAY_PERF_FILE` 为尚不存在的绝对路径时，TS3 才记录性能样本。计时从包含完整帧末尾的 TCP 读取开始，覆盖解码、增量更新、仲裁与 Store 发布。分片快照另以完整发送至 Bridge 心跳回包的往返测量覆盖所有分片。发言首帧仅采集由静音开始、进入可见席位并完成 React 提交的事件，于首次 `requestAnimationFrame` 后的任务回报。突发中合并、未提交或不可见事件单独计数。P50、P95、P99 使用最近秩，自动结果仍需用实机画面复核。CSV 仅包含时间、当前测试连接的帧序号、固定事件类别和成员计数。采样回报命令仅授予 `overlay-voice`，禁止写入凭据与成员标识。默认运行时不创建采样文件、采样数据或帧回调。120 人合成压测保留正式统计窗口内全部突发轮次（不再截断前 `1,000` 轮），汇总输出标注总轮次、预热轮次、正式轮次与是否存在截断计数。
 
 ---
 
@@ -607,3 +607,4 @@ Release 验收通过 `scripts/perf/measure-release.ps1` 采样。CPU 以各进�
 | 2026-12-19 | M4-T2 同步。§6.1～§6.2 补充结构化分级轮转日志（5 MiB×5）、全级别写入前脱敏、退出冲刷、公共错误中文转换及仅 `main` 可用的 `open_logs_directory` / `get_diagnostics_info` 与设置页诊断卡片。 |
 | 2026-12-19 | M4-T3 同步。§3.4.4 与 §7 明确正式插件的 NSIS 资源位置、简体中文当前用户安装、WebView2 联网引导、版本及自动化发布流程。 |
 | 2026-12-19 | M4-T4 同步。§8 补充 Release 资源采样口径、TS3 可选首帧测量契约与数据边界。 |
+| 2026-12-19 | G4 终审修复批次 1 同步。§6.1 补充字段级日志脱敏与文本二道防线、UTF-8 整行轮转与失败退避恢复、有损队列丢弃计数、退出调度失败兜底及目录打开精确错误文案；§8 补充采样覆盖率/最大缺口 `incomplete` 判定、`ts3_bridge.ini` 监听就绪有界等待与 120 人突发全量轮次/预热/截断统计口径。 |

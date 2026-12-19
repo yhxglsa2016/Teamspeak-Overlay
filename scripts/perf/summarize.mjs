@@ -15,7 +15,7 @@ export function percentiles(values) {
   return { count: sorted.length, p50: at(0.50), p95: at(0.95), p99: at(0.99) };
 }
 
-export function trend(times, values, screeningRate) {
+export function trend(times, values, screeningRate, sampling = null) {
   if (times.length !== values.length || !times.length) throw new Error("Invalid trend inputs");
   const hours = times.map((time) => (time - times[0]) / 3600);
   const durationHours = hours.at(-1);
@@ -29,12 +29,22 @@ export function trend(times, values, screeningRate) {
     hours.forEach((hour, i) => buckets[Math.min(3, Math.floor(4 * hour / durationHours))].push(values[i]));
   }
   const quarterMedians = buckets.map((values) => percentiles(values).p50);
-  const sufficient = durationHours >= 8 && buckets.every((values) => values.length >= 3);
+  const gaps = times.slice(1).map((time, index) => time - times[index]);
+  const maxGapSeconds = gaps.length ? Math.max(...gaps) : 0;
+  const sortedGaps = [...gaps].filter((gap) => gap > 0).sort((a, b) => a - b);
+  const medianGapSeconds = sortedGaps.length ? sortedGaps[Math.floor((sortedGaps.length - 1) / 2)] : 0;
+  const gapsComplete = !gaps.length ||
+    (medianGapSeconds > 0 && maxGapSeconds <= medianGapSeconds * 1.5 + 0.25);
+  const samplingComplete = sampling ? sampling.complete : gapsComplete;
+  const sufficient = durationHours >= 8 && buckets.every((values) => values.length >= 3) &&
+    gapsComplete && samplingComplete;
   const grows = quarterMedians.slice(1).every((value, i) => value > quarterMedians[i]);
   return {
     start: values[0], end: values.at(-1), peak: Math.max(...values),
     mean: yMean, slopePerHour, quarterMedians, screeningRate,
-    result: sufficient ? (grows && slopePerHour >= screeningRate ? "review-growth" : "no-sustained-growth-flag") :
+    maxGapSeconds,
+    result: !gapsComplete || !samplingComplete ? "incomplete" :
+      sufficient ? (grows && slopePerHour >= screeningRate ? "review-growth" : "no-sustained-growth-flag") :
       "insufficient-duration",
   };
 }
@@ -51,7 +61,46 @@ function readCsv(text) {
   });
 }
 
-function summarizeProcess(run, rows) {
+export function summarizeSampling(run, times) {
+  const intervalSeconds = Number(run.intervalSeconds);
+  const durationSeconds = Number(run.durationSeconds);
+  if (!Number.isFinite(intervalSeconds) || intervalSeconds <= 0) {
+    throw new Error("Invalid run sampling interval");
+  }
+  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+    throw new Error("Invalid run duration");
+  }
+  if (times.length < 2) throw new Error("Expected at least two process readings");
+  for (let i = 1; i < times.length; i++) {
+    if (!Number.isFinite(times[i]) || times[i] < times[i - 1]) {
+      throw new Error("Invalid sampling timestamps");
+    }
+  }
+  const maxGapSeconds = times.slice(1).reduce(
+    (max, time, index) => Math.max(max, time - times[index]), 0,
+  );
+  const sampledSpanSeconds = times.at(-1) - times[0];
+  const coverageRatio = Math.max(0, Math.min(1, sampledSpanSeconds / durationSeconds));
+  const gapLimitSeconds = intervalSeconds * 1.5;
+  const expectedReadings = Math.floor(durationSeconds / intervalSeconds) + 1;
+  const missingReadings = Math.max(0, expectedReadings - times.length);
+  const complete = coverageRatio >= 0.98 && maxGapSeconds <= gapLimitSeconds + 0.25 &&
+    missingReadings <= 1;
+  return {
+    intervalSeconds,
+    durationSeconds,
+    expectedReadings,
+    readings: times.length,
+    missingReadings,
+    sampledSpanSeconds,
+    coverageRatio,
+    maxGapSeconds,
+    gapLimitSeconds,
+    complete,
+  };
+}
+
+export function summarizeProcess(run, rows) {
   if (rows.length < 2) throw new Error("Expected at least two process readings");
   const sum = (name) => rows.reduce((total, row) => total + Number(row[name]), 0);
   const elapsed = sum("interval_s");
@@ -61,32 +110,74 @@ function summarizeProcess(run, rows) {
   const limit = { Idle: 1, Active20: 2, Large120: null }[run.scenario];
   const unreadable = sum("webview_unreadable");
   const lost = sum("webview_lost");
-  const incomplete = unreadable > 0 || lost > 0 || rows.some((row) => Number(row.webview_count) === 0);
   const times = rows.map((row) => Number(row.elapsed_s));
+  const sampling = summarizeSampling(run, times);
+  const webviewIncomplete = unreadable > 0 || lost > 0 ||
+    rows.some((row) => Number(row.webview_count) === 0);
+  const incomplete = webviewIncomplete || !sampling.complete;
   const resources = (prefix) => ({
-    workingMiB: trend(times, rows.map((row) => Number(row[prefix + "_working_bytes"]) / MiB), 5),
-    privateMiB: trend(times, rows.map((row) => Number(row[prefix + "_private_bytes"]) / MiB), 5),
-    handles: trend(times, rows.map((row) => Number(row[prefix + "_handles"])), 10),
+    workingMiB: trend(times, rows.map((row) => Number(row[prefix + "_working_bytes"]) / MiB), 5, sampling),
+    privateMiB: trend(times, rows.map((row) => Number(row[prefix + "_private_bytes"]) / MiB), 5, sampling),
+    handles: trend(times, rows.map((row) => Number(row[prefix + "_handles"])), 10, sampling),
   });
+  const cpuResult = incomplete ? "incomplete" :
+    limit === null ? "no-limit" :
+      app + webview >= limit ? "over-limit" :
+        run.instrumented || (run.scenario === "Idle" && elapsed < 299.5) ? "short-or-instrumented" : "within-limit";
   return {
     readings: rows.length,
     sampledSeconds: elapsed,
+    incomplete,
+    sampling,
     cpuPercent: {
       app, webview, total: app + webview, limit,
-      result: limit === null ? "no-limit" : incomplete ? "incomplete" :
-        app + webview >= limit ? "over-limit" :
-          run.instrumented || (run.scenario === "Idle" && elapsed < 299.5) ? "short-or-instrumented" : "within-limit",
+      result: cpuResult,
     },
     webviewProcesses: {
       min: Math.min(...rows.map((row) => Number(row.webview_count))),
       max: Math.max(...rows.map((row) => Number(row.webview_count))),
       started: sum("webview_started"), lost, unreadable,
-      incomplete,
+      incomplete: webviewIncomplete,
     },
     app: resources("app"),
     webview: resources("webview"),
     peakCombinedWorkingMiB: Math.max(...rows.map((row) =>
       (Number(row.app_working_bytes) + Number(row.webview_working_bytes)) / MiB)),
+  };
+}
+
+export function summarizeWorkload(workload, timingWindow = null) {
+  if (!workload) return null;
+  const snapshots = Array.isArray(workload.snapshots) ? workload.snapshots : [];
+  const bursts = Array.isArray(workload.bursts) ? workload.bursts : [];
+  const declaredTotal = Number(workload.burstRounds);
+  const totalRounds = Number.isFinite(declaredTotal) && declaredTotal >= bursts.length ?
+    declaredTotal : bursts.length;
+  const truncated = Boolean(workload.burstsTruncated) || totalRounds > bursts.length;
+  let formalBursts = bursts;
+  let warmupRounds = 0;
+  const hasTimestamps = bursts.length > 0 &&
+    bursts.every((row) => Number.isFinite(row.atMs));
+  if (timingWindow && hasTimestamps) {
+    const startMs = Number(timingWindow.start) / 1000;
+    const endMs = Number.isFinite(timingWindow.end) ? Number(timingWindow.end) / 1000 : Infinity;
+    formalBursts = bursts.filter((row) => row.atMs >= startMs && row.atMs <= endMs);
+    warmupRounds = bursts.filter((row) => row.atMs < startMs).length;
+  }
+  const formalRounds = formalBursts.length;
+  const burstRounds = {
+    totalRounds,
+    warmupRounds,
+    formalRounds,
+    truncated,
+    complete: !truncated && formalRounds > 0,
+  };
+  return {
+    ...workload,
+    snapshotRoundTripMs: percentiles(snapshots.map((row) => row.roundTripMs)),
+    burstRoundTripMs: percentiles(formalBursts.map((row) => row.roundTripMs)),
+    allBurstRoundTripMs: percentiles(bursts.map((row) => row.roundTripMs)),
+    burstRounds,
   };
 }
 
@@ -149,14 +240,24 @@ async function summarize(directory) {
         workload.snapshots.some((row, i) => row.seq !== pipeline.snapshots[i].seq))) {
     throw new Error("Bridge workload and Store publication counts disagree");
   }
-  if (workload) {
-    workload.snapshotRoundTripMs = percentiles(workload.snapshots.map((row) => row.roundTripMs));
-    workload.burstRoundTripMs = percentiles(workload.bursts.map((row) => row.roundTripMs));
+  let timingWindow = pipeline?.timingWindowUs ?? null;
+  if (!timingWindow && workload && Number.isFinite(workload.readyAtMs) &&
+      Number.isFinite(Number(run.warmupSeconds))) {
+    const startMs = workload.readyAtMs + Number(run.warmupSeconds) * 1000;
+    const durationMs = Number(run.durationSeconds) * 1000;
+    timingWindow = {
+      start: startMs * 1000,
+      end: Number.isFinite(durationMs) ? (startMs + durationMs) * 1000 : Infinity,
+    };
   }
+  const summarizedWorkload = summarizeWorkload(workload, timingWindow);
   if (pipeline?.frameMs.count === 0 && run.scenario === "Active20") {
     throw new Error("No committed start-of-talk frame was sampled");
   }
-  await writeFile(join(directory, "summary.json"), JSON.stringify({ run, process, workload, pipeline }, null, 2) + "\n");
+  await writeFile(
+    join(directory, "summary.json"),
+    JSON.stringify({ run, process, workload: summarizedWorkload, pipeline }, null, 2) + "\n",
+  );
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

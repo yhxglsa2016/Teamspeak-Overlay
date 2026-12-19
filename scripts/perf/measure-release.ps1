@@ -96,8 +96,17 @@ function Start-BridgeLoad($App) {
     $match = [regex]::Match([IO.File]::ReadAllText($ini), '\A\[bridge\]\r?\nport=(\d+)\r?\ntokenDpapi=([A-Za-z0-9+/=]+)\r?\n\z')
     if (!$match.Success) { throw 'Invalid isolated Bridge INI.' }
     $port = [int]$match.Groups[1].Value
-    $listener = Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $port -State Listen -ErrorAction SilentlyContinue
-    if (!$listener -or $listener.OwningProcess -ne $App.Id) { throw 'The isolated app does not own its Bridge port.' }
+    $listener = $null
+    $listenerDeadline = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ($App.HasExited) { throw 'Release app exited during startup.' }
+        $listener = Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
+            Where-Object { $_.OwningProcess -eq $App.Id } |
+            Select-Object -First 1
+        if ($listener) { break }
+        Start-Sleep -Milliseconds 100
+    } while ($listenerDeadline.Elapsed.TotalSeconds -lt 5)
+    if (!$listener) { throw 'The isolated app does not own its Bridge port.' }
     Add-Type -AssemblyName System.Security
     $key = [Security.Cryptography.ProtectedData]::Unprotect(
         [Convert]::FromBase64String($match.Groups[2].Value), $null,

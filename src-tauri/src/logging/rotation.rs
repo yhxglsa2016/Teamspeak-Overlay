@@ -9,22 +9,52 @@ use std::{
 
 use super::redact::sanitize_log_line;
 
+const RECOVERY_RETRY_MAX_BYTES: u64 = 64 * 1024;
+const MIN_PENDING_LIMIT_BYTES: u64 = 64 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RotationPolicy {
     pub max_file_bytes: u64,
     pub max_files: usize,
 }
 
+/// 轮转与恢复过程的可观测计数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct WriterStats {
+    pub dropped_bytes: u64,
+    pub rotation_errors: u64,
+    pub rotation_pending: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RotationStep {
+    EvictOldest,
+    Shift(usize),
+    MoveActive,
+    CreateActive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecoveryState {
+    bytes_until_retry: u64,
+}
+
 struct WriterState {
     file: Option<File>,
     current_size: u64,
     pending: Vec<u8>,
+    pending_rotation: Option<RotationStep>,
+    recovery: Option<RecoveryState>,
+    dropped_bytes: u64,
+    rotation_errors: u64,
 }
 
 /// 线程安全、可克隆的轮转日志 Writer。
 ///
 /// 写入内容按行缓冲并在落盘前统一脱敏；任一文件严格不超过 `max_file_bytes`，
 /// 目录中最多保留 `max_files` 个文件（当前文件 + 编号 `1..max_files` 的历史文件）。
+/// 单行超过上限时按有效 UTF-8 字符边界拆分；轮转失败进入有界退避恢复态，
+/// 不重复淘汰历史日志，并在故障解除后继续正常写入与轮转。
 #[derive(Clone)]
 pub struct LogFileWriter {
     directory: PathBuf,
@@ -57,11 +87,17 @@ impl LogFileWriter {
                 file: Some(open_for_append(&active_path)?),
                 current_size: existing_size,
                 pending: Vec::new(),
+                pending_rotation: None,
+                recovery: None,
+                dropped_bytes: 0,
+                rotation_errors: 0,
             })),
         };
         if existing_size >= policy.max_file_bytes {
             let mut state = writer.lock()?;
-            writer.rotate_locked(&mut state)?;
+            if writer.rotate_locked(&mut state).is_err() {
+                writer.handle_rotation_failure_locked(&mut state);
+            }
         }
         Ok(writer)
     }
@@ -80,83 +116,242 @@ impl LogFileWriter {
         self.directory.join(format!("{}.{}", self.file_name, index))
     }
 
+    fn recovery_retry_span(&self) -> u64 {
+        (self.policy.max_file_bytes / 4).clamp(1, RECOVERY_RETRY_MAX_BYTES)
+    }
+
+    fn pending_limit(&self) -> usize {
+        usize::try_from(self.policy.max_file_bytes.max(MIN_PENDING_LIMIT_BYTES))
+            .unwrap_or(usize::MAX)
+    }
+
+    fn initial_rotation_step(&self) -> RotationStep {
+        RotationStep::EvictOldest
+    }
+
+    fn step_evict_oldest(&self) -> io::Result<Option<RotationStep>> {
+        if self.policy.max_files == 1 {
+            remove_if_exists(&self.active_path())?;
+            return Ok(Some(RotationStep::CreateActive));
+        }
+        remove_if_exists(&self.rotated_path(self.policy.max_files - 1))?;
+        let next = if self.policy.max_files == 2 {
+            RotationStep::MoveActive
+        } else {
+            RotationStep::Shift(self.policy.max_files - 1)
+        };
+        Ok(Some(next))
+    }
+
+    fn step_shift(&self, index: usize) -> io::Result<Option<RotationStep>> {
+        let source = self.rotated_path(index - 1);
+        if source.exists() {
+            let destination = self.rotated_path(index);
+            remove_if_exists(&destination)?;
+            fs::rename(&source, &destination)?;
+        }
+        let next = if index <= 2 {
+            RotationStep::MoveActive
+        } else {
+            RotationStep::Shift(index - 1)
+        };
+        Ok(Some(next))
+    }
+
+    fn step_move_active(&self) -> io::Result<Option<RotationStep>> {
+        let first = self.rotated_path(1);
+        remove_if_exists(&first)?;
+        let active = self.active_path();
+        if active.exists() {
+            fs::rename(&active, &first)?;
+        }
+        Ok(Some(RotationStep::CreateActive))
+    }
+
     fn rotate_locked(&self, state: &mut WriterState) -> io::Result<()> {
         if let Some(file) = state.file.as_mut() {
             file.flush()?;
         }
         state.file.take();
-        let active = self.active_path();
-        if self.policy.max_files == 1 {
-            remove_if_exists(&active)?;
-        } else {
-            let oldest = self.rotated_path(self.policy.max_files - 1);
-            remove_if_exists(&oldest)?;
-            for index in (2..self.policy.max_files).rev() {
-                let source = self.rotated_path(index - 1);
-                if source.exists() {
-                    let destination = self.rotated_path(index);
-                    remove_if_exists(&destination)?;
-                    fs::rename(&source, &destination)?;
+        let mut step = state
+            .pending_rotation
+            .unwrap_or_else(|| self.initial_rotation_step());
+        loop {
+            state.pending_rotation = Some(step);
+            let next = match step {
+                RotationStep::EvictOldest => self.step_evict_oldest()?,
+                RotationStep::Shift(index) => self.step_shift(index)?,
+                RotationStep::MoveActive => self.step_move_active()?,
+                RotationStep::CreateActive => {
+                    let file = open_for_truncate(&self.active_path())?;
+                    state.file = Some(file);
+                    None
+                }
+            };
+            match next {
+                Some(next) => step = next,
+                None => {
+                    state.pending_rotation = None;
+                    state.recovery = None;
+                    state.current_size = 0;
+                    return Ok(());
                 }
             }
-            if active.exists() {
-                let first = self.rotated_path(1);
-                remove_if_exists(&first)?;
-                fs::rename(&active, &first)?;
+        }
+    }
+
+    fn handle_rotation_failure_locked(&self, state: &mut WriterState) {
+        state.rotation_errors = state.rotation_errors.saturating_add(1);
+        let span = self.recovery_retry_span();
+        match open_for_append(&self.active_path()) {
+            Ok(file) => {
+                let size = file
+                    .metadata()
+                    .map_or(state.current_size, |meta| meta.len());
+                state.file = Some(file);
+                state.current_size = size;
+                if state.pending_rotation == Some(RotationStep::CreateActive) {
+                    // 新当前日志文件已打开并按实际长度校准，等价于完成最后一步。
+                    state.pending_rotation = None;
+                    state.recovery = None;
+                } else {
+                    state.recovery = Some(RecoveryState {
+                        bytes_until_retry: span,
+                    });
+                }
+            }
+            Err(_) => {
+                state.file = None;
+                state.current_size = 0;
+                state.recovery = Some(RecoveryState {
+                    bytes_until_retry: span,
+                });
             }
         }
-        let file = open_for_truncate(&active)?;
-        state.file = Some(file);
-        state.current_size = 0;
+    }
+
+    fn reopen_active_locked(&self, state: &mut WriterState) {
+        if state.file.is_some() {
+            return;
+        }
+        match open_for_append(&self.active_path()) {
+            Ok(file) => {
+                let size = file.metadata().map_or(0, |meta| meta.len());
+                state.file = Some(file);
+                state.current_size = size;
+            }
+            Err(_) => {
+                state.file = None;
+            }
+        }
+    }
+
+    fn write_unit_locked(&self, state: &mut WriterState, bytes: &[u8]) -> io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if let Some(recovery) = state.recovery.as_mut() {
+            let incoming = bytes.len() as u64;
+            let should_retry = if recovery.bytes_until_retry > incoming {
+                recovery.bytes_until_retry -= incoming;
+                false
+            } else {
+                recovery.bytes_until_retry = 0;
+                true
+            };
+            if should_retry && self.rotate_locked(state).is_err() {
+                self.handle_rotation_failure_locked(state);
+            }
+        }
+        if state.recovery.is_none() {
+            let incoming = bytes.len() as u64;
+            let max = self.policy.max_file_bytes;
+            let would_overflow =
+                state.current_size > 0 && state.current_size.saturating_add(incoming) > max;
+            if (would_overflow || state.current_size >= max) && self.rotate_locked(state).is_err() {
+                self.handle_rotation_failure_locked(state);
+            }
+        }
+        self.reopen_active_locked(state);
+        let Some(file) = state.file.as_mut() else {
+            state.dropped_bytes = state.dropped_bytes.saturating_add(bytes.len() as u64);
+            return Ok(());
+        };
+        if file.write_all(bytes).is_err() {
+            state.file = None;
+            state.dropped_bytes = state.dropped_bytes.saturating_add(bytes.len() as u64);
+            state.rotation_errors = state.rotation_errors.saturating_add(1);
+            state.recovery = Some(RecoveryState {
+                bytes_until_retry: self.recovery_retry_span(),
+            });
+            return Ok(());
+        }
+        state.current_size = state.current_size.saturating_add(bytes.len() as u64);
         Ok(())
     }
 
-    fn write_chunk_locked(&self, state: &mut WriterState, mut bytes: &[u8]) -> io::Result<()> {
-        while !bytes.is_empty() {
-            if state.current_size >= self.policy.max_file_bytes {
-                self.rotate_locked(state)?;
-            }
-            let remaining = self.policy.max_file_bytes - state.current_size;
-            let take = (bytes.len() as u64).min(remaining) as usize;
-            let file = state
-                .file
-                .as_mut()
-                .ok_or_else(|| io::Error::other("日志文件未打开"))?;
-            file.write_all(&bytes[..take])?;
-            state.current_size = state.current_size.saturating_add(take as u64);
-            bytes = &bytes[take..];
+    fn write_sanitized_frame_locked(&self, state: &mut WriterState, text: &str) {
+        let bytes = text.as_bytes();
+        if bytes.is_empty() {
+            return;
         }
-        Ok(())
+        if bytes.len() as u64 <= self.policy.max_file_bytes {
+            let _ = self.write_unit_locked(state, bytes);
+            return;
+        }
+        let limit = usize::try_from(self.policy.max_file_bytes).unwrap_or(usize::MAX);
+        for chunk in split_utf8_chunks(text, limit) {
+            let _ = self.write_unit_locked(state, chunk.as_bytes());
+        }
+    }
+
+    fn flush_pending_locked(&self, state: &mut WriterState) {
+        if state.pending.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut state.pending);
+        let text = String::from_utf8_lossy(&pending);
+        let sanitized = sanitize_log_line(&text);
+        self.write_sanitized_frame_locked(state, &sanitized);
     }
 
     fn append_locked(&self, state: &mut WriterState, bytes: &[u8]) -> io::Result<()> {
         state.pending.extend_from_slice(bytes);
-        let pending = std::mem::take(&mut state.pending);
-        let mut remaining: &[u8] = &pending;
-        while let Some(position) = remaining.iter().position(|byte| *byte == b'\n') {
-            let (line, rest) = remaining.split_at(position + 1);
+        let pending_limit = self.pending_limit();
+        let remaining = std::mem::take(&mut state.pending);
+        let mut consumed = 0;
+        while let Some(position) = remaining[consumed..].iter().position(|byte| *byte == b'\n') {
+            let line_end = consumed + position + 1;
+            let line = &remaining[consumed..line_end];
             let text = String::from_utf8_lossy(line);
             let sanitized = sanitize_log_line(&text);
-            self.write_chunk_locked(state, sanitized.as_bytes())?;
-            remaining = rest;
+            self.write_sanitized_frame_locked(state, &sanitized);
+            consumed = line_end;
         }
-        state.pending.extend_from_slice(remaining);
+        state.pending.extend_from_slice(&remaining[consumed..]);
+        if state.pending.len() > pending_limit {
+            self.flush_pending_locked(state);
+        }
         Ok(())
     }
 
     /// 刷新未完成行缓冲与底层文件句柄。
     pub fn flush_best_effort(&self) -> io::Result<()> {
         let mut state = self.lock()?;
-        if !state.pending.is_empty() {
-            let pending = std::mem::take(&mut state.pending);
-            let text = String::from_utf8_lossy(&pending);
-            let sanitized = sanitize_log_line(&text);
-            self.write_chunk_locked(&mut state, sanitized.as_bytes())?;
-        }
+        self.flush_pending_locked(&mut state);
         if let Some(file) = state.file.as_mut() {
             file.flush()?;
         }
         Ok(())
+    }
+
+    pub(crate) fn stats(&self) -> io::Result<WriterStats> {
+        let state = self.lock()?;
+        Ok(WriterStats {
+            dropped_bytes: state.dropped_bytes,
+            rotation_errors: state.rotation_errors,
+            rotation_pending: state.pending_rotation.is_some(),
+        })
     }
 }
 
@@ -170,6 +365,30 @@ impl Write for LogFileWriter {
     fn flush(&mut self) -> io::Result<()> {
         self.flush_best_effort()
     }
+}
+
+fn split_utf8_chunks(text: &str, limit: usize) -> Vec<&str> {
+    if limit == 0 || text.len() <= limit {
+        return vec![text];
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let mut end = start.saturating_add(limit).min(text.len());
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            let char_len = text[start..]
+                .chars()
+                .next()
+                .map_or(text.len() - start, char::len_utf8);
+            end = start + char_len;
+        }
+        chunks.push(&text[start..end]);
+        start = end;
+    }
+    chunks
 }
 
 fn open_for_append(path: &Path) -> io::Result<File> {
@@ -189,5 +408,23 @@ fn remove_if_exists(path: &Path) -> io::Result<()> {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_chunks_never_split_multibyte_characters() {
+        let text = "中文日志切分测试数据\n";
+        for limit in [4usize, 5, 7, 16, 64] {
+            let chunks = split_utf8_chunks(text, limit);
+            assert_eq!(chunks.concat(), text);
+            for chunk in chunks {
+                assert!(chunk.len() <= limit || chunk.chars().count() == 1);
+                assert!(std::str::from_utf8(chunk.as_bytes()).is_ok());
+            }
+        }
     }
 }

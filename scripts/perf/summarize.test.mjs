@@ -1,6 +1,13 @@
 import { deepEqual, equal, throws } from "node:assert/strict";
 import { test } from "node:test";
-import { percentiles, summarizePipeline, trend } from "./summarize.mjs";
+import {
+  percentiles,
+  summarizePipeline,
+  summarizeProcess,
+  summarizeSampling,
+  summarizeWorkload,
+  trend,
+} from "./summarize.mjs";
 
 test("percentiles use nearest rank and preserve the empty case", () => {
   deepEqual(percentiles([50, 10, 20, 30, 40]), { count: 5, p50: 30, p95: 50, p99: 50 });
@@ -42,4 +49,123 @@ test("warmup events are retained in the Store count and excluded from window tim
   equal(result.deltaToStoreMs.count, 1);
   equal(result.frameMs.count, 1);
   equal(result.frameMs.p95, 5);
+});
+
+function processRow(elapsed, interval, overrides = {}) {
+  return {
+    elapsed_s: String(elapsed),
+    interval_s: String(interval),
+    app_cpu_s: "0.01",
+    webview_cpu_s: "0.02",
+    app_working_bytes: "1000000",
+    app_private_bytes: "500000",
+    app_handles: "100",
+    webview_working_bytes: "2000000",
+    webview_private_bytes: "1000000",
+    webview_handles: "200",
+    webview_count: "3",
+    webview_unreadable: "0",
+    webview_lost: "0",
+    webview_started: "0",
+    ...overrides,
+  };
+}
+
+function completeProcessRows(durationSeconds = 30) {
+  return Array.from({ length: durationSeconds + 1 }, (_, index) =>
+    processRow(index, index === 0 ? 0 : 1));
+}
+
+test("sampling coverage and max gap mark incomplete runs instead of passing", () => {
+  const run = {
+    scenario: "Idle", logicalProcessors: 4,
+    intervalSeconds: 1, durationSeconds: 30, instrumented: false,
+  };
+  const complete = summarizeProcess(run, completeProcessRows());
+  equal(complete.sampling.complete, true);
+  equal(complete.sampling.maxGapSeconds, 1);
+  equal(complete.sampling.coverageRatio, 1);
+  equal(complete.incomplete, false);
+  equal(complete.webviewProcesses.incomplete, false);
+
+  const withGap = completeProcessRows().filter((_, index) => index !== 15);
+  const interrupted = summarizeProcess(run, withGap);
+  equal(interrupted.sampling.complete, false);
+  equal(interrupted.sampling.maxGapSeconds, 2);
+  equal(interrupted.incomplete, true);
+  equal(interrupted.cpuPercent.result, "incomplete");
+  equal(interrupted.app.workingMiB.result, "incomplete");
+
+  const missingWebView = completeProcessRows().map((row, index) =>
+    index === 10 ? { ...row, webview_count: "0", webview_unreadable: "1" } : row);
+  const webviewLoss = summarizeProcess(run, missingWebView);
+  equal(webviewLoss.webviewProcesses.incomplete, true);
+  equal(webviewLoss.incomplete, true);
+  equal(webviewLoss.cpuPercent.result, "incomplete");
+
+  const largeRun = {
+    scenario: "Large120", logicalProcessors: 4,
+    intervalSeconds: 1, durationSeconds: 30, instrumented: true,
+  };
+  const largeInterrupted = summarizeProcess(largeRun, withGap);
+  equal(largeInterrupted.cpuPercent.limit, null);
+  equal(largeInterrupted.cpuPercent.result, "incomplete");
+
+  const shortCoverage = completeProcessRows(30).filter((row) => Number(row.elapsed_s) <= 25);
+  const coverage = summarizeSampling(run, shortCoverage.map((row) => Number(row.elapsed_s)));
+  equal(coverage.complete, false);
+  equal(coverage.coverageRatio < 0.98, true);
+});
+
+test("long-running trend screening marks gaps and incomplete sampling", () => {
+  const times = Array.from({ length: 33 }, (_, index) => index * 900);
+  const growing = times.map((time) => time / 360);
+  equal(trend(times, growing, 5).result, "review-growth");
+
+  const interruptedTimes = times.filter((_, index) => index !== 12);
+  const interruptedValues = interruptedTimes.map((time) => time / 360);
+  const interrupted = trend(interruptedTimes, interruptedValues, 5);
+  equal(interrupted.result, "incomplete");
+  equal(interrupted.maxGapSeconds, 1800);
+
+  const sampling = summarizeSampling(
+    { intervalSeconds: 900, durationSeconds: 8 * 3600 }, times);
+  equal(sampling.complete, true);
+  equal(trend(times, growing, 5, { ...sampling, complete: false }).result, "incomplete");
+});
+
+test("120-person burst statistics keep all rounds and report warmup, formal and truncation", () => {
+  const bursts = Array.from({ length: 1205 }, (_, index) => ({
+    atMs: index < 5 ? 1000 + index : 10000 + (index - 5) * 250,
+    deltas: 64,
+    throughSeq: index,
+    roundTripMs: index + 1,
+  }));
+  const workload = {
+    scenario: "Large120",
+    rosterSize: 120,
+    snapshots: [{ roundTripMs: 2 }],
+    bursts,
+    burstRounds: bursts.length,
+    burstsTruncated: false,
+    readyAtMs: 0,
+  };
+  const timingWindow = { start: 9000 * 1000, end: 400000 * 1000 };
+  const summary = summarizeWorkload(workload, timingWindow);
+  deepEqual(summary.burstRounds, {
+    totalRounds: 1205,
+    warmupRounds: 5,
+    formalRounds: 1200,
+    truncated: false,
+    complete: true,
+  });
+  equal(summary.allBurstRoundTripMs.count, 1205);
+  equal(summary.burstRoundTripMs.count, 1200);
+  equal(summary.burstRoundTripMs.p99, 1193);
+  equal(summary.burstRoundTripMs.p50, 605);
+
+  const legacy = { ...workload, bursts: bursts.slice(0, 1000), burstRounds: 1205 };
+  const legacySummary = summarizeWorkload(legacy, timingWindow);
+  equal(legacySummary.burstRounds.truncated, true);
+  equal(legacySummary.burstRounds.complete, false);
 });

@@ -98,6 +98,19 @@ pub(crate) async fn stop_all_background_services(
     }
 }
 
+pub(crate) fn apply_exit_config(app: &AppHandle, patch: Option<config::AppConfigPatch>) {
+    if let Some(patch) = patch {
+        if let Err(error) = app
+            .state::<Result<config::ConfigStore, config::ConfigError>>()
+            .as_ref()
+            .map_err(ToString::to_string)
+            .and_then(|store| store.apply_patch(patch).map_err(|error| error.to_string()))
+        {
+            tracing::warn!(%error, "退出前保存设置失败");
+        }
+    }
+}
+
 pub(crate) fn shutdown_app(app: &AppHandle) {
     let state = app.state::<ShutdownState>();
     let Some(pending_config) = state.begin() else {
@@ -135,24 +148,22 @@ pub(crate) fn shutdown_app(app: &AppHandle) {
         stop_all_background_services(runtime, mock_state.as_deref(), timer).await;
 
         let handle = app.clone();
-        if let Err(error) = app.run_on_main_thread(move || {
+        let patch_slot = Arc::new(Mutex::new(patch));
+        let main_patch = Arc::clone(&patch_slot);
+        let scheduled = app.run_on_main_thread(move || {
             if let Some(overlay) = handle.try_state::<overlay::OverlayManager>() {
                 overlay.flush_pending_drag_save();
             }
-            if let Some(patch) = patch {
-                if let Err(error) = handle
-                    .state::<Result<config::ConfigStore, config::ConfigError>>()
-                    .as_ref()
-                    .map_err(ToString::to_string)
-                    .and_then(|store| store.apply_patch(patch).map_err(|error| error.to_string()))
-                {
-                    tracing::warn!(%error, "退出前保存设置失败");
-                }
-            }
+            let patch = main_patch.lock().ok().and_then(|mut slot| slot.take());
+            apply_exit_config(&handle, patch);
             logging::shutdown();
             handle.exit(0);
-        }) {
-            tracing::warn!(%error, "调度退出操作失败");
+        });
+        if let Err(error) = scheduled {
+            tracing::warn!(%error, "调度退出操作失败，执行非 UI 收尾后退出");
+            let patch = patch_slot.lock().ok().and_then(|mut slot| slot.take());
+            apply_exit_config(&app, patch);
+            logging::shutdown();
             app.exit(0);
         }
     });

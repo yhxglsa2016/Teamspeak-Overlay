@@ -160,4 +160,26 @@ mod tests {
     fn empty_errors_fall_back_to_generic_chinese_message() {
         assert_eq!(sanitize_user_error("   "), "操作失败，请稍后重试");
     }
+
+    #[test]
+    fn public_error_conversion_redacts_multiword_crossline_and_escaped_secrets() {
+        let multi_word = to_user_message("认证失败 apiKey=multi word credential tail-field=keep");
+        assert!(!multi_word.contains("multi"));
+        assert!(!multi_word.contains("credential"));
+        assert!(multi_word.contains("[REDACTED]"));
+        assert_readable_chinese(&multi_word);
+
+        let cross_line =
+            sanitize_user_error("连接中断 token=\"first line\nsecond line\" after-field=keep");
+        assert_eq!(cross_line, "连接中断 token=\"[REDACTED]\" after-field=keep");
+
+        let nested = report_error(
+            "测试嵌套脱敏失败",
+            r#"鉴权异常 {\"clientProof\":\"escaped proof secret\"} end-field=keep"#,
+        );
+        assert!(!nested.contains("escaped proof"));
+        assert!(nested.contains("[REDACTED]"));
+        assert!(nested.contains("end-field=keep"));
+        assert_readable_chinese(&nested);
+    }
 }

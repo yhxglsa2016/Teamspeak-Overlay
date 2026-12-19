@@ -1,5 +1,6 @@
 //! 结构化分级轮转日志、全级别脱敏与诊断信息。
 
+mod layer;
 mod redact;
 mod rotation;
 
@@ -11,16 +12,18 @@ pub(crate) use rotation::{LogFileWriter, RotationPolicy};
 
 use std::{
     env, fs,
+    io::Write,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
 
 use serde::Serialize;
 use tracing::level_filters::LevelFilter;
-use tracing_appender::non_blocking::{NonBlockingBuilder, WorkerGuard};
+use tracing_appender::non_blocking::{ErrorCounter, NonBlockingBuilder, WorkerGuard};
 use tracing_subscriber::{filter::Targets, layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::StartupError;
+use layer::RedactingLayer;
 
 /// 单个日志文件严格上限：5 MiB。
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
@@ -40,6 +43,7 @@ struct LoggingRuntime {
     settings: LoggingSettings,
     writer: LogFileWriter,
     guard: Mutex<Option<WorkerGuard>>,
+    dropped_lines: ErrorCounter,
 }
 
 static RUNTIME: OnceLock<LoggingRuntime> = OnceLock::new();
@@ -96,17 +100,16 @@ pub(crate) fn initialize_in(
 ) -> Result<(), StartupError> {
     let writer =
         LogFileWriter::open(directory, LOG_FILE_NAME, policy).map_err(|_| StartupError::Logging)?;
+    // 有界队列采用有损饱和策略：极端积压时丢弃新日志并记录计数，绝不阻塞业务线程。
     let (non_blocking, guard) = NonBlockingBuilder::default()
-        .lossy(false)
+        .lossy(true)
+        .buffered_lines_limit(tracing_appender::non_blocking::DEFAULT_BUFFERED_LINES_LIMIT)
         .thread_name("teamspeak-overlay-log")
         .finish(writer.clone());
+    let dropped_lines = non_blocking.error_counter();
     tracing_subscriber::registry()
         .with(build_log_targets(level))
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_ansi(false)
-                .with_writer(non_blocking),
-        )
+        .with(RedactingLayer::new(non_blocking))
         .try_init()
         .map_err(|_| StartupError::Logging)?;
     RUNTIME
@@ -118,6 +121,7 @@ pub(crate) fn initialize_in(
             },
             writer,
             guard: Mutex::new(Some(guard)),
+            dropped_lines,
         })
         .map_err(|_| StartupError::Logging)
 }
@@ -135,8 +139,34 @@ pub fn shutdown() {
         if let Ok(mut guard) = runtime.guard.lock() {
             let _ = guard.take();
         }
+        let dropped = dropped_log_lines();
+        if dropped > 0 {
+            let mut writer = runtime.writer.clone();
+            let _ = writer.write_all(
+                format!("[logging] 非阻塞日志队列饱和，已丢弃 {dropped} 条日志\n").as_bytes(),
+            );
+        }
+        if let Ok(stats) = runtime.writer.stats() {
+            if stats.dropped_bytes > 0 || stats.rotation_errors > 0 {
+                let mut writer = runtime.writer.clone();
+                let _ = writer.write_all(
+                    format!(
+                        "[logging] 日志写入受控恢复：轮转错误 {} 次，丢弃 {} 字节\n",
+                        stats.rotation_errors, stats.dropped_bytes
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
         let _ = runtime.writer.flush_best_effort();
     }
+}
+
+/// 返回因非阻塞日志队列饱和而丢弃的日志条数。
+pub fn dropped_log_lines() -> usize {
+    RUNTIME
+        .get()
+        .map_or(0, |runtime| runtime.dropped_lines.dropped_lines())
 }
 
 fn diagnostics_from_settings(settings: &LoggingSettings) -> DiagnosticsInfo {
@@ -305,6 +335,137 @@ mod tests {
     }
 
     #[test]
+    fn utf8_chinese_lines_rotate_whole_and_split_oversized_line_safely() {
+        let directory = TestDirectory::new();
+        let policy = RotationPolicy {
+            max_file_bytes: 32,
+            max_files: 8,
+        };
+        let mut writer = LogFileWriter::open(directory.path(), LOG_FILE_NAME, policy).unwrap();
+        let line = "中文日志测试数据\n";
+        assert!(line.len() <= 32);
+        for _ in 0..4 {
+            writer.write_all(line.as_bytes()).unwrap();
+        }
+        writer.flush().unwrap();
+        drop(writer);
+        let files = log_files(directory.path());
+        assert_eq!(files.len(), 4);
+        for file in &files {
+            let content = fs::read_to_string(file).expect("普通日志行轮转不得截断 UTF-8 字符");
+            assert_eq!(content, line, "普通日志行必须整体写入同一文件");
+            assert!(fs::metadata(file).unwrap().len() <= 32);
+        }
+
+        let directory = TestDirectory::new();
+        let policy = RotationPolicy {
+            max_file_bytes: 32,
+            max_files: 10,
+        };
+        let mut writer = LogFileWriter::open(directory.path(), LOG_FILE_NAME, policy).unwrap();
+        let oversized = format!("{}{}\n", "中".repeat(15), "文".repeat(5));
+        writer.write_all(oversized.as_bytes()).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        let files = log_files(directory.path());
+        assert!(files.len() >= 2, "超长中文单行必须拆分到多个文件");
+        assert!(files.len() <= 10);
+        let mut combined = String::new();
+        for file in &files {
+            let bytes = fs::read(file).unwrap();
+            assert!(bytes.len() <= 32);
+            let content = String::from_utf8(bytes).expect("拆分后的文件必须保持合法 UTF-8");
+            assert!(!content.contains('\u{FFFD}'));
+            combined.push_str(&content);
+        }
+        assert_eq!(combined.chars().filter(|ch| *ch == '中').count(), 15);
+        assert_eq!(combined.chars().filter(|ch| *ch == '文').count(), 5);
+        assert_eq!(combined.chars().filter(|ch| *ch == '\n').count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rotation_failure_preserves_history_and_recovers_after_lock_release() {
+        use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+
+        fn fixed_line(prefix: &str) -> String {
+            let mut line = prefix.to_owned();
+            while line.len() + 1 < 64 {
+                line.push('x');
+            }
+            line.push('\n');
+            assert_eq!(line.len(), 64);
+            line
+        }
+
+        let directory = TestDirectory::new();
+        let policy = RotationPolicy {
+            max_file_bytes: 64,
+            max_files: 4,
+        };
+        let mut writer = LogFileWriter::open(directory.path(), LOG_FILE_NAME, policy).unwrap();
+        let lines: Vec<String> = (0..5)
+            .map(|index| fixed_line(&format!("line-{index}-")))
+            .collect();
+        for line in &lines[..3] {
+            writer.write_all(line.as_bytes()).unwrap();
+        }
+        writer.flush().unwrap();
+        // 三次写入后：active=line-2，`.1`=line-1，`.2`=line-0。
+        let active = directory.path().join(LOG_FILE_NAME);
+        let lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0x3)
+            .open(&active)
+            .unwrap();
+
+        for _ in 0..5 {
+            writer.write_all(lines[4].as_bytes()).unwrap();
+        }
+        writer.flush().unwrap();
+        let stats = writer.stats().unwrap();
+        assert!(stats.rotation_errors >= 1, "必须记录轮转错误计数");
+        assert!(stats.rotation_pending, "故障期间应处于受控恢复态");
+        let shifted_two = fs::read_to_string(directory.path().join(format!("{LOG_FILE_NAME}.2")))
+            .expect("历史日志 .2 应保留");
+        let shifted_three = fs::read_to_string(directory.path().join(format!("{LOG_FILE_NAME}.3")))
+            .expect("历史日志 .3 应保留");
+        assert!(
+            shifted_two.contains("line-1-"),
+            "持续故障不得淘汰仍然有效的历史日志: {shifted_two}"
+        );
+        assert!(
+            shifted_three.contains("line-0-"),
+            "持续故障不得重复淘汰历史日志: {shifted_three}"
+        );
+
+        drop(lock);
+        for _ in 0..6 {
+            writer.write_all(lines[4].as_bytes()).unwrap();
+        }
+        writer.flush().unwrap();
+        let recovered_stats = writer.stats().unwrap();
+        assert!(
+            !recovered_stats.rotation_pending,
+            "故障解除后应完成挂起轮转"
+        );
+        assert!(
+            recovered_stats.rotation_errors <= stats.rotation_errors + 1,
+            "故障解除后不应继续累积轮转错误"
+        );
+        drop(writer);
+
+        let files = log_files(directory.path());
+        assert!(files.len() <= 4, "最多保留 4 个日志文件");
+        for file in &files {
+            let content = fs::read_to_string(file).expect("每个日志文件都必须保持合法 UTF-8");
+            assert!(!content.is_empty());
+        }
+        let active_content = fs::read_to_string(&active).unwrap();
+        assert!(active_content.contains("line-4-"));
+    }
+
+    #[test]
     fn all_levels_redact_credentials_and_info_redacts_personal_identifiers() {
         let directory = TestDirectory::new();
         let writer = LogFileWriter::open(
@@ -317,13 +478,11 @@ mod tests {
         )
         .unwrap();
         let (non_blocking, guard) = NonBlockingBuilder::default()
-            .lossy(false)
+            .lossy(true)
             .finish(writer.clone());
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(non_blocking)
-            .finish();
+        let subscriber = tracing_subscriber::registry()
+            .with(build_log_targets(LevelFilter::TRACE))
+            .with(RedactingLayer::new(non_blocking));
         {
             let _default = tracing::subscriber::set_default(subscriber);
             tracing::trace!(
@@ -334,6 +493,7 @@ mod tests {
                 tokenDpapi = "TRACE_DPAPI_SECRET",
                 authorization = "Bearer TRACE_AUTH_SECRET",
                 secret = "TRACE_SECRET_VALUE",
+                cookie = "TRACE_COOKIE_SECRET",
                 "trace 合成事件"
             );
             tracing::debug!(
@@ -348,6 +508,22 @@ mod tests {
             );
             tracing::warn!(token = "WARN_TOKEN_SECRET", "warn 合成事件");
             tracing::error!(secret = "ERROR_SECRET_VALUE", "error 合成事件");
+            tracing::warn!("multi word apiKey=top secret words trailing-field=keep");
+            tracing::warn!(
+                "cross line apiKey=\"cross-line-secret-1\ncross-line-secret-2\" after-field=keep"
+            );
+            tracing::warn!(
+                "{}",
+                r#"escaped nested {\"token\":\"ESCAPED_NESTED_SECRET\"} end-field=keep"#
+            );
+            tracing::warn!(
+                payload = r#"{"token":"OPAQUE_PAYLOAD_SECRET"}"#,
+                "payload 合成事件"
+            );
+            tracing::info!(
+                "{}",
+                r#"json message {"apiKey":"JSON_MESSAGE_SECRET","status":"ready"}"#
+            );
         }
         drop(guard);
         writer.flush_best_effort().unwrap();
@@ -365,11 +541,18 @@ mod tests {
             "TRACE_DPAPI_SECRET",
             "TRACE_AUTH_SECRET",
             "TRACE_SECRET_VALUE",
+            "TRACE_COOKIE_SECRET",
             "RAW_MESSAGE_SECRET",
             "RAW_BEARER_SECRET",
             "INFO_API_SECRET",
             "WARN_TOKEN_SECRET",
             "ERROR_SECRET_VALUE",
+            "top secret words",
+            "cross-line-secret-1",
+            "cross-line-secret-2",
+            "ESCAPED_NESTED_SECRET",
+            "OPAQUE_PAYLOAD_SECRET",
+            "JSON_MESSAGE_SECRET",
             "完整昵称张三",
             "example.net:9987",
             "UNIQUE_UID_VALUE",
@@ -379,6 +562,8 @@ mod tests {
                 "日志文件泄露敏感值 {secret}: {logs}"
             );
         }
+        assert!(logs.contains("trailing-field=keep"));
+        assert!(logs.contains("after-field=keep"));
         assert!(logs.contains("[REDACTED]"));
     }
 

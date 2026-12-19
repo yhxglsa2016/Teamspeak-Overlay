@@ -64,7 +64,8 @@ async function run() {
   const stopPath = join(outputDir, "stop");
   const report = {
     scenario, rosterSize, snapshots: [], bursts: [], starts: 0, deltas: 0,
-    resyncRequests: 0, completed: false,
+    resyncRequests: 0, completed: false, readyAtMs: null, burstRounds: 0,
+    burstsTruncated: false,
   };
   let seq = 0;
   let revision = 0;
@@ -104,9 +105,7 @@ async function run() {
     const start = performance.now();
     await send(frames.join(""));
     await barrier();
-    if (report.snapshots.length < 256) {
-      report.snapshots.push({ seq, chunks: frames.length, payloadBytes, roundTripMs: performance.now() - start });
-    }
+    report.snapshots.push({ seq, chunks: frames.length, payloadBytes, roundTripMs: performance.now() - start });
   }
   function delta(kind, id, extra = {}) {
     report.deltas++;
@@ -143,6 +142,7 @@ async function run() {
       report.resyncRequests++;
       await snapshot();
     }
+    report.readyAtMs = Date.now();
     await writeFile(join(outputDir, "ready"), "");
 
     stage = "load";
@@ -164,9 +164,13 @@ async function run() {
         const start = performance.now();
         await send(lines.join(""));
         await barrier();
-        if (report.bursts.length < 1000) {
-          report.bursts.push({ deltas: lines.length, throughSeq: seq, roundTripMs: performance.now() - start });
-        }
+        report.burstRounds++;
+        report.bursts.push({
+          atMs: Date.now(),
+          deltas: lines.length,
+          throughSeq: seq,
+          roundTripMs: performance.now() - start,
+        });
         await delay(250);
       }
     }

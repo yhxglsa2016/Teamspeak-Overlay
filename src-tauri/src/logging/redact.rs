@@ -5,7 +5,7 @@ use serde_json::Value;
 const REDACTED: &str = "[REDACTED]";
 
 #[cfg(test)]
-const SECRET_KEYS: [&str; 15] = [
+const SECRET_KEYS: [&str; 17] = [
     "apiKey",
     "token",
     "tokenDpapi",
@@ -21,9 +21,11 @@ const SECRET_KEYS: [&str; 15] = [
     "refreshToken",
     "credential",
     "credentials",
+    "cookie",
+    "cookies",
 ];
 
-const SECRET_NORMALIZED_KEYS: [&str; 15] = [
+const SECRET_NORMALIZED_KEYS: [&str; 18] = [
     "apikey",
     "token",
     "tokendpapi",
@@ -39,6 +41,23 @@ const SECRET_NORMALIZED_KEYS: [&str; 15] = [
     "refreshtoken",
     "credential",
     "credentials",
+    "cookie",
+    "cookies",
+    "setcookie",
+];
+
+/// 结构未知的原始载荷字段：无法确认安全性时整体遮蔽。
+const OPAQUE_NORMALIZED_KEYS: [&str; 10] = [
+    "payload",
+    "rawpayload",
+    "raw",
+    "body",
+    "rawbody",
+    "frame",
+    "rawframe",
+    "headers",
+    "rawdata",
+    "rawmessage",
 ];
 
 const PERSONAL_NORMALIZED_KEYS: [&str; 17] = [
@@ -69,7 +88,7 @@ pub fn redact_secret(_value: &str) -> &'static str {
 /// Redact a parsed key/value pair before adding the value to a log field.
 /// Unparsed key/value text must go through `redact_payload` or `redact_text`.
 pub fn redact_field<'a>(key: &str, value: &'a str) -> &'a str {
-    if is_secret_key(key) {
+    if is_secret_key(key) || is_personal_key(key) || is_opaque_key(key) {
         redact_secret(value)
     } else {
         value
@@ -89,9 +108,14 @@ pub(crate) fn is_secret_key(key: &str) -> bool {
     SECRET_NORMALIZED_KEYS.contains(&normalized.as_str())
 }
 
-fn is_personal_key(key: &str) -> bool {
+pub(crate) fn is_personal_key(key: &str) -> bool {
     let normalized = normalize_key(key);
     PERSONAL_NORMALIZED_KEYS.contains(&normalized.as_str())
+}
+
+pub(crate) fn is_opaque_key(key: &str) -> bool {
+    let normalized = normalize_key(key);
+    OPAQUE_NORMALIZED_KEYS.contains(&normalized.as_str())
 }
 
 /// Redact structured JSON. Opaque input, including unparsed key/value text,
@@ -110,16 +134,24 @@ fn redact_json(value: &mut Value) {
     match value {
         Value::Object(fields) => {
             for (key, value) in fields {
-                if is_secret_key(key) {
+                if is_secret_key(key) || is_personal_key(key) || is_opaque_key(key) {
                     *value = Value::String(REDACTED.into());
                 } else if matches!(value, Value::Object(_) | Value::Array(_)) {
                     redact_json(value);
+                } else if let Value::String(text) = value {
+                    let sanitized = redact_text(text);
+                    if sanitized != *text {
+                        *text = sanitized;
+                    }
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                redact_json(item);
+                match item {
+                    Value::Object(_) | Value::Array(_) => redact_json(item),
+                    _ => *item = Value::String(REDACTED.into()),
+                }
             }
         }
         _ => *value = Value::String(REDACTED.into()),
@@ -127,8 +159,10 @@ fn redact_json(value: &mut Value) {
 }
 
 /// 面向任意文本（日志行、错误信息）的凭据与个人标识脱敏。
-/// 支持 JSON 双引号键值、`key=value`、`key: value` 以及
-/// `Authorization: Bearer <token>` 等形式；对已脱敏文本保持幂等。
+/// 支持 JSON 双引号键值、`key=value`、`key: value`、
+/// `Authorization: Bearer <token>` 以及被多次转义的嵌套 JSON 文本；
+/// 未加引号的多词值与跨行值会保守遮蔽到下一个键值对或行尾/文本尾；
+/// 对已脱敏文本保持幂等。
 pub fn redact_text(input: &str) -> String {
     sanitize_key_values(input)
 }
@@ -142,50 +176,237 @@ fn is_key_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuoteDelimiter {
+    Raw(u8),
+    Escaped { quote: u8, slashes: usize },
+}
+
+fn delimiter_at(input: &str, start: usize) -> Option<(QuoteDelimiter, usize)> {
+    let bytes = input.as_bytes();
+    let first = *bytes.get(start)?;
+    if matches!(first, b'"' | b'\'') {
+        let preceded_by_backslash = start > 0 && bytes[start - 1] == b'\\';
+        if !preceded_by_backslash {
+            return Some((QuoteDelimiter::Raw(first), start + 1));
+        }
+        return None;
+    }
+    if first != b'\\' {
+        return None;
+    }
+    let mut quote_pos = start;
+    while bytes.get(quote_pos) == Some(&b'\\') {
+        quote_pos += 1;
+    }
+    let slashes = quote_pos - start;
+    let quote = *bytes.get(quote_pos)?;
+    if !matches!(quote, b'"' | b'\'') || slashes.is_multiple_of(2) {
+        return None;
+    }
+    Some((QuoteDelimiter::Escaped { quote, slashes }, quote_pos + 1))
+}
+
+fn closing_delimiter_end(input: &str, start: usize, delimiter: QuoteDelimiter) -> Option<usize> {
+    let bytes = input.as_bytes();
+    match delimiter {
+        QuoteDelimiter::Raw(quote) if bytes.get(start) == Some(&quote) => Some(start + 1),
+        QuoteDelimiter::Raw(_) => None,
+        QuoteDelimiter::Escaped { quote, slashes } => {
+            let mut cursor = start;
+            while bytes.get(cursor) == Some(&b'\\') {
+                cursor += 1;
+            }
+            if cursor - start == slashes && bytes.get(cursor) == Some(&quote) {
+                Some(cursor + 1)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn parse_key_at(input: &str, start: usize) -> Option<(&str, usize)> {
     let bytes = input.as_bytes();
     let first = *bytes.get(start)?;
     if start > 0 && is_key_char(bytes[start - 1]) {
         return None;
     }
-    if first == b'"' || first == b'\'' {
-        let quote = first;
-        let key_start = start + 1;
-        let mut end = key_start;
-        while end < bytes.len() {
-            let byte = bytes[end];
-            if byte == quote {
-                let key = &input[key_start..end];
-                return (!key.is_empty() && key.bytes().all(is_key_char)).then_some((key, end + 1));
-            }
-            if !is_key_char(byte) {
-                return None;
-            }
-            end += 1;
+    if let Some((delimiter, token_end)) = delimiter_at(input, start) {
+        if token_end > bytes.len() {
+            return None;
         }
-        None
-    } else if is_key_char(first) {
-        let mut end = start;
+        let key_start = token_end;
+        let mut end = key_start;
         while end < bytes.len() && is_key_char(bytes[end]) {
             end += 1;
         }
-        (end > start).then_some((&input[start..end], end))
-    } else {
-        None
+        if end == key_start {
+            return None;
+        }
+        let closing = closing_delimiter_end(input, end, delimiter)?;
+        let key = &input[key_start..end];
+        return Some((key, closing));
+    }
+    if !is_key_char(first) {
+        return None;
+    }
+    let mut end = start;
+    while end < bytes.len() && is_key_char(bytes[end]) {
+        end += 1;
+    }
+    Some((&input[start..end], end))
+}
+
+fn starts_key_value_pair(input: &str, start: usize) -> bool {
+    let Some((_, key_end)) = parse_key_at(input, start) else {
+        return false;
+    };
+    let bytes = input.as_bytes();
+    let mut pos = key_end;
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    matches!(bytes.get(pos), Some(b'=') | Some(b':'))
+}
+
+fn push_delimiter(output: &mut String, delimiter: QuoteDelimiter) {
+    match delimiter {
+        QuoteDelimiter::Raw(quote) => output.push(char::from(quote)),
+        QuoteDelimiter::Escaped { quote, slashes } => {
+            for _ in 0..slashes {
+                output.push('\\');
+            }
+            output.push(char::from(quote));
+        }
     }
 }
 
-fn parse_separator_and_value(input: &str, key_end: usize) -> Option<(usize, usize, Option<char>)> {
+fn escaped_quote_end(input: &str, start: usize, delimiter: QuoteDelimiter) -> usize {
+    let bytes = input.as_bytes();
+    let QuoteDelimiter::Escaped { quote, slashes } = delimiter else {
+        return start;
+    };
+    let mut cursor = start;
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'\\' {
+            let run_start = cursor;
+            while cursor < bytes.len() && bytes[cursor] == b'\\' {
+                cursor += 1;
+            }
+            let run = cursor - run_start;
+            if run == slashes && bytes.get(cursor) == Some(&quote) {
+                return cursor + 1;
+            }
+            if bytes.get(cursor) == Some(&quote) {
+                cursor += 1;
+            }
+            continue;
+        }
+        if bytes[cursor] == quote {
+            cursor += 1;
+            continue;
+        }
+        let Some(ch) = input[cursor..].chars().next() else {
+            break;
+        };
+        cursor += ch.len_utf8();
+    }
+    bytes.len()
+}
+
+fn raw_quote_end(input: &str, start: usize, quote: u8) -> usize {
+    let bytes = input.as_bytes();
+    let mut cursor = start;
+    while cursor < bytes.len() {
+        let byte = bytes[cursor];
+        if byte == b'\\' {
+            cursor += 1;
+            if cursor < bytes.len() {
+                let Some(ch) = input[cursor..].chars().next() else {
+                    break;
+                };
+                cursor += ch.len_utf8();
+            }
+            continue;
+        }
+        if byte == quote {
+            return cursor + 1;
+        }
+        let Some(ch) = input[cursor..].chars().next() else {
+            break;
+        };
+        cursor += ch.len_utf8();
+    }
+    bytes.len()
+}
+
+fn is_hard_value_delimiter(byte: u8) -> bool {
+    matches!(byte, b',' | b';' | b'}' | b']' | b')')
+}
+
+fn unquoted_value_end(input: &str, start: usize) -> usize {
+    let bytes = input.as_bytes();
+    let token_end = |from: usize| {
+        let mut end = from;
+        while end < bytes.len()
+            && !is_hard_value_delimiter(bytes[end])
+            && !bytes[end].is_ascii_whitespace()
+        {
+            end += 1;
+        }
+        end
+    };
+    let first_end = token_end(start);
+    let first_token = &input[start..first_end];
+    if (first_token.eq_ignore_ascii_case("bearer") || first_token.eq_ignore_ascii_case("basic"))
+        && first_end < bytes.len()
+    {
+        let mut next = first_end;
+        while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') {
+            next += 1;
+        }
+        if next > first_end && next < bytes.len() {
+            return token_end(next);
+        }
+    }
+    let mut end = first_end;
+    loop {
+        if end >= bytes.len() || is_hard_value_delimiter(bytes[end]) {
+            return end;
+        }
+        let mut next = end;
+        while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+            next += 1;
+        }
+        if next >= bytes.len() || is_hard_value_delimiter(bytes[next]) {
+            return end;
+        }
+        if starts_key_value_pair(input, next) {
+            return end;
+        }
+        let next_end = token_end(next);
+        if next_end <= next {
+            return end;
+        }
+        end = next_end;
+    }
+}
+
+fn parse_separator_and_value(
+    input: &str,
+    key_end: usize,
+) -> Option<(usize, usize, Option<QuoteDelimiter>)> {
     let bytes = input.as_bytes();
     let mut pos = key_end;
-    while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
         pos += 1;
     }
-    if pos >= bytes.len() || (bytes[pos] != b'=' && bytes[pos] != b':') {
+    if !matches!(bytes.get(pos), Some(b'=') | Some(b':')) {
         return None;
     }
     pos += 1;
-    while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
         pos += 1;
     }
     let value_start = pos;
@@ -196,60 +417,15 @@ fn parse_separator_and_value(input: &str, key_end: usize) -> Option<(usize, usiz
     if remainder.starts_with(REDACTED) {
         return Some((value_start, value_start + REDACTED.len(), None));
     }
-    let first = bytes[pos];
-    if first == b'"' || first == b'\'' {
-        let quote = first;
-        let mut end = pos + 1;
-        let mut escaped = false;
-        while end < bytes.len() {
-            let byte = bytes[end];
-            if escaped {
-                escaped = false;
-                end += 1;
-                continue;
-            }
-            if byte == b'\\' && quote == b'"' {
-                escaped = true;
-                end += 1;
-                continue;
-            }
-            if byte == quote {
-                return Some((value_start, end + 1, Some(char::from(quote))));
-            }
-            if byte == b'\n' || byte == b'\r' {
-                break;
-            }
-            end += 1;
-        }
-        let mut line_end = value_start + 1;
-        while line_end < bytes.len() && bytes[line_end] != b'\n' && bytes[line_end] != b'\r' {
-            line_end += 1;
-        }
-        return Some((value_start, line_end, Some(char::from(quote))));
+    if let Some((delimiter, token_end)) = delimiter_at(input, pos) {
+        let value_end = match delimiter {
+            QuoteDelimiter::Raw(quote) => raw_quote_end(input, token_end, quote),
+            QuoteDelimiter::Escaped { .. } => escaped_quote_end(input, token_end, delimiter),
+        };
+        return Some((value_start, value_end, Some(delimiter)));
     }
-    let mut end = pos;
-    while end < bytes.len() && !is_value_delimiter(bytes[end]) {
-        end += 1;
-    }
-    let first_token = &input[pos..end];
-    if (first_token.eq_ignore_ascii_case("bearer") || first_token.eq_ignore_ascii_case("basic"))
-        && end < bytes.len()
-        && (bytes[end] == b' ' || bytes[end] == b'\t')
-    {
-        let mut next = end;
-        while next < bytes.len() && (bytes[next] == b' ' || bytes[next] == b'\t') {
-            next += 1;
-        }
-        while next < bytes.len() && !is_value_delimiter(bytes[next]) {
-            next += 1;
-        }
-        end = next;
-    }
-    Some((value_start, end, None))
-}
-
-fn is_value_delimiter(byte: u8) -> bool {
-    byte.is_ascii_whitespace() || matches!(byte, b',' | b';' | b'}' | b']' | b')')
+    let value_end = unquoted_value_end(input, pos);
+    Some((value_start, value_end, None))
 }
 
 fn sanitize_key_values(input: &str) -> String {
@@ -258,20 +434,19 @@ fn sanitize_key_values(input: &str) -> String {
     let mut index = 0;
     while index < bytes.len() {
         if let Some((key, key_end)) = parse_key_at(input, index) {
-            if is_secret_key(key) || is_personal_key(key) {
-                if let Some((value_start, value_end, quote)) =
+            if is_secret_key(key) || is_personal_key(key) || is_opaque_key(key) {
+                if let Some((value_start, value_end, delimiter)) =
                     parse_separator_and_value(input, key_end)
                 {
                     output.push_str(&input[index..value_start]);
-                    match quote {
-                        Some(quote) => {
-                            output.push(quote);
-                            output.push_str(REDACTED);
-                            output.push(quote);
-                        }
-                        None => output.push_str(REDACTED),
+                    if let Some(delimiter) = delimiter {
+                        push_delimiter(&mut output, delimiter);
+                        output.push_str(REDACTED);
+                        push_delimiter(&mut output, delimiter);
+                    } else {
+                        output.push_str(REDACTED);
                     }
-                    index = value_end;
+                    index = value_end.max(value_start);
                     continue;
                 }
             }
@@ -319,6 +494,9 @@ pub(crate) mod tests {
         }
         for alias in ["api_key", "client_proof", "server_proof", "token_dpapi"] {
             assert_eq!(redact_field(alias, "secret"), REDACTED);
+        }
+        for alias in ["cookie", "Set-Cookie", "raw_payload", "payload", "body"] {
+            assert_eq!(redact_field(alias, "opaque"), REDACTED);
         }
     }
 
@@ -386,5 +564,45 @@ pub(crate) mod tests {
             sanitized,
             r#"{"apiKey":"[REDACTED]","nickname":"[REDACTED]","status":"ready"}"#
         );
+    }
+
+    #[test]
+    fn multi_word_unquoted_and_cross_line_values_are_fully_masked() {
+        let multi = redact_text("INFO apiKey=top secret value trailing-field=keep status=ok");
+        assert!(!multi.contains("top"));
+        assert!(!multi.contains("secret"));
+        assert!(!multi.contains("value"));
+        assert!(multi.contains("apiKey=[REDACTED]"));
+        assert!(multi.contains("trailing-field=keep"));
+        assert!(multi.contains("status=ok"));
+
+        let cross_line = redact_text("ERROR apiKey=\"first line\nsecond line\" after=keep");
+        assert_eq!(cross_line, "ERROR apiKey=\"[REDACTED]\" after=keep");
+        assert_eq!(redact_text(&cross_line), cross_line);
+
+        let cross_line_unquoted = redact_text("token=first line\nsecond line tail-field=keep");
+        assert!(!cross_line_unquoted.contains("first"));
+        assert!(!cross_line_unquoted.contains("second"));
+        assert!(cross_line_unquoted.contains("tail-field=keep"));
+    }
+
+    #[test]
+    fn escaped_nested_json_is_masked_at_each_escape_layer() {
+        let once = r#"payload {\"apiKey\":\"nested secret value\"} tail=keep"#;
+        let sanitized_once = redact_text(once);
+        assert!(!sanitized_once.contains("nested"));
+        assert!(!sanitized_once.contains("secret"));
+        assert!(sanitized_once.contains(r#"\"[REDACTED]\""#));
+        assert!(sanitized_once.contains("tail=keep"));
+        assert_eq!(redact_text(&sanitized_once), sanitized_once);
+
+        let twice = r#"log {\\\"token\\\":\\\"double escaped secret\\\"} done-field=keep"#;
+        let sanitized_twice = redact_text(twice);
+        assert!(!sanitized_twice.contains("double"));
+        assert!(!sanitized_twice.contains("escaped"));
+        assert!(sanitized_twice.contains("done-field=keep"));
+
+        let opaque = redact_text(r#"payload="{\"apiKey\":\"opaque secret\"}" flag=keep"#);
+        assert_eq!(opaque, r#"payload="[REDACTED]" flag=keep"#);
     }
 }

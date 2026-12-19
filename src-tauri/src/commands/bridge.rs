@@ -60,8 +60,22 @@ pub fn open_ts3_plugin_directory(window: WebviewWindow) -> Result<(), String> {
         cfg!(debug_assertions).then(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../ts3-plugin"));
     let directory = plugin_directory(resources.as_deref(), development.as_deref())
         .ok_or("找不到插件安装包 ts_overlay_bridge.ts3_plugin，请确认已完成插件打包")?;
-    open_directory(&directory)
-        .map_err(|error| crate::errors::report_error("打开插件目录失败", error))
+    open_directory(&directory).map_err(plugin_directory_open_error)
+}
+
+pub(crate) fn directory_open_message(target: &str, error: &str) -> String {
+    format!("无法在资源管理器中打开{target}（{error}）")
+}
+
+fn plugin_directory_open_error(error: String) -> String {
+    crate::errors::report_error(
+        "打开插件目录失败",
+        directory_open_message("插件目录", &error),
+    )
+}
+
+fn shell_open_failure(code: isize) -> String {
+    format!("ShellExecuteW 调用失败（返回码 {code}）")
 }
 
 #[cfg(windows)]
@@ -85,13 +99,13 @@ pub(crate) fn open_directory(directory: &Path) -> Result<(), String> {
     if result as isize > 32 {
         Ok(())
     } else {
-        Err("无法在资源管理器中打开插件目录".into())
+        Err(shell_open_failure(result as isize))
     }
 }
 
 #[cfg(not(windows))]
 pub(crate) fn open_directory(_directory: &Path) -> Result<(), String> {
-    Err("打开插件目录仅支持 Windows".into())
+    Err("当前平台不支持在资源管理器中打开目录".into())
 }
 
 #[cfg(test)]
@@ -185,5 +199,24 @@ mod tests {
         assert_eq!(serialized, "23580");
         assert!(!serialized.contains("token"));
         assert!(!serialized.contains("Dpapi"));
+    }
+
+    #[test]
+    fn plugin_directory_open_failure_uses_plugin_specific_chinese_message() {
+        let message = plugin_directory_open_error("ShellExecuteW 调用失败（返回码 5）".into());
+        assert!(
+            message.contains("无法在资源管理器中打开插件目录"),
+            "错误提示应明确指向插件目录: {message}"
+        );
+        assert!(!message.contains("日志目录"));
+        let neutral = shell_open_failure(5);
+        assert!(
+            !neutral.contains("插件目录"),
+            "共享打开函数应返回中性错误: {neutral}"
+        );
+        assert!(
+            !neutral.contains("日志目录"),
+            "共享打开函数应返回中性错误: {neutral}"
+        );
     }
 }
