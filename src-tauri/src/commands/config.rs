@@ -273,6 +273,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn future_version_config_state_rejects_all_config_access_before_writes() {
+        let store: ConfigState = Err(ConfigError::FutureVersion);
+        let error = available(&store)
+            .err()
+            .expect("FutureVersion 状态下配置访问必须失败，禁止写入或重建配置");
+        assert!(error.contains("较新版本"), "error={error}");
+    }
+
     #[tokio::test]
     async fn p106_stale_revision_never_overwrites_newer_runtime_sync() {
         use std::sync::Mutex;

@@ -4,6 +4,7 @@ import {
   type AppConfigPatch,
   type DataSourceConfigPatch,
   type DataSourceMode,
+  type MultiServerConfig,
   type OverlayAlign,
   type PreferredSource,
   type VoiceOverlayConfig,
@@ -214,11 +215,22 @@ export function withVoicePatch(
 
 export const CONFIG_PATCH_DEBOUNCE_MS = 120;
 
+type VoiceOverlayPatchSource = {
+  maxVisibleUsers?: number;
+  bgOpacity?: number;
+  scale?: number;
+  accentColor?: string;
+  align?: OverlayAlign;
+  activityFeedEnabled?: boolean;
+  activityFeedDurationSec?: number;
+  multiServer?: MultiServerConfig | VoiceOverlayConfigPatch["multiServer"];
+};
+
 /** 仅保留可经 `patch_config` 提交的白名单字段，绝不携带 visible/x/y/monitorId/locked。 */
 export function pickVoiceOverlayPatch(
-  patch: Partial<VoiceOverlayConfig>,
-): VoiceOverlayConfigPatch {
-  const result: VoiceOverlayConfigPatch = {};
+  patch: VoiceOverlayPatchSource,
+): Omit<VoiceOverlayConfigPatch, "multiServer"> {
+  const result: Omit<VoiceOverlayConfigPatch, "multiServer"> = {};
   if (patch.maxVisibleUsers !== undefined) result.maxVisibleUsers = patch.maxVisibleUsers;
   if (patch.bgOpacity !== undefined) result.bgOpacity = patch.bgOpacity;
   if (patch.scale !== undefined) result.scale = patch.scale;

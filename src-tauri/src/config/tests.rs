@@ -6,6 +6,49 @@ use super::*;
 
 static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+const LEGACY_V1_SAMPLE: &str = r##"{
+  "schemaVersion": 1,
+  "dataSource": {
+    "mode": "ts3",
+    "defaultPreferred": "ts3",
+    "ts6Port": 6001,
+    "ts3BridgePort": 24579
+  },
+  "overlays": {
+    "voice": {
+      "visible": false,
+      "x": -1920,
+      "y": 180,
+      "monitorId": "secondary-150%",
+      "maxVisibleUsers": 15,
+      "bgOpacity": 0.42,
+      "scale": 1.25,
+      "accentColor": "#A78BFA",
+      "align": "right",
+      "activityFeedEnabled": false,
+      "activityFeedDurationSec": 9
+    },
+    "lyrics": {
+      "enabled": true,
+      "visible": true,
+      "x": 640,
+      "y": -320,
+      "monitorId": "primary",
+      "bgOpacity": 0.77,
+      "scale": 1.4,
+      "align": "right"
+    }
+  },
+  "system": {
+    "autoStart": true,
+    "minimizeToTrayOnClose": false,
+    "closeBehaviorRemembered": true,
+    "hotkeyEnabled": true,
+    "toggleLockHotkey": "Ctrl+Alt+Shift+F9",
+    "toggleVisibilityHotkey": "Ctrl+Alt+Shift+F10"
+  }
+}"##;
+
 struct TestDirectory(PathBuf);
 
 impl TestDirectory {
@@ -55,9 +98,25 @@ fn first_run_persists_defaults_matching_typescript() -> Result<(), Box<dyn std::
 }
 
 #[test]
+fn default_config_is_v2_with_disabled_multi_server_defaults() {
+    let config = AppConfig::default();
+    assert_eq!(config.schema_version, 2);
+    config.validate().unwrap();
+    assert_eq!(
+        config.overlays.voice.multi_server,
+        model::MultiServerConfig {
+            enabled: false,
+            max_visible_servers: 3,
+            max_visible_users_per_group: 5,
+            max_visible_users_total: 12,
+        }
+    );
+}
+
+#[test]
 fn existing_version_one_config_keeps_saved_system_values_and_defaults_the_new_binding() {
     let directory = TestDirectory::new().unwrap();
-    let mut legacy = serde_json::to_value(AppConfig::default()).unwrap();
+    let mut legacy = legacy_v1_defaults().unwrap();
     let system = legacy["system"].as_object_mut().unwrap();
     system.remove("toggleVisibilityHotkey");
     system.remove("closeBehaviorRemembered");
@@ -67,14 +126,24 @@ fn existing_version_one_config_keeps_saved_system_values_and_defaults_the_new_bi
     fs::write(directory.path(), &original).unwrap();
 
     let loaded = ConfigStore::open_in(&directory.0).unwrap().get().unwrap();
-    assert_eq!(loaded.schema_version, 1);
+    assert_eq!(loaded.schema_version, 2);
     assert!(loaded.system.auto_start);
     assert!(loaded.system.minimize_to_tray_on_close);
     assert!(!loaded.system.close_behavior_remembered);
     assert!(!loaded.system.hotkey_enabled);
     assert_eq!(loaded.system.toggle_lock_hotkey.as_deref(), Some("Ctrl+K"));
     assert_eq!(loaded.system.toggle_visibility_hotkey, None);
-    assert_eq!(fs::read(directory.path()).unwrap(), original);
+    assert_eq!(
+        loaded.overlays.voice.multi_server,
+        model::MultiServerConfig::default()
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(directory.path()).unwrap()).unwrap();
+    assert_eq!(saved["schemaVersion"], json!(2));
+    assert_eq!(saved["system"]["autoStart"], json!(true));
+    assert_eq!(saved["system"]["toggleLockHotkey"], json!("Ctrl+K"));
+    assert_eq!(saved["system"]["closeBehaviorRemembered"], json!(false));
+    assert_eq!(saved["system"]["toggleVisibilityHotkey"], Value::Null);
+    assert_eq!(directory.file_names().unwrap(), ["config.json"]);
 }
 
 #[test]
@@ -104,6 +173,12 @@ fn full_update_and_position_update_round_trip() -> Result<(), Box<dyn std::error
     config.overlays.voice.bg_opacity = 0.0;
     config.overlays.voice.scale = 1.50;
     config.overlays.voice.activity_feed_duration_sec = 2;
+    config.overlays.voice.multi_server = model::MultiServerConfig {
+        enabled: true,
+        max_visible_servers: 5,
+        max_visible_users_per_group: 10,
+        max_visible_users_total: 20,
+    };
     config.overlays.lyrics.bg_opacity = 0.90;
     config.overlays.lyrics.scale = 0.75;
     store.update(config.clone())?;
@@ -143,6 +218,7 @@ fn migrates_missing_and_zero_versions_and_keeps_legacy_values(
         expected.overlays.voice.x = -100;
         expected.overlays.voice.visible = false;
         expected.data_source.mode = model::DataSourceMode::Ts3;
+        assert_eq!(expected.schema_version, 2);
         assert_eq!(store.get()?, expected);
         let (saved, migrated) = decode(&fs::read(directory.path())?)?;
         assert!(!migrated);
@@ -153,19 +229,159 @@ fn migrates_missing_and_zero_versions_and_keeps_legacy_values(
 }
 
 #[test]
+fn migrates_real_version_one_config_losslessly_to_v2() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = TestDirectory::new()?;
+    fs::write(directory.path(), LEGACY_V1_SAMPLE)?;
+
+    let store = ConfigStore::open_in(&directory.0)?;
+    let loaded = store.get()?;
+
+    assert_eq!(loaded.schema_version, 2);
+    assert_eq!(loaded.data_source.mode, model::DataSourceMode::Ts3);
+    assert_eq!(
+        loaded.data_source.default_preferred,
+        model::PreferredSource::Ts3
+    );
+    assert_eq!(loaded.data_source.ts6_port, 6001);
+    assert_eq!(loaded.data_source.ts3_bridge_port, 24579);
+
+    let voice = &loaded.overlays.voice;
+    assert!(!voice.visible);
+    assert_eq!(voice.x, -1920);
+    assert_eq!(voice.y, 180);
+    assert_eq!(voice.monitor_id.as_deref(), Some("secondary-150%"));
+    assert_eq!(voice.max_visible_users, 15);
+    assert_eq!(voice.bg_opacity, 0.42);
+    assert_eq!(voice.scale, 1.25);
+    assert_eq!(voice.accent_color, "#A78BFA");
+    assert_eq!(voice.align, OverlayAlign::Right);
+    assert!(!voice.activity_feed_enabled);
+    assert_eq!(voice.activity_feed_duration_sec, 9);
+    assert_eq!(voice.multi_server, model::MultiServerConfig::default());
+
+    let lyrics = &loaded.overlays.lyrics;
+    assert!(lyrics.enabled);
+    assert!(lyrics.visible);
+    assert_eq!(lyrics.x, 640);
+    assert_eq!(lyrics.y, -320);
+    assert_eq!(lyrics.monitor_id.as_deref(), Some("primary"));
+    assert_eq!(lyrics.bg_opacity, 0.77);
+    assert_eq!(lyrics.scale, 1.4);
+    assert_eq!(lyrics.align, OverlayAlign::Right);
+
+    let system = &loaded.system;
+    assert!(system.auto_start);
+    assert!(!system.minimize_to_tray_on_close);
+    assert!(system.close_behavior_remembered);
+    assert!(system.hotkey_enabled);
+    assert_eq!(
+        system.toggle_lock_hotkey.as_deref(),
+        Some("Ctrl+Alt+Shift+F9")
+    );
+    assert_eq!(
+        system.toggle_visibility_hotkey.as_deref(),
+        Some("Ctrl+Alt+Shift+F10")
+    );
+
+    // 原配置各节点逐项保留，磁盘仅追加默认 multiServer 并将 schemaVersion 置 2。
+    let mut expected: Value = serde_json::from_str(LEGACY_V1_SAMPLE)?;
+    expected["schemaVersion"] = json!(2);
+    expected["overlays"]["voice"]["multiServer"] = json!({
+        "enabled": false,
+        "maxVisibleServers": 3,
+        "maxVisibleUsersPerGroup": 5,
+        "maxVisibleUsersTotal": 12,
+    });
+    let first_saved = fs::read(directory.path())?;
+    let saved: Value = serde_json::from_slice(&first_saved)?;
+    assert_eq!(saved, expected);
+    assert_eq!(directory.file_names()?, ["config.json"]);
+
+    // 重新加载有效 v2 不重复迁移、不改写原文件。
+    let reopened = ConfigStore::open_in(&directory.0)?;
+    assert_eq!(reopened.get()?, loaded);
+    assert_eq!(fs::read(directory.path())?, first_saved);
+    let (_, migrated) = decode(&first_saved)?;
+    assert!(!migrated);
+    Ok(())
+}
+
+#[test]
+fn version_two_requires_multi_server_and_strictly_rejects_invalid_shapes(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let defaults = serde_json::to_value(AppConfig::default())?;
+    let mut missing = defaults.clone();
+    missing["overlays"]["voice"]
+        .as_object_mut()
+        .unwrap()
+        .remove("multiServer");
+    assert!(matches!(
+        decode(&serde_json::to_vec(&missing)?),
+        Err(ConfigError::InvalidStructure)
+    ));
+
+    let mut unknown = defaults.clone();
+    unknown["overlays"]["voice"]["multiServer"]["unknown"] = json!(true);
+    assert!(matches!(
+        decode(&serde_json::to_vec(&unknown)?),
+        Err(ConfigError::InvalidStructure)
+    ));
+
+    let mut legacy_with_multi = serde_json::from_str::<Value>(LEGACY_V1_SAMPLE)?;
+    legacy_with_multi["overlays"]["voice"]["multiServer"] =
+        defaults["overlays"]["voice"]["multiServer"].clone();
+    assert!(matches!(
+        decode(&serde_json::to_vec(&legacy_with_multi)?),
+        Err(ConfigError::InvalidStructure)
+    ));
+
+    for (field, bad) in [
+        ("maxVisibleServers", json!(1)),
+        ("maxVisibleServers", json!(6)),
+        ("maxVisibleUsersPerGroup", json!(1)),
+        ("maxVisibleUsersPerGroup", json!(11)),
+        ("maxVisibleUsersTotal", json!(3)),
+        ("maxVisibleUsersTotal", json!(21)),
+    ] {
+        let mut input = defaults.clone();
+        input["overlays"]["voice"]["multiServer"][field] = bad;
+        assert!(
+            matches!(
+                decode(&serde_json::to_vec(&input)?),
+                Err(ConfigError::InvalidField(_))
+            ),
+            "{field}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn newer_versions_leave_disk_untouched() -> Result<(), Box<dyn std::error::Error>> {
     let directory = TestDirectory::new()?;
-    for original in [
-        r#"{"schemaVersion":2,"aFutureField":true}"#,
-        r#"{"schemaVersion":18446744073709551616}"#,
-    ] {
-        fs::write(directory.path(), original)?;
+    let ini_path = directory.0.join("ts3_bridge.ini");
+    let ini_bytes = b"[bridge]\r\nport=23579\r\ntokenDpapi=QUJDREVGR0g=\r\n";
+    fs::write(&ini_path, ini_bytes)?;
+    let mut future = serde_json::to_value(AppConfig::default())?;
+    future["schemaVersion"] = json!(3);
+    let mut future_bytes = serde_json::to_vec_pretty(&future)?;
+    future_bytes.extend_from_slice(b"\n");
+    let originals: Vec<Vec<u8>> = vec![
+        br#"{"schemaVersion":3,"aFutureField":true}"#.to_vec(),
+        br#"{"schemaVersion":18446744073709551616}"#.to_vec(),
+        future_bytes,
+    ];
+    for original in originals {
+        fs::write(directory.path(), &original)?;
         assert!(matches!(
             ConfigStore::open_in(&directory.0),
             Err(ConfigError::FutureVersion)
         ));
-        assert_eq!(fs::read_to_string(directory.path())?, original);
-        assert_eq!(directory.file_names()?, ["config.json"]);
+        assert_eq!(fs::read(directory.path())?, original);
+        assert_eq!(fs::read(&ini_path)?, ini_bytes);
+        let mut names = directory.file_names()?;
+        names.sort();
+        assert_eq!(names, ["config.json", "ts3_bridge.ini"]);
     }
     Ok(())
 }
@@ -210,6 +426,21 @@ fn rejects_out_of_range_fields_and_invalid_color() -> Result<(), Box<dyn std::er
         ("/dataSource/ts3BridgePort", json!(1023)),
         ("/overlays/voice/maxVisibleUsers", json!(2)),
         ("/overlays/voice/maxVisibleUsers", json!(21)),
+        ("/overlays/voice/multiServer/maxVisibleServers", json!(1)),
+        ("/overlays/voice/multiServer/maxVisibleServers", json!(6)),
+        (
+            "/overlays/voice/multiServer/maxVisibleUsersPerGroup",
+            json!(1),
+        ),
+        (
+            "/overlays/voice/multiServer/maxVisibleUsersPerGroup",
+            json!(11),
+        ),
+        ("/overlays/voice/multiServer/maxVisibleUsersTotal", json!(3)),
+        (
+            "/overlays/voice/multiServer/maxVisibleUsersTotal",
+            json!(21),
+        ),
         ("/overlays/voice/bgOpacity", json!(-0.01)),
         ("/overlays/voice/bgOpacity", json!(0.91)),
         ("/overlays/voice/scale", json!(0.74)),
@@ -267,6 +498,7 @@ fn rejects_sensitive_keys_and_runtime_lock_state_at_each_level(
         "/dataSource",
         "/overlays",
         "/overlays/voice",
+        "/overlays/voice/multiServer",
         "/overlays/lyrics",
         "/system",
     ] {
@@ -277,6 +509,9 @@ fn rejects_sensitive_keys_and_runtime_lock_state_at_each_level(
             "clientProof",
             "serverProof",
             "locked",
+            "hidden",
+            "serverUid",
+            "serverUniqueIdentifier",
         ] {
             assert!(defaults
                 .pointer(location)
@@ -347,6 +582,32 @@ fn apply_patch_preserves_latest_position_and_visibility_and_returns_merged_confi
     assert_eq!(store.get()?, merged);
     assert_eq!(ConfigStore::open_in(&directory.0)?.get()?, merged);
 
+    let (merged, rev_multi) = store.apply_patch(AppConfigPatch::from_wire(json!({
+        "overlays": {
+            "voice": {
+                "multiServer": {
+                    "enabled": true,
+                    "maxVisibleServers": 5
+                }
+            }
+        }
+    }))?)?;
+    assert_eq!(rev_multi, rev1 + 1);
+    assert_eq!(
+        merged.overlays.voice.multi_server,
+        model::MultiServerConfig {
+            enabled: true,
+            max_visible_servers: 5,
+            max_visible_users_per_group: 5,
+            max_visible_users_total: 12,
+        }
+    );
+    assert_eq!(merged.overlays.voice.max_visible_users, 12);
+    assert_eq!(merged.overlays.voice.scale, 1.25);
+    assert!(!merged.overlays.voice.visible);
+    assert_eq!(merged.overlays.voice.x, -1920);
+    assert_eq!(ConfigStore::open_in(&directory.0)?.get()?, merged);
+
     let (merged, rev2) = store.apply_patch(AppConfigPatch::from_wire(json!({
         "dataSource": {
             "mode": "ts3",
@@ -354,7 +615,7 @@ fn apply_patch_preserves_latest_position_and_visibility_and_returns_merged_confi
             "ts6Port": 6000
         }
     }))?)?;
-    assert_eq!(rev2, rev1 + 1);
+    assert_eq!(rev2, rev_multi + 1);
     assert_eq!(merged.data_source.mode, model::DataSourceMode::Ts3);
     assert_eq!(
         merged.data_source.default_preferred,
@@ -365,6 +626,8 @@ fn apply_patch_preserves_latest_position_and_visibility_and_returns_merged_confi
     assert!(!merged.overlays.voice.visible);
     assert_eq!(merged.overlays.voice.x, -1920);
     assert_eq!(merged.overlays.voice.scale, 1.25);
+    assert!(merged.overlays.voice.multi_server.enabled);
+    assert_eq!(merged.overlays.voice.multi_server.max_visible_servers, 5);
     assert_eq!(ConfigStore::open_in(&directory.0)?.get()?, merged);
     Ok(())
 }
@@ -492,6 +755,12 @@ fn apply_patch_rejects_out_of_range_unknown_locked_and_secret_fields(
         json!({"overlays": {"voice": {"accentColor": "AA0000"}}}),
         json!({"overlays": {"voice": {"activityFeedDurationSec": 1}}}),
         json!({"overlays": {"voice": {"activityFeedDurationSec": 11}}}),
+        json!({"overlays": {"voice": {"multiServer": {"maxVisibleServers": 1}}}}),
+        json!({"overlays": {"voice": {"multiServer": {"maxVisibleServers": 6}}}}),
+        json!({"overlays": {"voice": {"multiServer": {"maxVisibleUsersPerGroup": 1}}}}),
+        json!({"overlays": {"voice": {"multiServer": {"maxVisibleUsersPerGroup": 11}}}}),
+        json!({"overlays": {"voice": {"multiServer": {"maxVisibleUsersTotal": 3}}}}),
+        json!({"overlays": {"voice": {"multiServer": {"maxVisibleUsersTotal": 21}}}}),
     ] {
         let parsed = AppConfigPatch::from_wire(patch.clone())?;
         assert!(
@@ -518,7 +787,18 @@ fn apply_patch_rejects_out_of_range_unknown_locked_and_secret_fields(
         json!({"overlays": {"voice": {"visible": false}}}),
         json!({"overlays": {"voice": {"tokenDpapi": "secret"}}}),
         json!({"overlays": {"voice": {"apiKey": "secret"}}}),
+        json!({"overlays": {"voice": {"serverUid": "secret"}}}),
+        json!({"overlays": {"voice": {"multiServer": []}}}),
+        json!({"overlays": {"voice": {"multiServer": {"unknown": 1}}}}),
+        json!({"overlays": {"voice": {"multiServer": {"locked": true}}}}),
+        json!({"overlays": {"voice": {"multiServer": {"hidden": true}}}}),
+        json!({"overlays": {"voice": {"multiServer": {"serverUid": "secret"}}}}),
+        json!({"overlays": {"voice": {"multiServer": {"apiKey": "secret"}}}}),
+        json!({"overlays": {"voice": {"multiServer": {"maxVisibleServers": "3"}}}}),
+        json!({"overlays": {"voice": {"multiServer": {"maxVisibleServers": 2.5}}}}),
+        json!({"overlays": {"voice": {"multiServer": {"enabled": "false"}}}}),
         json!({"overlays": {"voice": {"unknown": 1}}}),
+        json!({"schemaVersion": 2}),
         json!({"schemaVersion": 1}),
         json!({"system": {"autoStart": true}}),
         json!({"token": "secret"}),
@@ -534,6 +814,37 @@ fn apply_patch_rejects_out_of_range_unknown_locked_and_secret_fields(
 
     assert_eq!(fs::read(directory.path())?, original);
     assert_eq!(store.get()?, AppConfig::default());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn migration_write_failure_preserves_original_v1_file() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    let directory = TestDirectory::new()?;
+    let original = LEGACY_V1_SAMPLE.as_bytes().to_vec();
+    fs::write(directory.path(), &original)?;
+    let handle = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(directory.path())?;
+    assert!(matches!(
+        ConfigStore::open_in(&directory.0),
+        Err(ConfigError::Io {
+            operation: "原子替换配置",
+            ..
+        })
+    ));
+    assert_eq!(fs::read(directory.path())?, original);
+    assert_eq!(directory.file_names()?, ["config.json"]);
+    drop(handle);
+
+    // 解除占用后同一 v1 文件仍可成功迁移并可重新加载。
+    let store = ConfigStore::open_in(&directory.0)?;
+    assert_eq!(store.get()?.schema_version, 2);
+    assert_eq!(ConfigStore::open_in(&directory.0)?.get()?, store.get()?);
     Ok(())
 }
 

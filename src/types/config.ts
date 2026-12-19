@@ -2,11 +2,14 @@ export type DataSourceMode = "auto" | "ts6" | "ts3";
 export type PreferredSource = "ts6" | "ts3";
 export type OverlayAlign = "left" | "right";
 
-export const CONFIG_SCHEMA_VERSION = 1;
+export const CONFIG_SCHEMA_VERSION = 2;
 
 export const CONFIG_RANGES = {
   port: { min: 1024, max: 65535 },
   maxVisibleUsers: { min: 3, max: 20 },
+  maxVisibleServers: { min: 2, max: 5 },
+  maxVisibleUsersPerGroup: { min: 2, max: 10 },
+  maxVisibleUsersTotal: { min: 4, max: 20 },
   bgOpacity: { min: 0, max: 0.9 },
   scale: { min: 0.75, max: 1.5 },
   activityFeedDurationSec: { min: 2, max: 10 },
@@ -25,6 +28,13 @@ export interface VoiceOverlayPosition {
   monitorId: string | null;
 }
 
+export interface MultiServerConfig {
+  enabled: boolean;
+  maxVisibleServers: number;
+  maxVisibleUsersPerGroup: number;
+  maxVisibleUsersTotal: number;
+}
+
 export interface VoiceOverlayConfig extends VoiceOverlayPosition {
   visible: boolean;
   maxVisibleUsers: number;
@@ -34,6 +44,7 @@ export interface VoiceOverlayConfig extends VoiceOverlayPosition {
   align: OverlayAlign;
   activityFeedEnabled: boolean;
   activityFeedDurationSec: number;
+  multiServer: MultiServerConfig;
 }
 
 export interface LyricsOverlayConfig {
@@ -63,6 +74,13 @@ export interface DataSourceConfigPatch {
   ts6Port?: number;
 }
 
+export interface MultiServerConfigPatch {
+  enabled?: boolean;
+  maxVisibleServers?: number;
+  maxVisibleUsersPerGroup?: number;
+  maxVisibleUsersTotal?: number;
+}
+
 export interface VoiceOverlayConfigPatch {
   maxVisibleUsers?: number;
   bgOpacity?: number;
@@ -71,6 +89,7 @@ export interface VoiceOverlayConfigPatch {
   align?: OverlayAlign;
   activityFeedEnabled?: boolean;
   activityFeedDurationSec?: number;
+  multiServer?: MultiServerConfigPatch;
 }
 
 export interface AppConfigPatch {
@@ -112,6 +131,12 @@ export function createDefaultConfig(): AppConfig {
         align: "left",
         activityFeedEnabled: true,
         activityFeedDurationSec: 4,
+        multiServer: {
+          enabled: false,
+          maxVisibleServers: 3,
+          maxVisibleUsersPerGroup: 5,
+          maxVisibleUsersTotal: 12,
+        },
       },
       lyrics: {
         enabled: false,

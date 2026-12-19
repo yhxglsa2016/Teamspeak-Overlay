@@ -3,12 +3,35 @@ use serde_json::Value;
 
 use super::ConfigError;
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
+pub(super) const LEGACY_SCHEMA_VERSION: u32 = 1;
 const PORT_RANGE: std::ops::RangeInclusive<u16> = 1024..=65535;
 const MAX_VISIBLE_USERS_RANGE: std::ops::RangeInclusive<u8> = 3..=20;
+const MAX_VISIBLE_SERVERS_RANGE: std::ops::RangeInclusive<u8> = 2..=5;
+const MAX_VISIBLE_USERS_PER_GROUP_RANGE: std::ops::RangeInclusive<u8> = 2..=10;
+const MAX_VISIBLE_USERS_TOTAL_RANGE: std::ops::RangeInclusive<u8> = 4..=20;
 const BG_OPACITY_RANGE: std::ops::RangeInclusive<f64> = 0.0..=0.90;
 const SCALE_RANGE: std::ops::RangeInclusive<f64> = 0.75..=1.50;
 const ACTIVITY_FEED_DURATION_RANGE: std::ops::RangeInclusive<u8> = 2..=10;
+
+const CURRENT_OBJECT_PATHS: &[&str] = &[
+    "",
+    "/dataSource",
+    "/overlays",
+    "/overlays/voice",
+    "/overlays/voice/multiServer",
+    "/overlays/lyrics",
+    "/system",
+];
+
+const LEGACY_OBJECT_PATHS: &[&str] = &[
+    "",
+    "/dataSource",
+    "/overlays",
+    "/overlays/voice",
+    "/overlays/lyrics",
+    "/system",
+];
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -75,6 +98,27 @@ pub struct VoiceOverlayConfig {
     pub align: OverlayAlign,
     pub activity_feed_enabled: bool,
     pub activity_feed_duration_sec: u8,
+    pub multi_server: MultiServerConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MultiServerConfig {
+    pub enabled: bool,
+    pub max_visible_servers: u8,
+    pub max_visible_users_per_group: u8,
+    pub max_visible_users_total: u8,
+}
+
+impl Default for MultiServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_visible_servers: 3,
+            max_visible_users_per_group: 5,
+            max_visible_users_total: 12,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -169,6 +213,22 @@ pub struct VoiceOverlayPatch {
     pub activity_feed_enabled: Option<bool>,
     #[serde(default)]
     pub activity_feed_duration_sec: Option<u8>,
+    #[serde(default)]
+    pub multi_server: Option<MultiServerPatch>,
+}
+
+/// 多服务器设置的部分补丁，字段名与 [`MultiServerConfig`] 一致。
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MultiServerPatch {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub max_visible_servers: Option<u8>,
+    #[serde(default)]
+    pub max_visible_users_per_group: Option<u8>,
+    #[serde(default)]
+    pub max_visible_users_total: Option<u8>,
 }
 
 impl AppConfigPatch {
@@ -186,6 +246,11 @@ impl AppConfigPatch {
             if let Some(voice) = overlays.get("voice") {
                 if !voice.is_object() {
                     return Err(ConfigError::InvalidStructure);
+                }
+                if let Some(multi_server) = voice.get("multiServer") {
+                    if !multi_server.is_object() {
+                        return Err(ConfigError::InvalidStructure);
+                    }
                 }
             }
         }
@@ -227,6 +292,22 @@ impl AppConfigPatch {
             if let Some(activity_feed_duration_sec) = voice.activity_feed_duration_sec {
                 target.activity_feed_duration_sec = activity_feed_duration_sec;
             }
+            if let Some(multi_server) = &voice.multi_server {
+                let target = &mut target.multi_server;
+                if let Some(enabled) = multi_server.enabled {
+                    target.enabled = enabled;
+                }
+                if let Some(max_visible_servers) = multi_server.max_visible_servers {
+                    target.max_visible_servers = max_visible_servers;
+                }
+                if let Some(max_visible_users_per_group) = multi_server.max_visible_users_per_group
+                {
+                    target.max_visible_users_per_group = max_visible_users_per_group;
+                }
+                if let Some(max_visible_users_total) = multi_server.max_visible_users_total {
+                    target.max_visible_users_total = max_visible_users_total;
+                }
+            }
         }
     }
 }
@@ -254,6 +335,7 @@ impl Default for AppConfig {
                     align: OverlayAlign::Left,
                     activity_feed_enabled: true,
                     activity_feed_duration_sec: 4,
+                    multi_server: MultiServerConfig::default(),
                 },
                 lyrics: LyricsOverlayConfig {
                     enabled: false,
@@ -286,67 +368,194 @@ impl AppConfig {
 
     pub(super) fn require_wire_objects(value: &Value) -> Result<(), ConfigError> {
         // Serde's derived struct deserializer also accepts positional arrays.
-        for path in [
-            "",
-            "/dataSource",
-            "/overlays",
-            "/overlays/voice",
-            "/overlays/lyrics",
-            "/system",
-        ] {
-            if !value.pointer(path).is_some_and(Value::is_object) {
-                return Err(ConfigError::InvalidStructure);
-            }
-        }
-        Ok(())
+        require_objects(value, CURRENT_OBJECT_PATHS)
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        let source = &self.data_source;
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(ConfigError::InvalidField("schemaVersion"));
+        }
         let voice = &self.overlays.voice;
-        let lyrics = &self.overlays.lyrics;
-        let valid_accent = voice.accent_color.len() == 7
-            && voice.accent_color.starts_with('#')
-            && voice.accent_color.as_bytes()[1..]
-                .iter()
-                .all(u8::is_ascii_hexdigit);
-
+        validate_common(
+            &self.data_source,
+            &self.overlays.lyrics,
+            voice.max_visible_users,
+            voice.bg_opacity,
+            voice.scale,
+            &voice.accent_color,
+            voice.activity_feed_duration_sec,
+        )?;
+        let multi_server = &voice.multi_server;
         for (valid, field) in [
-            (self.schema_version == SCHEMA_VERSION, "schemaVersion"),
-            (PORT_RANGE.contains(&source.ts6_port), "dataSource.ts6Port"),
             (
-                PORT_RANGE.contains(&source.ts3_bridge_port),
-                "dataSource.ts3BridgePort",
+                MAX_VISIBLE_SERVERS_RANGE.contains(&multi_server.max_visible_servers),
+                "overlays.voice.multiServer.maxVisibleServers",
             ),
             (
-                source.ts6_port != source.ts3_bridge_port,
-                "dataSource.ts6Port / dataSource.ts3BridgePort",
+                MAX_VISIBLE_USERS_PER_GROUP_RANGE
+                    .contains(&multi_server.max_visible_users_per_group),
+                "overlays.voice.multiServer.maxVisibleUsersPerGroup",
             ),
             (
-                MAX_VISIBLE_USERS_RANGE.contains(&voice.max_visible_users),
-                "overlays.voice.maxVisibleUsers",
+                MAX_VISIBLE_USERS_TOTAL_RANGE.contains(&multi_server.max_visible_users_total),
+                "overlays.voice.multiServer.maxVisibleUsersTotal",
             ),
-            (
-                BG_OPACITY_RANGE.contains(&voice.bg_opacity),
-                "overlays.voice.bgOpacity",
-            ),
-            (SCALE_RANGE.contains(&voice.scale), "overlays.voice.scale"),
-            (valid_accent, "overlays.voice.accentColor"),
-            (
-                ACTIVITY_FEED_DURATION_RANGE.contains(&voice.activity_feed_duration_sec),
-                "overlays.voice.activityFeedDurationSec",
-            ),
-            (
-                BG_OPACITY_RANGE.contains(&lyrics.bg_opacity),
-                "overlays.lyrics.bgOpacity",
-            ),
-            (SCALE_RANGE.contains(&lyrics.scale), "overlays.lyrics.scale"),
         ] {
             if !valid {
                 return Err(ConfigError::InvalidField(field));
             }
         }
         Ok(())
+    }
+}
+
+fn require_objects(value: &Value, paths: &[&str]) -> Result<(), ConfigError> {
+    for path in paths {
+        if !value.pointer(path).is_some_and(Value::is_object) {
+            return Err(ConfigError::InvalidStructure);
+        }
+    }
+    Ok(())
+}
+
+fn validate_common(
+    source: &DataSourceConfig,
+    lyrics: &LyricsOverlayConfig,
+    max_visible_users: u8,
+    bg_opacity: f64,
+    scale: f64,
+    accent_color: &str,
+    activity_feed_duration_sec: u8,
+) -> Result<(), ConfigError> {
+    let valid_accent = accent_color.len() == 7
+        && accent_color.starts_with('#')
+        && accent_color.as_bytes()[1..]
+            .iter()
+            .all(u8::is_ascii_hexdigit);
+    for (valid, field) in [
+        (PORT_RANGE.contains(&source.ts6_port), "dataSource.ts6Port"),
+        (
+            PORT_RANGE.contains(&source.ts3_bridge_port),
+            "dataSource.ts3BridgePort",
+        ),
+        (
+            source.ts6_port != source.ts3_bridge_port,
+            "dataSource.ts6Port / dataSource.ts3BridgePort",
+        ),
+        (
+            MAX_VISIBLE_USERS_RANGE.contains(&max_visible_users),
+            "overlays.voice.maxVisibleUsers",
+        ),
+        (
+            BG_OPACITY_RANGE.contains(&bg_opacity),
+            "overlays.voice.bgOpacity",
+        ),
+        (SCALE_RANGE.contains(&scale), "overlays.voice.scale"),
+        (valid_accent, "overlays.voice.accentColor"),
+        (
+            ACTIVITY_FEED_DURATION_RANGE.contains(&activity_feed_duration_sec),
+            "overlays.voice.activityFeedDurationSec",
+        ),
+        (
+            BG_OPACITY_RANGE.contains(&lyrics.bg_opacity),
+            "overlays.lyrics.bgOpacity",
+        ),
+        (SCALE_RANGE.contains(&lyrics.scale), "overlays.lyrics.scale"),
+    ] {
+        if !valid {
+            return Err(ConfigError::InvalidField(field));
+        }
+    }
+    Ok(())
+}
+
+/// `schemaVersion: 1` 的独立配置模型：仅用于读取旧配置并在显式 `v1 → v2` 迁移前严格校验，
+/// 不包含 v2 新增的 `overlays.voice.multiServer`。
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct LegacyV1AppConfig {
+    pub schema_version: u32,
+    pub data_source: DataSourceConfig,
+    pub overlays: LegacyV1OverlaysConfig,
+    pub system: SystemConfig,
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct LegacyV1OverlaysConfig {
+    pub voice: LegacyV1VoiceOverlayConfig,
+    pub lyrics: LyricsOverlayConfig,
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct LegacyV1VoiceOverlayConfig {
+    pub visible: bool,
+    pub x: i32,
+    pub y: i32,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub monitor_id: Option<String>,
+    pub max_visible_users: u8,
+    pub bg_opacity: f64,
+    pub scale: f64,
+    pub accent_color: String,
+    pub align: OverlayAlign,
+    pub activity_feed_enabled: bool,
+    pub activity_feed_duration_sec: u8,
+}
+
+impl LegacyV1AppConfig {
+    pub(super) fn from_wire(value: Value) -> Result<Self, ConfigError> {
+        require_objects(&value, LEGACY_OBJECT_PATHS)?;
+        serde_json::from_value(value).map_err(|_| ConfigError::InvalidStructure)
+    }
+
+    pub(super) fn from_slice(bytes: &[u8], value: &Value) -> Result<Self, ConfigError> {
+        require_objects(value, LEGACY_OBJECT_PATHS)?;
+        // Parse the original bytes so duplicate fields cannot mask invalid input.
+        serde_json::from_slice(bytes).map_err(|_| ConfigError::InvalidStructure)
+    }
+
+    pub(super) fn validate(&self) -> Result<(), ConfigError> {
+        if self.schema_version != LEGACY_SCHEMA_VERSION {
+            return Err(ConfigError::InvalidField("schemaVersion"));
+        }
+        let voice = &self.overlays.voice;
+        validate_common(
+            &self.data_source,
+            &self.overlays.lyrics,
+            voice.max_visible_users,
+            voice.bg_opacity,
+            voice.scale,
+            &voice.accent_color,
+            voice.activity_feed_duration_sec,
+        )
+    }
+
+    pub(super) fn migrate(self) -> AppConfig {
+        let voice = self.overlays.voice;
+        AppConfig {
+            schema_version: SCHEMA_VERSION,
+            data_source: self.data_source,
+            overlays: OverlaysConfig {
+                voice: VoiceOverlayConfig {
+                    visible: voice.visible,
+                    x: voice.x,
+                    y: voice.y,
+                    monitor_id: voice.monitor_id,
+                    max_visible_users: voice.max_visible_users,
+                    bg_opacity: voice.bg_opacity,
+                    scale: voice.scale,
+                    accent_color: voice.accent_color,
+                    align: voice.align,
+                    activity_feed_enabled: voice.activity_feed_enabled,
+                    activity_feed_duration_sec: voice.activity_feed_duration_sec,
+                    multi_server: MultiServerConfig::default(),
+                },
+                lyrics: self.overlays.lyrics,
+            },
+            system: self.system,
+        }
     }
 }
 

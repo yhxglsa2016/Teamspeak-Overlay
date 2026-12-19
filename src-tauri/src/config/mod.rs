@@ -14,11 +14,11 @@ use std::{
 use serde_json::Value;
 use thiserror::Error;
 
-use model::SCHEMA_VERSION;
 pub use model::{
     AppConfig, AppConfigPatch, OverlayAlign, PreferredSource, SystemConfig, VoiceOverlayConfig,
     VoiceOverlayPosition,
 };
+use model::{LegacyV1AppConfig, LEGACY_SCHEMA_VERSION, SCHEMA_VERSION};
 use persistence::{backup_corrupt, write_atomic};
 
 #[derive(Debug, Error)]
@@ -180,36 +180,83 @@ impl ConfigStore {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SchemaVersion {
+    LegacyFill,
+    LegacyV1,
+    CurrentV2,
+}
+
+fn resolve_schema_version(
+    fields: &serde_json::Map<String, Value>,
+) -> Result<SchemaVersion, ConfigError> {
+    match fields.get("schemaVersion") {
+        None => Ok(SchemaVersion::LegacyFill),
+        Some(value) => match value.as_u64() {
+            Some(0) => Ok(SchemaVersion::LegacyFill),
+            Some(version) if version == u64::from(LEGACY_SCHEMA_VERSION) => {
+                Ok(SchemaVersion::LegacyV1)
+            }
+            Some(version) if version == u64::from(SCHEMA_VERSION) => Ok(SchemaVersion::CurrentV2),
+            Some(version) if version > u64::from(SCHEMA_VERSION) => Err(ConfigError::FutureVersion),
+            _ if value
+                .as_f64()
+                .is_some_and(|version| version > f64::from(SCHEMA_VERSION)) =>
+            {
+                Err(ConfigError::FutureVersion)
+            }
+            _ => Err(ConfigError::InvalidStructure),
+        },
+    }
+}
+
 fn decode(bytes: &[u8]) -> Result<(AppConfig, bool), ConfigError> {
     let fields: serde_json::Map<String, Value> =
         serde_json::from_slice(bytes).map_err(|_| ConfigError::InvalidStructure)?;
-    let version = fields.get("schemaVersion").unwrap_or(&Value::Null);
-    let migrated = match version.as_u64() {
-        Some(version) if version == u64::from(SCHEMA_VERSION) => false,
-        Some(0) => true,
-        None if !fields.contains_key("schemaVersion") => true,
-        _ if version
-            .as_f64()
-            .is_some_and(|v| v > f64::from(SCHEMA_VERSION)) =>
-        {
-            return Err(ConfigError::FutureVersion);
+    // Check version before any legacy fill or corruption recovery: future versions are
+    // preserved byte-for-byte and never backed up, rewritten or re-derived.
+    let schema_version = resolve_schema_version(&fields)?;
+    let value = Value::Object(fields);
+    match schema_version {
+        SchemaVersion::CurrentV2 => {
+            AppConfig::require_wire_objects(&value)?;
+            // Validate the original bytes so duplicate fields cannot mask invalid input.
+            let config: AppConfig =
+                serde_json::from_slice(bytes).map_err(|_| ConfigError::InvalidStructure)?;
+            config.validate()?;
+            Ok((config, false))
         }
-        _ => return Err(ConfigError::InvalidStructure),
-    };
-    let mut value = Value::Object(fields);
-    let config = if migrated {
-        value["schemaVersion"] = SCHEMA_VERSION.into();
-        let defaults =
-            serde_json::to_value(AppConfig::default()).map_err(|_| ConfigError::Encoding)?;
-        fill_missing(&mut value, defaults);
-        AppConfig::from_wire(value)?
-    } else {
-        AppConfig::require_wire_objects(&value)?;
-        // Validate the original so duplicate fields cannot mask invalid input.
-        serde_json::from_slice(bytes).map_err(|_| ConfigError::InvalidStructure)?
-    };
-    config.validate()?;
-    Ok((config, migrated))
+        SchemaVersion::LegacyV1 | SchemaVersion::LegacyFill => {
+            let legacy = if matches!(schema_version, SchemaVersion::LegacyFill) {
+                let mut value = value;
+                value["schemaVersion"] = LEGACY_SCHEMA_VERSION.into();
+                fill_missing(&mut value, legacy_v1_defaults()?);
+                LegacyV1AppConfig::from_wire(value)?
+            } else {
+                LegacyV1AppConfig::from_slice(bytes, &value)?
+            };
+            // Validate with the independent v1 model before explicitly migrating to v2.
+            legacy.validate()?;
+            let migrated = legacy.migrate();
+            migrated.validate()?;
+            Ok((migrated, true))
+        }
+    }
+}
+
+/// v1 旧配置补齐缺失字段时使用的默认值：与 v2 默认配置共用同一事实来源，
+/// 但不包含 v2 新增的 `overlays.voice.multiServer`。
+fn legacy_v1_defaults() -> Result<Value, ConfigError> {
+    let mut value =
+        serde_json::to_value(AppConfig::default()).map_err(|_| ConfigError::Encoding)?;
+    value["schemaVersion"] = LEGACY_SCHEMA_VERSION.into();
+    if let Some(voice) = value
+        .pointer_mut("/overlays/voice")
+        .and_then(Value::as_object_mut)
+    {
+        voice.remove("multiServer");
+    }
+    Ok(value)
 }
 
 fn fill_missing(value: &mut Value, defaults: Value) {

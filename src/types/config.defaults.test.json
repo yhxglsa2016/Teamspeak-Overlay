@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "dataSource": {
     "mode": "auto",
     "defaultPreferred": "ts6",
@@ -18,7 +18,13 @@
       "accentColor": "#22C55E",
       "align": "left",
       "activityFeedEnabled": true,
-      "activityFeedDurationSec": 4
+      "activityFeedDurationSec": 4,
+      "multiServer": {
+        "enabled": false,
+        "maxVisibleServers": 3,
+        "maxVisibleUsersPerGroup": 5,
+        "maxVisibleUsersTotal": 12
+      }
     },
     "lyrics": {
       "enabled": false,
