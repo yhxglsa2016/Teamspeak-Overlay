@@ -20,6 +20,38 @@ export interface RecordingEvent {
 export const HOTKEY_RECORDING_EVENT = "system://hotkey-recording";
 export const SYSTEM_STATUS_EVENT = "system://status";
 export const INVALID_SHORTCUT = "请输入 Ctrl、Alt 或 Shift 加一个有效主键的组合";
+export const NUMPAD_UNSUPPORTED = "暂不支持小键盘按键，请使用主键盘区按键";
+
+export function createRecordingRequests(setNative: (session: number, active: boolean) => Promise<void>) {
+  let queue = Promise.resolve();
+  let nativeSession: number | null = null;
+
+  function enqueue(operation: () => Promise<void>) {
+    const result = queue.then(operation);
+    queue = result.catch(() => undefined);
+    return result;
+  }
+
+  async function stop(session: number) {
+    if (nativeSession !== session) return;
+    await setNative(session, false);
+    nativeSession = null;
+  }
+
+  return {
+    start(session: number, isCurrent: () => boolean) {
+      return enqueue(async () => {
+        if (!isCurrent()) return;
+        nativeSession = session;
+        await setNative(session, true);
+        if (!isCurrent()) await stop(session);
+      });
+    },
+    stop(session: number) {
+      return enqueue(() => stop(session));
+    },
+  };
+}
 
 const MODIFIERS = ["Ctrl", "Alt", "Shift"];
 const NAMED_KEYS = [
@@ -39,7 +71,7 @@ export function normalizeShortcut(value: string): string | null {
 }
 
 type RecordingKey =
-  | { kind: "ignore" | "cancel" | "invalid" }
+  | { kind: "ignore" | "cancel" | "invalid" | "numpad" }
   | { kind: "shortcut"; shortcut: string };
 
 export function interpretRecordingKey(
@@ -50,6 +82,7 @@ export function interpretRecordingKey(
   if (event.repeat || event.isComposing || ["Control", "Alt", "Shift", "Meta", "AltGraph"].includes(event.key)) {
     return { kind: "ignore" };
   }
+  if (event.code.startsWith("Numpad")) return { kind: "numpad" };
   if (event.metaKey || event.getModifierState("AltGraph")) return { kind: "invalid" };
 
   const modifiers = [];

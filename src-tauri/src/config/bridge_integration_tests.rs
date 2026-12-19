@@ -195,7 +195,7 @@ fn ts3_same_voice_session_snapshot_talk_preempts_ts6() {
 #[tokio::test]
 async fn ts3_overflow_recovery_snapshot_with_new_talk_round_preempts_ts6() {
     let directory = TestDirectory::new().unwrap();
-    let port = free_port_excluding(&[5899]).unwrap();
+    let port = allocate_test_port(&[5899]).unwrap();
     let (coordinator, clock) = timed_dual_source();
     let bridge = start_bridge(directory.path(), &config_with_bridge_port(port), &coordinator);
     let mut plugin = PluginPeer::authenticate(connect_port(port).await, &bridge).await;
@@ -245,7 +245,7 @@ async fn ts3_busy_handshake_during_chunk_sync_preserves_original_talk_deadline()
     use crate::sources::ts3::BridgeEvent;
 
     let directory = TestDirectory::new().unwrap();
-    let port = free_port_excluding(&[5899]).unwrap();
+    let port = allocate_test_port(&[5899]).unwrap();
     let (coordinator, clock) = timed_dual_source();
     let driver = Mutex::new(Ts3Runtime::new(Arc::clone(&coordinator)));
     let finished = Arc::new(AtomicU64::new(0));
@@ -351,8 +351,8 @@ fn ts3_silent_channel_or_tab_reset_rearbitrates_after_hold() {
 #[tokio::test]
 async fn bridge_to_store_snapshots_deltas_activity_disconnect_and_c02() {
     let directory = TestDirectory::new().unwrap();
-    let first = free_port_excluding(&[5899]).unwrap();
-    let second = free_port_excluding(&[5899, first]).unwrap();
+    let first = allocate_test_port(&[5899]).unwrap();
+    let second = allocate_test_port(&[5899, first]).unwrap();
     let config = setup_store(directory.path(), first).unwrap();
     let activity = Arc::new(Mutex::new(Vec::new()));
     let output = Arc::clone(&activity);
@@ -489,7 +489,7 @@ async fn a01_ts6_websocket_ts3_tcp_and_mock_share_one_store() {
         .await
         .unwrap();
     let ts6_port = listener.local_addr().unwrap().port();
-    let ts3_port = free_port_excluding(&[ts6_port]).unwrap();
+    let ts3_port = allocate_test_port(&[ts6_port]).unwrap();
     let clock = Arc::new(AtomicU64::new(1000));
     let now = Arc::clone(&clock);
     let activity = Arc::new(AtomicU64::new(0));

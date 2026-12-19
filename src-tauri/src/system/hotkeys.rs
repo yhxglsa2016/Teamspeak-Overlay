@@ -30,6 +30,7 @@ const NAMED_KEYS: &[(&str, u16)] = &[
     ("Up", VK_UP),
 ];
 const INVALID: &str = "请输入 Ctrl、Alt 或 Shift 加一个有效主键的组合";
+const NUMPAD_UNSUPPORTED: &str = "暂不支持小键盘按键，请使用主键盘区按键";
 
 impl FromStr for Hotkey {
     type Err = &'static str;
@@ -39,6 +40,9 @@ impl FromStr for Hotkey {
             .split('+')
             .map(|part| part.trim().to_ascii_uppercase());
         let key = parts.next_back().ok_or(INVALID)?;
+        if key.starts_with("NUMPAD") {
+            return Err(NUMPAD_UNSUPPORTED);
+        }
         let mut modifiers = 0;
         for part in parts {
             let modifier = match part.as_str() {
@@ -142,6 +146,7 @@ pub(super) struct Hotkeys<B> {
     backend: B,
     registered: BTreeMap<Hotkey, i32>,
     active: Bindings,
+    recovery_error: Option<String>,
     next_id: i32,
 }
 
@@ -151,8 +156,20 @@ impl<B: HotkeyBackend> Hotkeys<B> {
             backend,
             registered: BTreeMap::new(),
             active: Bindings::default(),
+            recovery_error: None,
             next_id: 1,
         }
+    }
+
+    pub(super) fn recovery_error(&self) -> Option<&str> {
+        self.recovery_error.as_deref()
+    }
+
+    pub(super) fn show_active_bindings(&self, config: &mut SystemConfig) {
+        let [lock, visibility] = self.active.0;
+        config.hotkey_enabled = lock.is_some() || visibility.is_some();
+        config.toggle_lock_hotkey = lock.map(|key| key.to_string());
+        config.toggle_visibility_hotkey = visibility.map(|key| key.to_string());
     }
 
     pub(super) fn action(&self, id: i32) -> Option<(Action, Hotkey)> {
@@ -212,25 +229,54 @@ impl<B: HotkeyBackend> Hotkeys<B> {
         if let Err(error) = result {
             return Err(match self.remove_unused(original) {
                 Ok(()) => error,
-                Err(cleanup) => format!("{error}；释放新增快捷键失败：{cleanup}"),
+                Err(cleanup) => {
+                    let error = format!("{error}；释放新增快捷键失败：{cleanup}");
+                    self.record_recovery_error(&error);
+                    error
+                }
             });
         }
         if let Err(mut error) = self.remove_unused(next) {
-            if let Err(rollback) = restore_config() {
-                error.push_str(&format!("；恢复快捷键配置失败：{rollback}"));
-            }
-            for key in original.keys() {
-                if let Err(rollback) = self.register(key) {
-                    error.push_str(&format!("；恢复原有快捷键失败：{rollback}"));
+            let mut degraded = false;
+            let persisted = match restore_config() {
+                Ok(()) => {
+                    for key in original.keys() {
+                        if let Err(rollback) = self.register(key) {
+                            error.push_str(&format!("；恢复原有快捷键失败：{rollback}"));
+                            degraded = true;
+                        }
+                    }
+                    original
                 }
+                Err(rollback) => {
+                    error.push_str(&format!("；恢复快捷键配置失败：{rollback}"));
+                    degraded = true;
+                    next
+                }
+            };
+            if let Err(cleanup) = self.remove_unused(persisted) {
+                error.push_str(&format!("；释放多余快捷键失败：{cleanup}"));
+                degraded = true;
             }
-            if let Err(cleanup) = self.remove_unused(original) {
-                error.push_str(&format!("；释放新增快捷键失败：{cleanup}"));
+            self.active = Bindings(
+                persisted
+                    .0
+                    .map(|key| key.filter(|key| self.registered.contains_key(key))),
+            );
+            if degraded {
+                self.record_recovery_error(&error);
             }
             return Err(error);
         }
         self.active = next;
+        self.recovery_error = None;
         Ok(())
+    }
+
+    fn record_recovery_error(&mut self, error: &str) {
+        self.recovery_error = Some(format!(
+            "快捷键未能完整恢复，当前显示实际生效的组合。{error}"
+        ));
     }
 
     pub(super) fn shutdown(&mut self) -> Result<(), String> {
@@ -272,6 +318,14 @@ mod tests {
 
     fn key(value: &str) -> Hotkey {
         value.parse().unwrap()
+    }
+
+    #[test]
+    fn rejects_numpad_bindings_and_preserves_main_keyboard_digits() {
+        assert_eq!(key("Ctrl+1").key, u16::from(b'1'));
+        for value in ["Ctrl+Numpad1", "Shift+numpad0", "Alt+NumpadEnter"] {
+            assert_eq!(value.parse::<Hotkey>(), Err(NUMPAD_UNSUPPORTED), "{value}");
+        }
     }
 
     #[test]
@@ -385,11 +439,94 @@ mod tests {
         );
         assert_eq!(saved.get(), old);
         assert_eq!(hotkeys.active, old);
+        assert!(hotkeys.recovery_error().is_none());
         assert_eq!(hotkeys.backend.active.len(), 2);
         for key in old.keys() {
             let id = hotkeys.registered[&key];
             assert_eq!(hotkeys.backend.active[&id], key);
         }
+    }
+
+    #[test]
+    fn failed_unregistration_and_reregistration_only_keep_the_surviving_action() {
+        let lock = key("Ctrl+A");
+        let visibility = key("Alt+B");
+        let old = Bindings([Some(lock), Some(visibility)]);
+        let saved = std::cell::Cell::new(old);
+        let next = Bindings([Some(key("Ctrl+C")), None]);
+        let mut hotkeys = Hotkeys::new(FakeOs::default());
+        hotkeys.replace(old, || Ok(()), || Ok(())).unwrap();
+        hotkeys.backend.fail_unregister = Some(1);
+        hotkeys.backend.occupied = Some(visibility);
+
+        let result = hotkeys.replace(
+            next,
+            || {
+                saved.set(next);
+                Ok(())
+            },
+            || {
+                saved.set(old);
+                Ok(())
+            },
+        );
+        assert!(result.unwrap_err().contains("恢复原有快捷键失败"));
+        assert_eq!(hotkeys.active, Bindings([Some(lock), None]));
+        assert_eq!(hotkeys.backend.active, BTreeMap::from([(1, lock)]));
+        assert_eq!(hotkeys.action(1), Some((Action::ToggleLock, lock)));
+        assert!(hotkeys.action(2).is_none());
+        assert_eq!(saved.get(), old);
+        assert!(hotkeys
+            .recovery_error()
+            .unwrap()
+            .contains("恢复原有快捷键失败"));
+        let mut displayed = SystemConfig {
+            toggle_visibility_hotkey: Some(visibility.to_string()),
+            ..crate::config::AppConfig::default().system
+        };
+        hotkeys.show_active_bindings(&mut displayed);
+        assert!(displayed.hotkey_enabled);
+        assert_eq!(displayed.toggle_lock_hotkey.as_deref(), Some("Ctrl+A"));
+        assert!(displayed.toggle_visibility_hotkey.is_none());
+    }
+
+    #[test]
+    fn failed_unregistration_and_config_restore_keep_the_committed_candidate_actions() {
+        let lock = key("Ctrl+A");
+        let replacement = key("Ctrl+C");
+        let old = Bindings([Some(lock), Some(key("Alt+B"))]);
+        let next = Bindings([Some(replacement), None]);
+        let saved = std::cell::Cell::new(old);
+        let mut hotkeys = Hotkeys::new(FakeOs::default());
+        hotkeys.replace(old, || Ok(()), || Ok(())).unwrap();
+        hotkeys.backend.fail_unregister = Some(1);
+
+        let result = hotkeys.replace(
+            next,
+            || {
+                saved.set(next);
+                Ok(())
+            },
+            || Err("配置写入失败".into()),
+        );
+        assert!(result.unwrap_err().contains("恢复快捷键配置失败"));
+        assert_eq!(saved.get(), next);
+        assert_eq!(hotkeys.active, next);
+        assert_eq!(
+            hotkeys.backend.active,
+            BTreeMap::from([(1, lock), (3, replacement)])
+        );
+        assert!(hotkeys.action(1).is_none());
+        assert_eq!(hotkeys.action(3), Some((Action::ToggleLock, replacement)));
+        assert!(hotkeys
+            .recovery_error()
+            .unwrap()
+            .contains("恢复快捷键配置失败"));
+
+        hotkeys.backend.fail_unregister = None;
+        hotkeys.replace(next, || Ok(()), || Ok(())).unwrap();
+        assert!(hotkeys.recovery_error().is_none());
+        assert_eq!(hotkeys.backend.active, BTreeMap::from([(3, replacement)]));
     }
 
     #[test]

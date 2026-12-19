@@ -731,7 +731,7 @@ mod tests {
     };
     use std::{
         net::{SocketAddr, TcpListener as StdTcpListener},
-        sync::Mutex,
+        sync::{atomic::AtomicU16, Mutex},
         time::Duration,
     };
     use tokio::{
@@ -741,6 +741,7 @@ mod tests {
     };
 
     static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    static NEXT_TEST_PORT: AtomicU16 = AtomicU16::new(20_000);
     const CLIENT_NONCE: &str = "00112233445566778899aabbccddeeff";
 
     struct TestDirectory(PathBuf);
@@ -772,16 +773,46 @@ mod tests {
         }
     }
 
-    fn free_port_excluding(excluded: &[u16]) -> io::Result<u16> {
+    fn allocate_test_port(excluded: &[u16]) -> io::Result<u16> {
+        // Keep a distinct port for each test even between the probe and the actual bind.
+        // This range also avoids the default dynamic client-port range on Windows.
         for _ in 0..64 {
-            let listener = StdTcpListener::bind(("127.0.0.1", 0))?;
-            let port = listener.local_addr()?.port();
-            drop(listener);
-            if port >= BRIDGE_PORT_MIN && !excluded.contains(&port) {
-                return Ok(port);
+            let port = NEXT_TEST_PORT.fetch_add(1, Ordering::Relaxed);
+            if port >= 30_000 {
+                break;
+            }
+            if excluded.contains(&port) {
+                continue;
+            }
+            match StdTcpListener::bind(("127.0.0.1", port)) {
+                Ok(_) => return Ok(port),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                    ) => {}
+                Err(error) => return Err(error),
             }
         }
         Err(io::Error::other("无法获取空闲测试端口"))
+    }
+
+    #[test]
+    fn parallel_test_port_allocations_do_not_reuse_released_probes() -> io::Result<()> {
+        let ports = std::thread::scope(|scope| {
+            let allocations: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| allocate_test_port(&[])))
+                .collect();
+            allocations
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect::<io::Result<Vec<_>>>()
+        })?;
+        assert_eq!(
+            ports.iter().collect::<std::collections::HashSet<_>>().len(),
+            ports.len()
+        );
+        Ok(())
     }
 
     fn config_with_bridge_port(port: u16) -> AppConfig {
@@ -963,7 +994,7 @@ mod tests {
     async fn initialization_derives_ini_with_base64_dpapi_and_restricted_acl(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let directory = TestDirectory::new()?;
-        let port = free_port_excluding(&[])?;
+        let port = allocate_test_port(&[])?;
         let store = setup_store(directory.path(), port)?;
         let config = store.get()?;
         let runtime = BridgeRuntime::initialize_in(directory.path(), &config, |_| {})?;
@@ -1047,7 +1078,7 @@ mod tests {
         ));
 
         let directory = TestDirectory::new()?;
-        let port_a = free_port_excluding(&[occupied_port])?;
+        let port_a = allocate_test_port(&[occupied_port])?;
         let store = setup_store(directory.path(), port_a)?;
         let runtime = BridgeRuntime::initialize_in(directory.path(), &store.get()?, |_| {})?;
         let ini_path = directory.path().join(TS3_BRIDGE_INI_FILE);
@@ -1071,8 +1102,8 @@ mod tests {
     async fn switch_port_activates_new_listener_releases_old_and_syncs_files(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let directory = TestDirectory::new()?;
-        let port_a = free_port_excluding(&[])?;
-        let port_b = free_port_excluding(&[port_a])?;
+        let port_a = allocate_test_port(&[])?;
+        let port_b = allocate_test_port(&[port_a])?;
         let store = setup_store(directory.path(), port_a)?;
         let runtime = BridgeRuntime::initialize_in(directory.path(), &store.get()?, |_| {})?;
         let ini_path = directory.path().join(TS3_BRIDGE_INI_FILE);
@@ -1113,7 +1144,7 @@ mod tests {
     async fn switch_port_rejects_ts6_conflict_and_leaves_state_untouched(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let directory = TestDirectory::new()?;
-        let port_a = free_port_excluding(&[5899])?;
+        let port_a = allocate_test_port(&[5899])?;
         let store = setup_store(directory.path(), port_a)?;
         let runtime = BridgeRuntime::initialize_in(directory.path(), &store.get()?, |_| {})?;
         let ini_path = directory.path().join(TS3_BRIDGE_INI_FILE);
@@ -1137,8 +1168,8 @@ mod tests {
     async fn ini_write_failure_rolls_back_config_and_ini_and_keeps_old_listener(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let directory = TestDirectory::new()?;
-        let port_a = free_port_excluding(&[])?;
-        let port_b = free_port_excluding(&[port_a])?;
+        let port_a = allocate_test_port(&[])?;
+        let port_b = allocate_test_port(&[port_a])?;
         let store = setup_store(directory.path(), port_a)?;
         let runtime = BridgeRuntime::initialize_in(directory.path(), &store.get()?, |_| {})?;
         let ini_path = directory.path().join(TS3_BRIDGE_INI_FILE);
@@ -1179,8 +1210,8 @@ mod tests {
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
         let directory = TestDirectory::new()?;
-        let port_a = free_port_excluding(&[])?;
-        let port_b = free_port_excluding(&[port_a])?;
+        let port_a = allocate_test_port(&[])?;
+        let port_b = allocate_test_port(&[port_a])?;
         let store = setup_store(directory.path(), port_a)?;
         let runtime = BridgeRuntime::initialize_in(directory.path(), &store.get()?, |_| {})?;
         let ini_path = directory.path().join(TS3_BRIDGE_INI_FILE);
@@ -1208,7 +1239,7 @@ mod tests {
     #[tokio::test]
     async fn startup_self_heals_missing_ini() -> Result<(), Box<dyn std::error::Error>> {
         let directory = TestDirectory::new()?;
-        let port = free_port_excluding(&[])?;
+        let port = allocate_test_port(&[])?;
         let store = setup_store(directory.path(), port)?;
         let ini_path = directory.path().join(TS3_BRIDGE_INI_FILE);
         assert!(!ini_path.exists());
@@ -1227,8 +1258,8 @@ mod tests {
     async fn startup_self_heals_port_drift_preserving_key() -> Result<(), Box<dyn std::error::Error>>
     {
         let directory = TestDirectory::new()?;
-        let port_a = free_port_excluding(&[])?;
-        let port_b = free_port_excluding(&[port_a])?;
+        let port_a = allocate_test_port(&[])?;
+        let port_b = allocate_test_port(&[port_a])?;
         let store = setup_store(directory.path(), port_a)?;
         let runtime = BridgeRuntime::initialize_in(directory.path(), &store.get()?, |_| {})?;
         runtime.shutdown().await;
@@ -1256,7 +1287,7 @@ mod tests {
     async fn startup_canonicalizes_legacy_base64_preserving_key(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let directory = TestDirectory::new()?;
-        let port = free_port_excluding(&[])?;
+        let port = allocate_test_port(&[])?;
         let ini_path = directory.path().join(TS3_BRIDGE_INI_FILE);
         let secret = generate_bridge_secret()?;
         let canonical = protect_bridge_secret(&secret)?;
@@ -1289,7 +1320,7 @@ mod tests {
     async fn startup_self_heals_corrupt_ini_format_and_ciphertext(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let directory = TestDirectory::new()?;
-        let port = free_port_excluding(&[])?;
+        let port = allocate_test_port(&[])?;
         let store = setup_store(directory.path(), port)?;
         let ini_path = directory.path().join(TS3_BRIDGE_INI_FILE);
 
@@ -1350,8 +1381,8 @@ mod tests {
         }
 
         let directory = TestDirectory::new()?;
-        let port_a = free_port_excluding(&[])?;
-        let port_b = free_port_excluding(&[port_a])?;
+        let port_a = allocate_test_port(&[])?;
+        let port_b = allocate_test_port(&[port_a])?;
         let store = setup_store(directory.path(), port_a)?;
         let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
         let subscriber = tracing_subscriber::fmt()

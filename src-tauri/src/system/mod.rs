@@ -27,7 +27,7 @@ pub(crate) struct SystemIntegration(Mutex<Runtime>);
 
 struct Runtime {
     hotkeys: Result<Hotkeys<WindowsHotkeys>, String>,
-    recording: Option<u32>,
+    recording: Recording,
     autostart_error: Option<String>,
     hotkey_error: Option<String>,
 }
@@ -61,6 +61,41 @@ struct RecordingEvent {
     shortcut: Option<String>,
 }
 
+#[derive(Default)]
+struct Recording {
+    latest: u32,
+    active: Option<u32>,
+}
+
+impl Recording {
+    fn start(&mut self, session: u32) -> Result<(), String> {
+        if session <= self.latest {
+            return Err("该快捷键录制已取消，请重新开始录制".into());
+        }
+        self.latest = session;
+        self.active = Some(session);
+        Ok(())
+    }
+
+    fn stop(&mut self, session: u32) {
+        if session >= self.latest {
+            self.latest = session;
+            self.active = None;
+        }
+    }
+
+    fn capture(&mut self, send: impl FnOnce(u32) -> bool) -> bool {
+        let Some(session) = self.active else {
+            return false;
+        };
+        if !send(session) {
+            self.stop(session);
+        }
+        // Even if delivery fails, consume the key intended for recording.
+        true
+    }
+}
+
 fn format_binding(value: Option<String>) -> Result<Option<String>, String> {
     value
         .map(|value| value.parse::<hotkeys::Hotkey>().map(|key| key.to_string()))
@@ -72,7 +107,7 @@ impl SystemIntegration {
     pub(crate) fn start(window: &WebviewWindow, config: Option<&SystemConfig>) -> Self {
         let mut runtime = Runtime {
             hotkeys: WindowsHotkeys::attach(window).map(Hotkeys::new),
-            recording: None,
+            recording: Recording::default(),
             autostart_error: None,
             hotkey_error: None,
         };
@@ -99,7 +134,7 @@ impl SystemIntegration {
 
     pub(crate) fn shutdown(&self) {
         if let Ok(mut runtime) = self.lock() {
-            runtime.recording = None;
+            runtime.recording.active = None;
             if let Ok(hotkeys) = &mut runtime.hotkeys {
                 if let Err(error) = hotkeys.shutdown() {
                     tracing::warn!(%error, "退出前释放快捷键失败");
@@ -111,7 +146,7 @@ impl SystemIntegration {
     pub(crate) fn cancel_recording(app: &AppHandle) {
         if let Some(session) = app
             .try_state::<Self>()
-            .and_then(|system| system.lock().ok()?.recording.take())
+            .and_then(|system| system.lock().ok()?.recording.active.take())
         {
             emit_recording(app, session, None);
         }
@@ -132,11 +167,18 @@ impl Runtime {
         }
     }
 
-    fn status(&self, config: SystemConfig) -> SystemStatus {
+    fn status(&self, mut config: SystemConfig) -> SystemStatus {
+        let mut hotkey_error = self.hotkey_error.clone();
+        if let Ok(hotkeys) = &self.hotkeys {
+            if let Some(error) = hotkeys.recovery_error() {
+                hotkeys.show_active_bindings(&mut config);
+                hotkey_error = Some(error.to_owned());
+            }
+        }
         SystemStatus {
             config,
             autostart_error: self.autostart_error.clone(),
-            hotkey_error: self.hotkey_error.clone(),
+            hotkey_error,
         }
     }
 
@@ -186,17 +228,22 @@ impl Runtime {
     }
 }
 
-fn emit_recording(app: &AppHandle, session: u32, shortcut: Option<String>) {
+fn emit_recording(app: &AppHandle, session: u32, shortcut: Option<String>) -> bool {
+    if app.get_webview_window(MAIN).is_none() {
+        return false;
+    }
     if let Err(error) = app.emit_to(MAIN, RECORDING_EVENT, RecordingEvent { session, shortcut }) {
         tracing::warn!(%error, "发送快捷键录制状态失败");
+        return false;
     }
+    true
 }
 
 fn handle_hotkey(app: &AppHandle, id: i32) -> bool {
     let Some(system) = app.try_state::<SystemIntegration>() else {
         return false;
     };
-    let Ok(runtime) = system.lock() else {
+    let Ok(mut runtime) = system.lock() else {
         return false;
     };
     let Some((action, key)) = runtime
@@ -207,11 +254,11 @@ fn handle_hotkey(app: &AppHandle, id: i32) -> bool {
     else {
         return false;
     };
-    let recording = runtime.recording;
+    let captured = runtime
+        .recording
+        .capture(|session| emit_recording(app, session, Some(key.to_string())));
     drop(runtime);
-    if let Some(session) = recording {
-        emit_recording(app, session, Some(key.to_string()));
-    } else {
+    if !captured {
         let result = match action {
             Action::ToggleLock => tray::toggle_overlay_lock(app),
             Action::ToggleVisibility => tray::toggle_overlay_visibility(app),
@@ -251,15 +298,15 @@ async fn on_ui<T: Send + 'static>(
 #[tauri::command]
 pub(crate) fn get_system_status(window: WebviewWindow) -> Result<SystemStatus, String> {
     require_system_access(window.label())?;
+    let system = window.state::<SystemIntegration>();
+    let runtime = system.lock()?;
     let store = window.state::<ConfigState>();
     let config = store
         .as_ref()
         .map_err(ToString::to_string)?
         .get()
         .map_err(|error| error.to_string())?;
-    let system = window.state::<SystemIntegration>();
-    let status = system.lock()?.status(config.system);
-    Ok(status)
+    Ok(runtime.status(config.system))
 }
 
 #[tauri::command]
@@ -292,9 +339,9 @@ pub(crate) async fn set_hotkey_recording(
             if !main.is_focused().map_err(|_| "无法确认设置窗口焦点")? {
                 return Err("请在设置窗口获得焦点后录制快捷键".into());
             }
-            runtime.recording = Some(session);
-        } else if runtime.recording == Some(session) {
-            runtime.recording = None;
+            runtime.recording.start(session)?;
+        } else {
+            runtime.recording.stop(session);
         }
         Ok(())
     })
@@ -305,6 +352,35 @@ pub(crate) async fn set_hotkey_recording(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cancellation_before_start_rejects_that_session_and_older_ones() {
+        let mut recording = Recording::default();
+        recording.stop(2);
+        assert!(recording.start(1).is_err());
+        assert!(recording.start(2).is_err());
+        recording.start(3).unwrap();
+        recording.stop(2);
+        assert_eq!(recording.active, Some(3));
+        recording.stop(3);
+        assert!(recording.start(3).is_err());
+        assert_eq!(recording.active, None);
+    }
+
+    #[test]
+    fn focus_loss_or_failed_delivery_consumes_the_session_and_restores_hotkey_dispatch() {
+        let mut recording = Recording::default();
+        recording.start(1).unwrap();
+        assert_eq!(recording.active.take(), Some(1));
+        assert!(recording.start(1).is_err());
+        recording.start(2).unwrap();
+        assert!(recording.capture(|session| {
+            assert_eq!(session, 2);
+            false
+        }));
+        assert!(recording.start(2).is_err());
+        assert!(!recording.capture(|_| panic!("快捷键应恢复正常派发")));
+    }
 
     #[test]
     fn system_commands_reject_overlay_and_unknown_windows() {

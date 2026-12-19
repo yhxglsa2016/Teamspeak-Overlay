@@ -390,7 +390,7 @@ export interface ChannelActivityEvent {
   - 设置页按钮 + 系统托盘菜单均可切换「锁定穿透 / 解锁编辑」。
   - 编辑模式优先保持不抢焦点（`WS_EX_NOACTIVATE`），仅恢复鼠标交互与拖拽条（M0 实机验证拖拽兼容性）；编辑态顶部快捷锁定按钮与前端共享确定性逻辑矩形（相对窗口左上角 `x=140, y=10, w=68, h=20`，编辑态最小逻辑宽 `216px`），Win32 顶层命中区按 `userScale * dpi / 96` 与半开区间 `[left, right) × [top, bottom)` 计算，且仅当按下与松开均在按钮内时触发锁定；拖拽结束通过单次 300ms Win32 防抖计时器触发（触发即销毁，无常驻轮询）按当前显示器工作区保存逻辑坐标与 `monitorId`，后续无位移点击不丢弃待提交坐标，应用退出前冲刷未提交坐标。
   - 锁定状态切换严格遵循原子顺序：先修改并复核 Win32 扩展样式生效，再提交运行态 `locked`；若锁定穿透失败，绝不误报已锁定并立即保护性隐藏窗口，防止透明窗口拦截鼠标。
-  - **可选全局快捷键**：**默认禁用**。支持切换语音悬浮窗的锁定／编辑与显示／隐藏，两项动作与托盘共用 `OverlayManager` 的运行状态和事件。仅用 Windows `RegisterHotKey` 注册到应用自身的主窗口，屏蔽长按连发。快捷键须含 Ctrl、Alt 或 Shift 的至少一项，加字母、数字、F1–F11／F13–F24 或支持的导航与编辑键。两项动作不能绑定相同组合。录制期间已注册按键由设置页接收，暂停悬浮窗动作。Esc、切换设置页或主窗口失焦可取消录制。系统注册冲突时显示中文错误，保留原注册与配置。
+  - **可选全局快捷键**：**默认禁用**。支持切换语音悬浮窗的锁定／编辑与显示／隐藏，两项动作与托盘共用 `OverlayManager` 的运行状态和事件。仅用 Windows `RegisterHotKey` 注册到应用自身的主窗口，屏蔽长按连发。快捷键须含 Ctrl、Alt 或 Shift 的至少一项，加主键盘区字母、数字、F1–F11／F13–F24 或支持的导航与编辑键。小键盘按键暂不支持，两项动作不能绑定相同组合。录制期间已注册按键由设置页接收，暂停悬浮窗动作。Esc、切换设置页或主窗口失焦可取消录制。开始与取消按会话顺序处理，已取消或淘汰的会话无法重新进入录制。原生录制事件投递失败时结束本次录制，后续快捷键恢复悬浮窗动作。系统注册冲突时显示中文错误，保留原注册与配置。
 - **多显示器与混合 DPI 规则**：
   - 合法支持多显示器负坐标（如副屏在主屏左侧/上方）。
   - 保存所属显示器标识（Windows `MONITORINFOEXW.szDevice`）+ 相对工作区的逻辑坐标；窗口尺寸、系统 DPI（100%/125%/150%/200%）与用户缩放比例分别管理。
@@ -467,7 +467,7 @@ export interface ChannelActivityEvent {
   - TS6 `apiKey`（仅 Rust）与 Bridge 共享 `tokenDpapi`（Rust 加密、C++ 插件内存解密）均由 **Windows DPAPI（CurrentUser）** 保护，不进入前端 React 状态、不落明文到 `config.json` 或 `ts3_bridge.ini`、Debug 原始日志同样强制脱敏。
   - Tauri v2 Capabilities 与自定义 Command 均显式按窗口鉴权（校验 `window.label()`）：`overlay-voice` 仅允许只读拉取状态、保存自身拖拽坐标与触发自身锁定；配置修改/配对/托盘控制仅限 `main` 窗口调用。
   - 配置 IPC 中，`main` 可调用 `get_config`、`update_config({ config })` 读取及完整替换配置，或调用 `patch_config({ patch })` 仅提交字段级补丁并获取合并后的最新完整配置（`patch_config` 同样仅限 `main`）。两窗口均可调用 `save_voice_overlay_position({ position: { x, y, monitorId } })`，此命令只保存语音窗逻辑坐标与显示器标识。完整配置、补丁与位置对象均拒绝未知字段，补丁额外拒绝 `locked`、密钥与运行态坐标/显隐字段。
-  - 仅 `main` 可调用 `get_system_status`、`set_system_setting({ change: { setting, value } })` 与 `set_hotkey_recording({ session, active })`。系统设置通过专用命令逐字段提交，提交后通过 `system://status` 定向刷新设置页。通用全量更新须保留当前 `system`，通用补丁拒绝 `system`。开机自启以配置为准，在应用启动时同步当前用户的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `TeamSpeakOverlay` 值。启动项使用双引号包住当前可执行文件绝对路径，附固定的 `--autostart` 参数。自启或快捷键变更在系统操作成功后原子写盘，系统操作失败保留原配置；写盘失败恢复原启动项或快捷键。启动同步失败在设置页显示中文错误。
+  - 仅 `main` 可调用 `get_system_status`、`set_system_setting({ change: { setting, value } })` 与 `set_hotkey_recording({ session, active })`。系统设置通过专用命令逐字段提交，提交成功后通过 `system://status` 定向刷新设置页，失败后重新读取系统状态。通用全量更新须保留当前 `system`，通用补丁拒绝 `system`。开机自启以配置为准，在应用启动时同步当前用户的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `TeamSpeakOverlay` 值。启动项使用双引号包住当前可执行文件绝对路径，附固定的 `--autostart` 参数。自启变更先更新启动项，再原子写盘，写盘失败时回滚启动项。快捷键变更先保留旧组合并注册候选组合，再原子写盘和注销旧组合。失败时回滚配置与注册。若恢复配置失败，以已保存的候选配置选择动作。若恢复注册失败，只派发仍在系统中注册且对应有效动作的组合。设置页显示实际生效的绑定和中文错误，直到下一次快捷键变更成功。启动同步失败也在设置页显示中文错误。
   - 仅 `main` 可调用 `open_logs_directory` 与 `get_diagnostics_info`。日志固定输出至 `%APPDATA%\TeamSpeakOverlay\logs\teamspeak-overlay.log`，基于 `tracing` + `tracing-appender` 有界非阻塞写入并实现精确字节轮转：单文件上限 `5 MiB`（`5,242,880` 字节），最多保留 `5` 个文件（当前文件与 `.1`～`.4` 历史文件，超出自动删除最旧文件），普通日志行若写入后将超过上限则先整体轮转再写入新文件，仅单行本身超限时按合法 UTF-8 字符边界（`is_char_boundary`）安全拆分；轮转失败进入有界退避恢复态，保留已推进步骤不重复淘汰历史文件、重新打开当前文件并按实际文件长度校准字节数并记录丢弃字节与轮转错误计数，故障解除后恢复写入与轮转；非阻塞队列采用有损饱和策略（`lossy(true)`），极端积压时丢弃新日志并计数而不阻塞业务线程；应用退出前冲刷剩余日志，主线程调度失败时仍执行保存配置与日志冲刷等非 UI 收尾后退出。所有日志级别（含 `DEBUG` / `TRACE`）在 `tracing` 字段访问阶段即按字段名整体遮蔽 `apiKey`、`token`、`tokenDpapi`、`clientProof`、`serverProof`、`authorization`、`secret`、`cookie` 等凭据、个人标识与无法确认安全性的原始载荷字段，其余字段与消息文本经文本过滤并在写入磁盘前逐行二次脱敏（覆盖未加引号多词值、跨行字段与多次转义嵌套 JSON），且 `INFO` 及以上不写入完整昵称、服务器地址或唯一 UID（默认仅使用长度摘要 helper）；命令边界错误统一经 `src-tauri/src/errors.rs` 转换为脱敏后的可读简体中文提示；打开日志目录失败提示“无法在资源管理器中打开日志目录”，插件目录失败提示“无法在资源管理器中打开插件目录”。
 
 > M1-T4 起由 `OverlayManager` 与 `OverlayRegistry` 统一管理窗口生命周期：仅创建 `main` 与 `overlay-voice`（`overlay-lyrics` 仅作预留登记，不创建窗口）。语音悬浮窗隐藏创建并默认锁定，前端确认文档透明后调用 `overlay_ready`；锁定且无有效数据时自动隐藏，解锁编辑态显示 4 条静态占位成员并支持无激活拖拽与快捷锁定。其余模块按里程碑接入。
@@ -488,8 +488,8 @@ export interface ChannelActivityEvent {
 ## 7. Monorepo 目录结构与固定工具链
 
 - **前端包管理器**：固定 **`pnpm`**（统一 `pnpm-lock.yaml` 与构建脚本）。
-- **安装包格式**：Tauri v2 生成适用于 Windows 10/11 x64 的简体中文 NSIS 安装程序，默认仅为当前用户安装。安装器检测 WebView2 Runtime，缺失时联网下载微软引导程序并显示安装界面（`downloadBootstrapper`，`silent: false`）。主程序与 NSIS 的安装、卸载图标使用同一个应用 ICO。托盘沿用专用图标及其连接、编辑状态变体。
-- **发布构建**：在根目录运行 `.\scripts\release\build-release.ps1`。脚本依次执行 MSVC x64 Release 编译、CTest、插件打包与校验、NSIS 打包及 SHA-256 比对，并输出安装程序、独立插件包和 `SHA256SUMS.txt`。也可在生成独立插件包后直接运行 `pnpm exec tauri build --bundles nsis`，打包前自动同步插件资源。桌面程序、安装程序与插件的发布版本统一为 `1.0.0`，作者和发布者均为 `yhxglsa2016`。
+- **安装包格式**：Tauri v2 生成适用于 Windows 10/11 x64 的简体中文 NSIS 安装程序，默认仅为当前用户安装。安装器检测 WebView2 Runtime，缺失时联网下载微软引导程序并显示安装界面（`downloadBootstrapper`，`silent: false`）。主程序与 NSIS 的安装、卸载图标使用同一个应用 ICO。托盘沿用专用图标及其连接、编辑状态变体。普通卸载仅清理指向当前安装实例的自启项，并在明确选择删除应用数据后移除 `%APPDATA%\TeamSpeakOverlay`。覆盖升级保留自启项和用户数据。
+- **发布构建**：在根目录运行 `.\scripts\release\build-release.ps1`。脚本查找 Visual Studio 2022 或 2026 x64 工具和适配的 CMake/CTest，构建并测试插件，在构建桌面端前打包和同步插件资源。完成 NSIS 打包后用 7-Zip 解包，核对独立包、Tauri 暂存包、Release 资源副本和内置插件包的 SHA-256，再生成并回读校验 `SHA256SUMS.txt`。也可在生成独立插件包后直接运行 `pnpm exec tauri build --bundles nsis`，打包前自动同步插件资源。桌面程序、安装程序与插件的发布版本统一为 `1.0.0`，作者和发布者均为 `yhxglsa2016`。
 - **目录结构**：保持 `src/`（React 19 + TS + Tailwind v4 + Vitest）、`src-tauri/`（Tauri v2 Rust 后端）、`ts3-plugin/`（CMake + C++17 + `scripts/pack-plugin.ps1`）、`docs/PRD.md`。
 
 ---
@@ -607,4 +607,5 @@ Release 验收通过 `scripts/perf/measure-release.ps1` 采样。CPU 以各进�
 | 2026-12-19 | M4-T2 同步。§6.1～§6.2 补充结构化分级轮转日志（5 MiB×5）、全级别写入前脱敏、退出冲刷、公共错误中文转换及仅 `main` 可用的 `open_logs_directory` / `get_diagnostics_info` 与设置页诊断卡片。 |
 | 2026-12-19 | M4-T3 同步。§3.4.4 与 §7 明确正式插件的 NSIS 资源位置、简体中文当前用户安装、WebView2 联网引导、版本及自动化发布流程。 |
 | 2026-12-19 | M4-T4 同步。§8 补充 Release 资源采样口径、TS3 可选首帧测量契约与数据边界。 |
+| 2026-12-19 | G4 批次 2 同步。§4.2、§6.1 和 §7 补充录制取消、小键盘限制、回滚异常、卸载范围与发布产物核验。 |
 | 2026-12-19 | G4 终审修复批次 1 同步。§6.1 补充字段级日志脱敏与文本二道防线、UTF-8 整行轮转与失败退避恢复、有损队列丢弃计数、退出调度失败兜底及目录打开精确错误文案；§8 补充采样覆盖率/最大缺口 `incomplete` 判定、`ts3_bridge.ini` 监听就绪有界等待与 120 人突发全量轮次/预热/截断统计口径。 |

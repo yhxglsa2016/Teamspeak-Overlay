@@ -11,10 +11,12 @@ import {
 } from "./diagnosticsActions";
 import {
   type BindingSetting,
+  createRecordingRequests,
   describeSystemError,
   HOTKEY_RECORDING_EVENT,
   interpretRecordingKey,
   INVALID_SHORTCUT,
+  NUMPAD_UNSUPPORTED,
   type RecordingEvent,
   saveSystemChange,
   SYSTEM_STATUS_EVENT,
@@ -32,10 +34,15 @@ interface Recording {
   setting: BindingSetting;
 }
 
-let nextSession = 0;
+const recordingRequests = createRecordingRequests((session, active) =>
+  invoke<void>("set_hotkey_recording", { session, active }),
+);
+const SESSION_KEY = "system.hotkeyRecordingSession";
 
-function setNativeRecording(session: number, active: boolean) {
-  return invoke<void>("set_hotkey_recording", { session, active });
+function allocateRecordingSession() {
+  const session = Number(sessionStorage.getItem(SESSION_KEY) ?? 0) + 1;
+  sessionStorage.setItem(SESSION_KEY, String(session));
+  return session;
 }
 
 export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWindow; active: boolean }) {
@@ -69,6 +76,11 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
       ));
     } catch (cause) {
       setError(describeSystemError(cause));
+      try {
+        setStatus(await invoke<SystemStatus>("get_system_status"));
+      } catch (refreshError) {
+        setError(`${describeSystemError(cause)}；刷新系统设置失败：${describeSystemError(refreshError)}`);
+      }
     } finally {
       pending.current = false;
       setBusy(false);
@@ -79,23 +91,27 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
     if (currentRecording.current?.session !== session) return;
     currentRecording.current = null;
     setRecording(null);
-    void setNativeRecording(session, false).catch((cause) => setError(describeSystemError(cause)));
+    void recordingRequests.stop(session).catch((cause) => setError(describeSystemError(cause)));
   }
 
   async function beginRecording(setting: BindingSetting) {
     if (pending.current || currentRecording.current) return;
     setError("");
-    const session = ++nextSession;
-    const capture = { session, setting };
-    currentRecording.current = capture;
-    setRecording(capture);
     try {
-      await setNativeRecording(session, true);
-    } catch (cause) {
-      if (currentRecording.current?.session === session) {
-        releaseRecording(session);
-        setError(describeSystemError(cause));
+      const session = allocateRecordingSession();
+      const capture = { session, setting };
+      currentRecording.current = capture;
+      setRecording(capture);
+      try {
+        await recordingRequests.start(session, () => currentRecording.current?.session === session);
+      } catch (cause) {
+        if (currentRecording.current?.session === session) {
+          releaseRecording(session);
+          setError(describeSystemError(cause));
+        }
       }
+    } catch (cause) {
+      setError(describeSystemError(cause));
     }
   }
 
@@ -145,7 +161,7 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
       for (const unlisten of unlisteners) unlisten();
       const capture = currentRecording.current;
       currentRecording.current = null;
-      if (capture) void setNativeRecording(capture.session, false).catch(() => undefined);
+      if (capture) void recordingRequests.stop(capture.session).catch(() => undefined);
     };
   }, [windowHandle]);
 
@@ -156,6 +172,11 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
   useEffect(() => {
     if (!active) cancelOnNavigation();
   }, [active]);
+  useEffect(() => {
+    const cancelOnBlur = () => cancelOnNavigation();
+    window.addEventListener("blur", cancelOnBlur);
+    return () => window.removeEventListener("blur", cancelOnBlur);
+  }, []);
 
   const handleKeyDown = useEffectEvent((event: KeyboardEvent) => {
     const capture = currentRecording.current;
@@ -169,6 +190,8 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
       releaseRecording(capture.session);
     } else if (result.kind === "invalid") {
       setError(INVALID_SHORTCUT);
+    } else if (result.kind === "numpad") {
+      setError(NUMPAD_UNSUPPORTED);
     } else if (result.kind === "shortcut") {
       void acceptShortcut(capture, result.shortcut);
     }

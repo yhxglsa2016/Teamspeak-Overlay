@@ -2,7 +2,7 @@ import { expect, test, vi } from "vitest";
 
 import { createDefaultConfig } from "../../types/config";
 import {
-  describeSystemError, interpretRecordingKey, INVALID_SHORTCUT, normalizeShortcut,
+  createRecordingRequests, describeSystemError, interpretRecordingKey, INVALID_SHORTCUT, normalizeShortcut,
   saveSystemChange, type SystemStatus,
 } from "./systemSettings";
 
@@ -22,9 +22,50 @@ test("formats supported keys in the same modifier order as the backend", () => {
   expect(normalizeShortcut("ctrl+f24")).toBe("Ctrl+F24");
   expect(normalizeShortcut("Alt+pagedown")).toBe("Alt+PageDown");
   for (const value of ["A", "Ctrl", "Ctrl++A", "Ctrl+Ctrl+A", "Alt+F12", "Alt+F01", "Win+A",
-    "Ctrl+Escape", "Ctrl+Unidentified"]) {
+    "Ctrl+Escape", "Ctrl+Unidentified", "Ctrl+Numpad1"]) {
     expect(normalizeShortcut(value)).toBeNull();
   }
+});
+
+test("rejects numpad digits with or without Num Lock and accepts main keyboard digits", () => {
+  for (const [key, code] of [["1", "Numpad1"], ["End", "Numpad1"], ["Enter", "NumpadEnter"]]) {
+    expect(interpretRecordingKey(keyEvent({ ctrlKey: true, key, code })))
+      .toEqual({ kind: "numpad" });
+  }
+  expect(interpretRecordingKey(keyEvent({ ctrlKey: true, key: "1", code: "Digit1" })))
+    .toEqual({ kind: "shortcut", shortcut: "Ctrl+1" });
+});
+
+test("pressing Escape immediately cancels a queued start before any native request", async () => {
+  const setNative = vi.fn(async () => undefined);
+  const requests = createRecordingRequests(setNative);
+  let current: number | null = 1;
+  const started = requests.start(1, () => current === 1);
+  expect(interpretRecordingKey(keyEvent({ key: "Escape" })).kind).toBe("cancel");
+  current = null;
+  await Promise.all([started, requests.stop(1)]);
+  expect(setNative).not.toHaveBeenCalled();
+});
+
+test("leaving the page serializes cancellation of an in-flight start before the next recording", async () => {
+  let finishStart = () => {};
+  const inFlight = new Promise<void>((resolve) => { finishStart = resolve; });
+  const setNative = vi.fn(async (session: number, active: boolean) => {
+    if (session === 1 && active) await inFlight;
+  });
+  const requests = createRecordingRequests(setNative);
+  let current: number | null = 1;
+  const started = requests.start(1, () => current === 1);
+  await Promise.resolve();
+  expect(setNative.mock.calls).toEqual([[1, true]]);
+  current = null;
+  const cancelled = requests.stop(1);
+  current = 2;
+  const restarted = requests.start(2, () => current === 2);
+  expect(setNative.mock.calls).toEqual([[1, true]]);
+  finishStart();
+  await Promise.all([started, cancelled, restarted]);
+  expect(setNative.mock.calls).toEqual([[1, true], [1, false], [2, true]]);
 });
 
 test("records combinations, ignores repeated keys and modifiers, and cancels with Escape", () => {
