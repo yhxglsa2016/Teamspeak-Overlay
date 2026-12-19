@@ -345,6 +345,42 @@ fn is_hard_value_delimiter(byte: u8) -> bool {
     matches!(byte, b',' | b';' | b'}' | b']' | b')')
 }
 
+fn quoted_value_end(input: &str, start: usize, delimiter: QuoteDelimiter) -> usize {
+    match delimiter {
+        QuoteDelimiter::Raw(quote) => raw_quote_end(input, start, quote),
+        QuoteDelimiter::Escaped { .. } => escaped_quote_end(input, start, delimiter),
+    }
+}
+
+fn container_value_end(input: &str, start: usize) -> usize {
+    let bytes = input.as_bytes();
+    let mut closers = Vec::new();
+    let mut cursor = start;
+    while cursor < bytes.len() {
+        if let Some((delimiter, quote_end)) = delimiter_at(input, cursor) {
+            cursor = quoted_value_end(input, quote_end, delimiter);
+            continue;
+        }
+        match bytes[cursor] {
+            b'{' => closers.push(b'}'),
+            b'[' => closers.push(b']'),
+            closing @ (b'}' | b']') if closers.pop() != Some(closing) => return bytes.len(),
+            _ => {}
+        }
+        cursor += 1;
+        if closers.is_empty() {
+            return cursor;
+        }
+    }
+    bytes.len()
+}
+
+fn line_end(input: &str, start: usize) -> usize {
+    input[start..]
+        .find(['\r', '\n'])
+        .map_or(input.len(), |end| start + end)
+}
+
 fn unquoted_value_end(input: &str, start: usize) -> usize {
     let bytes = input.as_bytes();
     let token_end = |from: usize| {
@@ -359,17 +395,8 @@ fn unquoted_value_end(input: &str, start: usize) -> usize {
     };
     let first_end = token_end(start);
     let first_token = &input[start..first_end];
-    if (first_token.eq_ignore_ascii_case("bearer") || first_token.eq_ignore_ascii_case("basic"))
-        && first_end < bytes.len()
-    {
-        let mut next = first_end;
-        while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') {
-            next += 1;
-        }
-        if next > first_end && next < bytes.len() {
-            return token_end(next);
-        }
-    }
+    let authorization =
+        first_token.eq_ignore_ascii_case("bearer") || first_token.eq_ignore_ascii_case("basic");
     let mut end = first_end;
     loop {
         if end >= bytes.len() || is_hard_value_delimiter(bytes[end]) {
@@ -382,11 +409,26 @@ fn unquoted_value_end(input: &str, start: usize) -> usize {
         if next >= bytes.len() || is_hard_value_delimiter(bytes[next]) {
             return end;
         }
-        if starts_key_value_pair(input, next) {
-            return end;
+        if authorization
+            && input[end..next]
+                .rsplit_once(['\r', '\n'])
+                .is_some_and(|(_, indent)| !indent.is_empty())
+        {
+            end = line_end(input, next);
+            continue;
         }
         let next_end = token_end(next);
         if next_end <= next {
+            return end;
+        }
+        // An authorization scheme is followed by a credential, which can contain
+        // padding that looks like a field separator, including on continuation lines.
+        let credential_segment = authorization
+            && (end == first_end
+                || input[next..next_end]
+                    .split_once('=')
+                    .is_some_and(|(_, padding)| padding.bytes().all(|byte| byte == b'=')));
+        if !credential_segment && starts_key_value_pair(input, next) {
             return end;
         }
         end = next_end;
@@ -395,6 +437,7 @@ fn unquoted_value_end(input: &str, start: usize) -> usize {
 
 fn parse_separator_and_value(
     input: &str,
+    key: &str,
     key_end: usize,
 ) -> Option<(usize, usize, Option<QuoteDelimiter>)> {
     let bytes = input.as_bytes();
@@ -413,16 +456,32 @@ fn parse_separator_and_value(
     if pos >= bytes.len() {
         return Some((value_start, value_start, None));
     }
+    let cookie = matches!(normalize_key(key).as_str(), "cookie" | "setcookie");
     let remainder = &input[pos..];
+    let delimited = if !remainder.starts_with(REDACTED) && matches!(bytes[pos], b'{' | b'[') {
+        Some((container_value_end(input, pos), None))
+    } else {
+        delimiter_at(input, pos).map(|(delimiter, token_end)| {
+            (
+                quoted_value_end(input, token_end, delimiter),
+                Some(delimiter),
+            )
+        })
+    };
+    if let Some((value_end, delimiter)) = delimited {
+        if !cookie
+            || !input[value_end..]
+                .trim_start_matches([' ', '\t'])
+                .starts_with(';')
+        {
+            return Some((value_start, value_end, delimiter));
+        }
+    }
+    if cookie {
+        return Some((value_start, line_end(input, pos), None));
+    }
     if remainder.starts_with(REDACTED) {
         return Some((value_start, value_start + REDACTED.len(), None));
-    }
-    if let Some((delimiter, token_end)) = delimiter_at(input, pos) {
-        let value_end = match delimiter {
-            QuoteDelimiter::Raw(quote) => raw_quote_end(input, token_end, quote),
-            QuoteDelimiter::Escaped { .. } => escaped_quote_end(input, token_end, delimiter),
-        };
-        return Some((value_start, value_end, Some(delimiter)));
     }
     let value_end = unquoted_value_end(input, pos);
     Some((value_start, value_end, None))
@@ -436,7 +495,7 @@ fn sanitize_key_values(input: &str) -> String {
         if let Some((key, key_end)) = parse_key_at(input, index) {
             if is_secret_key(key) || is_personal_key(key) || is_opaque_key(key) {
                 if let Some((value_start, value_end, delimiter)) =
-                    parse_separator_and_value(input, key_end)
+                    parse_separator_and_value(input, key, key_end)
                 {
                     output.push_str(&input[index..value_start]);
                     if let Some(delimiter) = delimiter {
@@ -604,5 +663,42 @@ pub(crate) mod tests {
 
         let opaque = redact_text(r#"payload="{\"apiKey\":\"opaque secret\"}" flag=keep"#);
         assert_eq!(opaque, r#"payload="[REDACTED]" flag=keep"#);
+    }
+
+    #[test]
+    fn sensitive_containers_and_header_values_are_masked_in_full() {
+        for (raw, expected) in [
+            (
+                r#"INFO apiKey={"a":"bracket ] } \" inside", "b":[{"detail":"hidden"}]} tail=keep"#,
+                "INFO apiKey=[REDACTED] tail=keep",
+            ),
+            (
+                "secret=[first,\n {nested: [two, three]}, last]; tail=keep",
+                "secret=[REDACTED]; tail=keep",
+            ),
+            ("token={partial: [first, second", "token=[REDACTED]"),
+            ("token=[first, {broken: ], last", "token=[REDACTED]"),
+            (
+                "Cookie: a=1; session=xyz\r\nstatus=ready",
+                "Cookie: [REDACTED]\r\nstatus=ready",
+            ),
+            (
+                "Set-Cookie: [REDACTED]; session=xyz; Path=/",
+                "Set-Cookie: [REDACTED]",
+            ),
+            ("Cookie: \"first\"; session=xyz", "Cookie: [REDACTED]"),
+            (
+                "Authorization: Bearer first second\r\n\tthird=fourth rest\r\ntail=keep",
+                "Authorization: [REDACTED]\r\ntail=keep",
+            ),
+            (
+                "Authorization: Basic\nZmlyc3Q=\nc2Vjb25k==\nstatus=ready",
+                "Authorization: [REDACTED]\nstatus=ready",
+            ),
+        ] {
+            let sanitized = redact_text(raw);
+            assert_eq!(sanitized, expected);
+            assert_eq!(redact_text(&sanitized), sanitized);
+        }
     }
 }

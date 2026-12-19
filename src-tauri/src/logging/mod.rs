@@ -147,12 +147,12 @@ pub fn shutdown() {
             );
         }
         if let Ok(stats) = runtime.writer.stats() {
-            if stats.dropped_bytes > 0 || stats.rotation_errors > 0 {
+            if stats.dropped_bytes > 0 || stats.rotation_errors > 0 || stats.write_errors > 0 {
                 let mut writer = runtime.writer.clone();
                 let _ = writer.write_all(
                     format!(
-                        "[logging] 日志写入受控恢复：轮转错误 {} 次，丢弃 {} 字节\n",
-                        stats.rotation_errors, stats.dropped_bytes
+                        "[logging] 日志写入受控恢复：轮转错误 {} 次，写入错误 {} 次，丢弃 {} 字节\n",
+                        stats.rotation_errors, stats.write_errors, stats.dropped_bytes
                     )
                     .as_bytes(),
                 );
@@ -215,12 +215,12 @@ mod tests {
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    struct TestDirectory {
+    pub(super) struct TestDirectory {
         path: PathBuf,
     }
 
     impl TestDirectory {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let path = env::temp_dir().join(format!(
                 "teamspeak-overlay-log-test-{}-{}",
                 std::process::id(),
@@ -230,7 +230,7 @@ mod tests {
             Self { path }
         }
 
-        fn path(&self) -> &Path {
+        pub(super) fn path(&self) -> &Path {
             &self.path
         }
     }
@@ -421,9 +421,13 @@ mod tests {
 
         for _ in 0..5 {
             writer.write_all(lines[4].as_bytes()).unwrap();
+            assert!(fs::metadata(&active).unwrap().len() <= policy.max_file_bytes);
         }
         writer.flush().unwrap();
+        assert!(fs::metadata(&active).unwrap().len() <= policy.max_file_bytes);
         let stats = writer.stats().unwrap();
+        assert!(stats.dropped_bytes > 0, "故障期间应丢弃超限日志");
+        assert_eq!(stats.write_errors, 0, "轮转失败与写入错误应分别计数");
         assert!(stats.rotation_errors >= 1, "必须记录轮转错误计数");
         assert!(stats.rotation_pending, "故障期间应处于受控恢复态");
         let shifted_two = fs::read_to_string(directory.path().join(format!("{LOG_FILE_NAME}.2")))

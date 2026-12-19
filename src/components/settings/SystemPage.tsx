@@ -17,6 +17,7 @@ import {
   interpretRecordingKey,
   INVALID_SHORTCUT,
   NUMPAD_UNSUPPORTED,
+  reconcileRecordingSession,
   type RecordingEvent,
   saveSystemChange,
   SYSTEM_STATUS_EVENT,
@@ -50,6 +51,8 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
   const [busy, setBusy] = useState(false);
   const pending = useRef(false);
   const [recording, setRecording] = useState<Recording | null>(null);
+  const [recordingReady, setRecordingReady] = useState(false);
+  const [nativeSession, setNativeSession] = useState<number | null>(null);
   const currentRecording = useRef<Recording | null>(null);
   const [error, setError] = useState("");
   const [diagnostics, setDiagnostics] = useState<DiagnosticsInfo | null>(null);
@@ -91,11 +94,12 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
     if (currentRecording.current?.session !== session) return;
     currentRecording.current = null;
     setRecording(null);
+    setNativeSession(null);
     void recordingRequests.stop(session).catch((cause) => setError(describeSystemError(cause)));
   }
 
   async function beginRecording(setting: BindingSetting) {
-    if (pending.current || currentRecording.current) return;
+    if (!active || !recordingReady || pending.current || currentRecording.current) return;
     setError("");
     try {
       const session = allocateRecordingSession();
@@ -104,6 +108,7 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
       setRecording(capture);
       try {
         await recordingRequests.start(session, () => currentRecording.current?.session === session);
+        if (currentRecording.current?.session === session) setNativeSession(session);
       } catch (cause) {
         if (currentRecording.current?.session === session) {
           releaseRecording(session);
@@ -135,6 +140,9 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
     let disposed = false;
     let receivedStatus = false;
     const unlisteners: (() => void)[] = [];
+    setRecordingReady(false);
+    setRecording(null);
+    setNativeSession(null);
     async function loadStatus() {
       try {
         const unlistenRecording = await windowHandle.listen<RecordingEvent>(HOTKEY_RECORDING_EVENT, onNativeRecording);
@@ -147,6 +155,7 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
         });
         if (disposed) return unlistenStatus();
         unlisteners.push(unlistenStatus);
+        setRecordingReady(true);
         const initial = await invoke<SystemStatus>("get_system_status");
         if (!disposed && !receivedStatus) setStatus(initial);
         const diagnosticsInfo = await getDiagnosticsInfo();
@@ -164,6 +173,34 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
       if (capture) void recordingRequests.stop(capture.session).catch(() => undefined);
     };
   }, [windowHandle]);
+
+  const refreshRecording = useEffectEvent((session: number) =>
+    reconcileRecordingSession(
+      session,
+      () => invoke<SystemStatus>("get_system_status"),
+      () => currentRecording.current?.session === session && !pending.current,
+      () => {
+        releaseRecording(session);
+        setError("快捷键录制已结束，请重新录制");
+      },
+    ));
+  useEffect(() => {
+    if (nativeSession === null) return;
+    let checking = false;
+    const refresh = () => {
+      if (checking) return;
+      checking = true;
+      void refreshRecording(nativeSession).catch(() => {
+        // A transient status read failure is retried while recording is active.
+      }).finally(() => { checking = false; });
+    };
+    const timer = window.setInterval(refresh, 500);
+    window.addEventListener("focus", refresh);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [nativeSession]);
 
   const cancelOnNavigation = useEffectEvent(() => {
     const capture = currentRecording.current;
@@ -256,7 +293,7 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
                     <button
                       type="button"
                       className="settings-btn"
-                      disabled={busy || (!!recording && !isRecording)}
+                      disabled={!recordingReady || busy || (!!recording && !isRecording)}
                       aria-label={isRecording ? "取消录制" : `${shortcut ? "修改" : "录制"}快捷键 · ${label}`}
                       onClick={() => isRecording ? releaseRecording(recording.session) : void beginRecording(setting)}
                     >

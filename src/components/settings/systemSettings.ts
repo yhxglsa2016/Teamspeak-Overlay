@@ -4,6 +4,7 @@ export interface SystemStatus {
   config: SystemConfig;
   autostartError: string | null;
   hotkeyError: string | null;
+  recordingSession: number | null;
 }
 
 export type SystemChange = {
@@ -21,6 +22,16 @@ export const HOTKEY_RECORDING_EVENT = "system://hotkey-recording";
 export const SYSTEM_STATUS_EVENT = "system://status";
 export const INVALID_SHORTCUT = "请输入 Ctrl、Alt 或 Shift 加一个有效主键的组合";
 export const NUMPAD_UNSUPPORTED = "暂不支持小键盘按键，请使用主键盘区按键";
+
+export async function reconcileRecordingSession(
+  session: number,
+  readStatus: () => Promise<Pick<SystemStatus, "recordingSession">>,
+  isCurrent: () => boolean,
+  onEnded: () => void,
+) {
+  const { recordingSession } = await readStatus();
+  if (recordingSession !== session && isCurrent()) onEnded();
+}
 
 export function createRecordingRequests(setNative: (session: number, active: boolean) => Promise<void>) {
   let queue = Promise.resolve();

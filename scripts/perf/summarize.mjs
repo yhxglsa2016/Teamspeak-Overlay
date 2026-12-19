@@ -113,12 +113,12 @@ export function summarizeProcess(run, rows) {
   const times = rows.map((row) => Number(row.elapsed_s));
   const sampling = summarizeSampling(run, times);
   const webviewIncomplete = unreadable > 0 || lost > 0 ||
-    rows.some((row) => Number(row.webview_count) === 0);
+    rows.some((row) => !(Number(row.webview_count) > 0));
   const incomplete = webviewIncomplete || !sampling.complete;
-  const resources = (prefix) => ({
-    workingMiB: trend(times, rows.map((row) => Number(row[prefix + "_working_bytes"]) / MiB), 5, sampling),
-    privateMiB: trend(times, rows.map((row) => Number(row[prefix + "_private_bytes"]) / MiB), 5, sampling),
-    handles: trend(times, rows.map((row) => Number(row[prefix + "_handles"])), 10, sampling),
+  const resources = (prefix, coverage) => ({
+    workingMiB: trend(times, rows.map((row) => Number(row[prefix + "_working_bytes"]) / MiB), 5, coverage),
+    privateMiB: trend(times, rows.map((row) => Number(row[prefix + "_private_bytes"]) / MiB), 5, coverage),
+    handles: trend(times, rows.map((row) => Number(row[prefix + "_handles"])), 10, coverage),
   });
   const cpuResult = incomplete ? "incomplete" :
     limit === null ? "no-limit" :
@@ -139,8 +139,8 @@ export function summarizeProcess(run, rows) {
       started: sum("webview_started"), lost, unreadable,
       incomplete: webviewIncomplete,
     },
-    app: resources("app"),
-    webview: resources("webview"),
+    app: resources("app", sampling),
+    webview: resources("webview", { ...sampling, complete: !incomplete }),
     peakCombinedWorkingMiB: Math.max(...rows.map((row) =>
       (Number(row.app_working_bytes) + Number(row.webview_working_bytes)) / MiB)),
   };
@@ -150,10 +150,15 @@ export function summarizeWorkload(workload, timingWindow = null) {
   if (!workload) return null;
   const snapshots = Array.isArray(workload.snapshots) ? workload.snapshots : [];
   const bursts = Array.isArray(workload.bursts) ? workload.bursts : [];
-  const declaredTotal = Number(workload.burstRounds);
-  const totalRounds = Number.isFinite(declaredTotal) && declaredTotal >= bursts.length ?
-    declaredTotal : bursts.length;
-  const truncated = Boolean(workload.burstsTruncated) || totalRounds > bursts.length;
+  const declaredTotal = workload.totalRounds ?? workload.burstRounds?.totalRounds ?? workload.burstRounds;
+  // The original Large120 report only kept the first 1,000 round timings,
+  // but counted all 64 deltas in each round.
+  const legacyTotal = workload.scenario === "Large120" ? Number(workload.deltas) / 64 : NaN;
+  const reportedTotal = Number(declaredTotal ?? legacyTotal);
+  const totalRounds = Number.isSafeInteger(reportedTotal) ? Math.max(reportedTotal, bursts.length) : bursts.length;
+  const recordedRounds = Number(workload.recordedRounds ?? workload.burstRounds?.recordedRounds ?? bursts.length);
+  const truncated = Boolean(workload.burstsTruncated || workload.burstRounds?.truncated) ||
+    recordedRounds < totalRounds || bursts.length < totalRounds;
   let formalBursts = bursts;
   let warmupRounds = 0;
   const hasTimestamps = bursts.length > 0 &&

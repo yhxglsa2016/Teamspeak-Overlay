@@ -134,6 +134,18 @@ test("long-running trend screening marks gaps and incomplete sampling", () => {
   equal(trend(times, growing, 5, { ...sampling, complete: false }).result, "incomplete");
 });
 
+test("WebView2 trends are incomplete during a long run with missing WebView2 samples", () => {
+  const run = { scenario: "Idle", logicalProcessors: 4, intervalSeconds: 900, durationSeconds: 28800 };
+  const rows = Array.from({ length: 33 }, (_, i) => processRow(i * 900, i ? 900 : 0,
+    i >= 8 && i <= 16 ? { webview_count: "0", webview_working_bytes: "0",
+      webview_private_bytes: "0", webview_handles: "0" } : {}));
+  const result = summarizeProcess(run, rows);
+  equal(result.sampling.complete, true);
+  equal(result.webviewProcesses.incomplete, true);
+  equal(result.app.workingMiB.result, "no-sustained-growth-flag");
+  for (const metric of Object.values(result.webview)) equal(metric.result, "incomplete");
+});
+
 test("120-person burst statistics keep all rounds and report warmup, formal and truncation", () => {
   const bursts = Array.from({ length: 1205 }, (_, index) => ({
     atMs: index < 5 ? 1000 + index : 10000 + (index - 5) * 250,
@@ -168,4 +180,23 @@ test("120-person burst statistics keep all rounds and report warmup, formal and 
   const legacySummary = summarizeWorkload(legacy, timingWindow);
   equal(legacySummary.burstRounds.truncated, true);
   equal(legacySummary.burstRounds.complete, false);
+});
+
+test("legacy capped workloads can report fewer timings than total rounds or only deltas", () => {
+  const bursts = Array.from({ length: 1000 }, () => ({ deltas: 64, roundTripMs: 1 }));
+  for (const counters of [
+    { totalRounds: 1205, recordedRounds: 1000 },
+    { burstRounds: { totalRounds: 1205, recordedRounds: 1000 } },
+    { deltas: 1205 * 64 },
+  ]) {
+    const report = summarizeWorkload({ scenario: "Large120", bursts, ...counters });
+    equal(report.burstRounds.totalRounds, 1205);
+    equal(report.burstRounds.truncated, true);
+    equal(report.burstRounds.complete, false);
+  }
+  const explicitShortCount = summarizeWorkload({
+    bursts, totalRounds: 1000, recordedRounds: 999,
+  });
+  equal(explicitShortCount.burstRounds.truncated, true);
+  equal(explicitShortCount.burstRounds.complete, false);
 });

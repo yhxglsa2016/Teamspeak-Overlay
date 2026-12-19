@@ -23,6 +23,7 @@ pub struct RotationPolicy {
 pub(crate) struct WriterStats {
     pub dropped_bytes: u64,
     pub rotation_errors: u64,
+    pub write_errors: u64,
     pub rotation_pending: bool,
 }
 
@@ -47,6 +48,7 @@ struct WriterState {
     recovery: Option<RecoveryState>,
     dropped_bytes: u64,
     rotation_errors: u64,
+    write_errors: u64,
 }
 
 /// 线程安全、可克隆的轮转日志 Writer。
@@ -91,6 +93,7 @@ impl LogFileWriter {
                 recovery: None,
                 dropped_bytes: 0,
                 rotation_errors: 0,
+                write_errors: 0,
             })),
         };
         if existing_size >= policy.max_file_bytes {
@@ -207,7 +210,7 @@ impl LogFileWriter {
             Ok(file) => {
                 let size = file
                     .metadata()
-                    .map_or(state.current_size, |meta| meta.len());
+                    .map_or(self.policy.max_file_bytes, |meta| meta.len());
                 state.file = Some(file);
                 state.current_size = size;
                 if state.pending_rotation == Some(RotationStep::CreateActive) {
@@ -236,7 +239,9 @@ impl LogFileWriter {
         }
         match open_for_append(&self.active_path()) {
             Ok(file) => {
-                let size = file.metadata().map_or(0, |meta| meta.len());
+                let size = file
+                    .metadata()
+                    .map_or(self.policy.max_file_bytes, |meta| meta.len());
                 state.file = Some(file);
                 state.current_size = size;
             }
@@ -250,8 +255,9 @@ impl LogFileWriter {
         if bytes.is_empty() {
             return Ok(());
         }
+        let incoming = bytes.len() as u64;
+        let max = self.policy.max_file_bytes;
         if let Some(recovery) = state.recovery.as_mut() {
-            let incoming = bytes.len() as u64;
             let should_retry = if recovery.bytes_until_retry > incoming {
                 recovery.bytes_until_retry -= incoming;
                 false
@@ -264,29 +270,28 @@ impl LogFileWriter {
             }
         }
         if state.recovery.is_none() {
-            let incoming = bytes.len() as u64;
-            let max = self.policy.max_file_bytes;
+            self.reopen_active_locked(state);
             let would_overflow =
                 state.current_size > 0 && state.current_size.saturating_add(incoming) > max;
             if (would_overflow || state.current_size >= max) && self.rotate_locked(state).is_err() {
                 self.handle_rotation_failure_locked(state);
             }
         }
-        self.reopen_active_locked(state);
+        if state.current_size.saturating_add(incoming) > max {
+            state.dropped_bytes = state.dropped_bytes.saturating_add(incoming);
+            return Ok(());
+        }
         let Some(file) = state.file.as_mut() else {
-            state.dropped_bytes = state.dropped_bytes.saturating_add(bytes.len() as u64);
+            state.dropped_bytes = state.dropped_bytes.saturating_add(incoming);
             return Ok(());
         };
         if file.write_all(bytes).is_err() {
             state.file = None;
-            state.dropped_bytes = state.dropped_bytes.saturating_add(bytes.len() as u64);
-            state.rotation_errors = state.rotation_errors.saturating_add(1);
-            state.recovery = Some(RecoveryState {
-                bytes_until_retry: self.recovery_retry_span(),
-            });
+            state.dropped_bytes = state.dropped_bytes.saturating_add(incoming);
+            state.write_errors = state.write_errors.saturating_add(1);
             return Ok(());
         }
-        state.current_size = state.current_size.saturating_add(bytes.len() as u64);
+        state.current_size = state.current_size.saturating_add(incoming);
         Ok(())
     }
 
@@ -350,6 +355,7 @@ impl LogFileWriter {
         Ok(WriterStats {
             dropped_bytes: state.dropped_bytes,
             rotation_errors: state.rotation_errors,
+            write_errors: state.write_errors,
             rotation_pending: state.pending_rotation.is_some(),
         })
     }
@@ -414,6 +420,32 @@ fn remove_if_exists(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logging::tests::TestDirectory;
+
+    #[test]
+    fn ordinary_write_failure_is_counted_separately_and_reopens_active_file() {
+        let directory = TestDirectory::new();
+        let policy = RotationPolicy {
+            max_file_bytes: 64,
+            max_files: 2,
+        };
+        let mut writer = LogFileWriter::open(directory.path(), "active.log", policy).unwrap();
+        writer.write_all(b"before\n").unwrap();
+        writer.lock().unwrap().file = Some(File::open(writer.active_path()).unwrap());
+
+        writer.write_all(b"dropped\n").unwrap();
+        let stats = writer.stats().unwrap();
+        assert_eq!(stats.write_errors, 1);
+        assert_eq!(stats.rotation_errors, 0);
+        assert_eq!(stats.dropped_bytes, 8);
+        assert!(!stats.rotation_pending);
+
+        writer.write_all(b"after\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(writer.active_path()).unwrap(),
+            "before\nafter\n"
+        );
+    }
 
     #[test]
     fn utf8_chunks_never_split_multibyte_characters() {

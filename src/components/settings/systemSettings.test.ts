@@ -3,11 +3,13 @@ import { expect, test, vi } from "vitest";
 import { createDefaultConfig } from "../../types/config";
 import {
   createRecordingRequests, describeSystemError, interpretRecordingKey, INVALID_SHORTCUT, normalizeShortcut,
-  saveSystemChange, type SystemStatus,
+  reconcileRecordingSession, saveSystemChange, type SystemStatus,
 } from "./systemSettings";
 
 function status(): SystemStatus {
-  return { config: createDefaultConfig().system, autostartError: null, hotkeyError: null };
+  return {
+    config: createDefaultConfig().system, autostartError: null, hotkeyError: null, recordingSession: null,
+  };
 }
 
 function keyEvent(overrides: Partial<KeyboardEvent> = {}) {
@@ -82,6 +84,23 @@ test("records combinations, ignores repeated keys and modifiers, and cancels wit
   expect(interpretRecordingKey(keyEvent({ metaKey: true, ctrlKey: true }))).toEqual({ kind: "invalid" });
   expect(interpretRecordingKey(keyEvent({ ctrlKey: true, altKey: true, getModifierState: () => true })))
     .toEqual({ kind: "invalid" });
+});
+
+test("a status refresh ends local recording when native delivery failed", async () => {
+  const onEnded = vi.fn();
+  await reconcileRecordingSession(1, async () => ({ recordingSession: 1 }), () => true, onEnded);
+  expect(onEnded).not.toHaveBeenCalled();
+  await reconcileRecordingSession(1, async () => status(), () => true, onEnded);
+  expect(onEnded).toHaveBeenCalledOnce();
+});
+
+test("a delayed status refresh for a cancelled recording leaves its replacement active", async () => {
+  let current = 1;
+  const onEnded = vi.fn();
+  const refreshed = reconcileRecordingSession(1, async () => status(), () => current === 1, onEnded);
+  current = 2;
+  await refreshed;
+  expect(onEnded).not.toHaveBeenCalled();
 });
 
 test("rejects invalid and duplicate bindings before writing even when shortcuts are disabled", async () => {

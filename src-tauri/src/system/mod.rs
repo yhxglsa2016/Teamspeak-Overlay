@@ -38,6 +38,7 @@ pub(crate) struct SystemStatus {
     config: SystemConfig,
     autostart_error: Option<String>,
     hotkey_error: Option<String>,
+    recording_session: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -179,6 +180,7 @@ impl Runtime {
             config,
             autostart_error: self.autostart_error.clone(),
             hotkey_error,
+            recording_session: self.recording.active,
         }
     }
 
@@ -369,17 +371,29 @@ mod tests {
 
     #[test]
     fn focus_loss_or_failed_delivery_consumes_the_session_and_restores_hotkey_dispatch() {
-        let mut recording = Recording::default();
-        recording.start(1).unwrap();
-        assert_eq!(recording.active.take(), Some(1));
-        assert!(recording.start(1).is_err());
-        recording.start(2).unwrap();
-        assert!(recording.capture(|session| {
+        let mut runtime = Runtime {
+            hotkeys: Err("测试环境".into()),
+            recording: Recording::default(),
+            autostart_error: None,
+            hotkey_error: None,
+        };
+        runtime.recording.start(1).unwrap();
+        assert_eq!(runtime.recording.active.take(), Some(1));
+        assert!(runtime.recording.start(1).is_err());
+        runtime.recording.start(2).unwrap();
+        let config = crate::config::AppConfig::default().system;
+        let status = serde_json::to_value(runtime.status(config.clone())).unwrap();
+        assert_eq!(status.get("recordingSession"), Some(&json!(2)));
+        assert!(runtime.recording.capture(|session| {
             assert_eq!(session, 2);
             false
         }));
-        assert!(recording.start(2).is_err());
-        assert!(!recording.capture(|_| panic!("快捷键应恢复正常派发")));
+        let status = serde_json::to_value(runtime.status(config)).unwrap();
+        assert_eq!(status.get("recordingSession"), Some(&json!(null)));
+        assert!(runtime.recording.start(2).is_err());
+        assert!(!runtime
+            .recording
+            .capture(|_| panic!("快捷键应恢复正常派发")));
     }
 
     #[test]

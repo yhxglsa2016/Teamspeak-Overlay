@@ -182,4 +182,24 @@ mod tests {
         assert!(nested.contains("end-field=keep"));
         assert_readable_chinese(&nested);
     }
+
+    #[test]
+    fn public_error_conversion_masks_containers_cookies_and_folded_authorization() {
+        for (raw, expected) in [
+            (
+                r#"apiKey={"unknown":"first","details":["second"]}"#,
+                "apiKey=[REDACTED]",
+            ),
+            (r#"token=["first", {"other":"second"}]"#, "token=[REDACTED]"),
+            ("Cookie: a=1; session=xyz", "Cookie: [REDACTED]"),
+            (
+                "Authorization: Bearer first\n second third",
+                "Authorization: [REDACTED]",
+            ),
+        ] {
+            let (category, message) = diagnose(format!("鉴权失败 {raw}\nstatus=retry"));
+            assert_eq!(category, ErrorCategory::Authentication);
+            assert_eq!(message, format!("鉴权失败 {expected}\nstatus=retry"));
+        }
+    }
 }
