@@ -1,0 +1,155 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "missing-session",
+      "atMs": 0,
+      "kind": "http",
+      "method": "GET",
+      "path": "/api/bot/fixture-bot-a",
+      "status": 401,
+      "body": {
+        "error": "unauthenticated"
+      }
+    },
+    {
+      "name": "invalid-api-key",
+      "atMs": 0,
+      "kind": "http",
+      "method": "GET",
+      "path": "/api/bot/fixture-bot-a",
+      "status": 401,
+      "body": {
+        "error": "invalid api key"
+      }
+    },
+    {
+      "name": "wrong-password",
+      "atMs": 0,
+      "kind": "http",
+      "method": "POST",
+      "path": "/api/session/login",
+      "status": 401,
+      "body": {
+        "error": "invalid credentials"
+      }
+    },
+    {
+      "name": "forbidden-bot",
+      "atMs": 0,
+      "kind": "http",
+      "method": "GET",
+      "path": "/api/bot/fixture-bot-a",
+      "status": 403,
+      "body": {
+        "error": "forbidden"
+      }
+    },
+    {
+      "name": "unknown-bot",
+      "atMs": 0,
+      "kind": "http",
+      "method": "GET",
+      "path": "/api/bot/fixture-bot-a",
+      "status": 404,
+      "body": {
+        "error": "Bot not found"
+      }
+    },
+    {
+      "name": "ws-no-session",
+      "atMs": 0,
+      "kind": "wsUpgradeRejected",
+      "path": "/ws",
+      "status": 401
+    },
+    {
+      "name": "ws-origin-rejected",
+      "atMs": 0,
+      "kind": "wsUpgradeRejected",
+      "path": "/ws",
+      "status": 403
+    },
+    {
+      "name": "api-key-playing",
+      "atMs": 0,
+      "kind": "http",
+      "method": "GET",
+      "path": "/api/bot/fixture-bot-a",
+      "status": 200,
+      "body": {
+        "id": "fixture-bot-a",
+        "name": "合成机器人 A",
+        "connected": true,
+        "playing": true,
+        "paused": false,
+        "currentSong": {
+          "id": "10002",
+          "name": "窗边节拍",
+          "artist": "合成乐团",
+          "album": "测试专辑",
+          "platform": "netease",
+          "coverUrl": "",
+          "duration": 96
+        },
+        "queueSize": 1,
+        "volume": 50,
+        "playMode": "seq",
+        "elapsed": 0.08
+      }
+    },
+    {
+      "name": "api-key-elapsed",
+      "atMs": 3000,
+      "kind": "http",
+      "method": "GET",
+      "path": "/api/player/fixture-bot-a/elapsed",
+      "status": 200,
+      "body": {
+        "elapsed": 3.08
+      }
+    },
+    {
+      "name": "api-key-lyrics",
+      "atMs": 3050,
+      "kind": "http",
+      "method": "GET",
+      "path": "/api/music/lyrics/10002?platform=netease",
+      "status": 200,
+      "body": {
+        "lyrics": [
+          {
+            "time": 0.5,
+            "text": "窗边响起节拍"
+          },
+          {
+            "time": 2.75,
+            "text": "指尖轻敲桌面"
+          }
+        ]
+      }
+    },
+    {
+      "name": "unsynced-lines",
+      "atMs": 0,
+      "kind": "http",
+      "method": "GET",
+      "path": "/api/music/lyrics/fixture-item?platform=jellyfin",
+      "status": 200,
+      "body": {
+        "lyrics": [
+          {
+            "time": 0,
+            "text": "只有文字",
+            "synced": false
+          },
+          {
+            "time": 0,
+            "text": "没有时间",
+            "synced": false
+          }
+        ]
+      }
+    }
+  ]
+}

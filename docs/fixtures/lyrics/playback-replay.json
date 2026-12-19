@@ -1,0 +1,403 @@
+{
+  "version": 1,
+  "botId": "fixture-bot-a",
+  "events": [
+    {
+      "atMs": 0,
+      "kind": "wsText",
+      "body": {
+        "type": "init",
+        "bots": [
+          {
+            "id": "fixture-bot-a",
+            "name": "合成机器人 A",
+            "connected": true,
+            "playing": true,
+            "paused": false,
+            "currentSong": {
+              "id": "10001",
+              "name": "纸船练习曲",
+              "artist": "合成乐团",
+              "album": "测试专辑",
+              "platform": "netease",
+              "coverUrl": "https://assets.example.invalid/cover-a.png",
+              "duration": 120
+            },
+            "queueSize": 1,
+            "volume": 50,
+            "playMode": "seq",
+            "elapsed": 1.2,
+            "effectiveDuration": 30
+          },
+          {
+            "id": "fixture-bot-b",
+            "name": "合成机器人 B",
+            "connected": true,
+            "playing": true,
+            "paused": false,
+            "currentSong": {
+              "id": "10002",
+              "name": "窗边节拍",
+              "artist": "合成乐团",
+              "album": "测试专辑",
+              "platform": "netease",
+              "coverUrl": "",
+              "duration": 96
+            },
+            "queueSize": 1,
+            "volume": 50,
+            "playMode": "seq",
+            "elapsed": 20
+          }
+        ]
+      }
+    },
+    {
+      "atMs": 20,
+      "kind": "http",
+      "method": "GET",
+      "path": "/api/bot/fixture-bot-a",
+      "status": 200,
+      "body": {
+        "id": "fixture-bot-a",
+        "name": "合成机器人 A",
+        "connected": true,
+        "playing": true,
+        "paused": false,
+        "currentSong": {
+          "id": "10001",
+          "name": "纸船练习曲",
+          "artist": "合成乐团",
+          "album": "测试专辑",
+          "platform": "netease",
+          "coverUrl": "https://assets.example.invalid/cover-a.png",
+          "duration": 120
+        },
+        "queueSize": 1,
+        "volume": 50,
+        "playMode": "seq",
+        "elapsed": 1.22,
+        "effectiveDuration": 30
+      }
+    },
+    {
+      "atMs": 50,
+      "kind": "http",
+      "method": "GET",
+      "path": "/api/music/lyrics/10001?platform=netease",
+      "status": 200,
+      "body": {
+        "lyrics": [
+          {
+            "time": 1.25,
+            "text": "纸船沿河出发",
+            "translation": "The paper boat sets sail"
+          },
+          {
+            "time": 3.5,
+            "text": "晨光照在船尾",
+            "translation": "Morning light falls astern"
+          },
+          {
+            "time": 7,
+            "text": "水面留下波纹"
+          }
+        ]
+      }
+    },
+    {
+      "atMs": 3020,
+      "kind": "http",
+      "method": "GET",
+      "path": "/api/bot/fixture-bot-a",
+      "status": 200,
+      "body": {
+        "id": "fixture-bot-a",
+        "name": "合成机器人 A",
+        "connected": true,
+        "playing": true,
+        "paused": false,
+        "currentSong": {
+          "id": "10001",
+          "name": "纸船练习曲",
+          "artist": "合成乐团",
+          "album": "测试专辑",
+          "platform": "netease",
+          "coverUrl": "https://assets.example.invalid/cover-a.png",
+          "duration": 120
+        },
+        "queueSize": 1,
+        "volume": 50,
+        "playMode": "seq",
+        "elapsed": 3.8,
+        "effectiveDuration": 30
+      }
+    },
+    {
+      "atMs": 3600,
+      "kind": "wsText",
+      "body": {
+        "type": "stateChange",
+        "botId": "fixture-bot-a",
+        "status": {
+          "id": "fixture-bot-a",
+          "name": "合成机器人 A",
+          "connected": true,
+          "playing": false,
+          "paused": true,
+          "currentSong": {
+            "id": "10001",
+            "name": "纸船练习曲",
+            "artist": "合成乐团",
+            "album": "测试专辑",
+            "platform": "netease",
+            "coverUrl": "https://assets.example.invalid/cover-a.png",
+            "duration": 120
+          },
+          "queueSize": 1,
+          "volume": 50,
+          "playMode": "seq",
+          "elapsed": 4.35,
+          "effectiveDuration": 30
+        },
+        "queue": [
+          {
+            "id": "10001",
+            "name": "纸船练习曲",
+            "artist": "合成乐团",
+            "album": "测试专辑",
+            "platform": "netease",
+            "coverUrl": "https://assets.example.invalid/cover-a.png",
+            "duration": 120
+          }
+        ]
+      }
+    },
+    {
+      "atMs": 5200,
+      "kind": "wsText",
+      "body": {
+        "type": "stateChange",
+        "botId": "fixture-bot-a",
+        "status": {
+          "id": "fixture-bot-a",
+          "name": "合成机器人 A",
+          "connected": true,
+          "playing": true,
+          "paused": false,
+          "currentSong": {
+            "id": "10002",
+            "name": "窗边节拍",
+            "artist": "合成乐团",
+            "album": "测试专辑",
+            "platform": "netease",
+            "coverUrl": "",
+            "duration": 96
+          },
+          "queueSize": 1,
+          "volume": 50,
+          "playMode": "seq",
+          "elapsed": 0.08
+        },
+        "queue": [
+          {
+            "id": "10002",
+            "name": "窗边节拍",
+            "artist": "合成乐团",
+            "album": "测试专辑",
+            "platform": "netease",
+            "coverUrl": "",
+            "duration": 96
+          }
+        ]
+      }
+    },
+    {
+      "atMs": 5250,
+      "kind": "http",
+      "method": "GET",
+      "path": "/api/music/lyrics/10002?platform=netease",
+      "status": 200,
+      "body": {
+        "lyrics": [
+          {
+            "time": 0.5,
+            "text": "窗边响起节拍"
+          },
+          {
+            "time": 2.75,
+            "text": "指尖轻敲桌面"
+          }
+        ]
+      }
+    },
+    {
+      "atMs": 5700,
+      "kind": "wsText",
+      "body": {
+        "type": "stateChange",
+        "botId": "fixture-bot-b",
+        "status": {
+          "id": "fixture-bot-b",
+          "name": "合成机器人 B",
+          "connected": true,
+          "playing": true,
+          "paused": false,
+          "currentSong": {
+            "id": "10002",
+            "name": "窗边节拍",
+            "artist": "合成乐团",
+            "album": "测试专辑",
+            "platform": "netease",
+            "coverUrl": "",
+            "duration": 96
+          },
+          "queueSize": 1,
+          "volume": 50,
+          "playMode": "seq",
+          "elapsed": 1.1
+        },
+        "queue": [
+          {
+            "id": "10002",
+            "name": "窗边节拍",
+            "artist": "合成乐团",
+            "album": "测试专辑",
+            "platform": "netease",
+            "coverUrl": "",
+            "duration": 96
+          }
+        ]
+      }
+    },
+    {
+      "atMs": 8000,
+      "kind": "wsText",
+      "body": {
+        "type": "stateChange",
+        "botId": "fixture-bot-a",
+        "status": {
+          "id": "fixture-bot-a",
+          "name": "合成机器人 A",
+          "connected": true,
+          "playing": true,
+          "paused": false,
+          "currentSong": {
+            "id": "10003",
+            "name": "纯音乐样本",
+            "artist": "合成乐团",
+            "album": "测试专辑",
+            "platform": "netease",
+            "coverUrl": "",
+            "duration": 75
+          },
+          "queueSize": 1,
+          "volume": 50,
+          "playMode": "seq",
+          "elapsed": 0.06
+        },
+        "queue": [
+          {
+            "id": "10003",
+            "name": "纯音乐样本",
+            "artist": "合成乐团",
+            "album": "测试专辑",
+            "platform": "netease",
+            "coverUrl": "",
+            "duration": 75
+          }
+        ]
+      }
+    },
+    {
+      "atMs": 8050,
+      "kind": "http",
+      "method": "GET",
+      "path": "/api/music/lyrics/10003?platform=netease",
+      "status": 200,
+      "body": {
+        "lyrics": []
+      }
+    },
+    {
+      "atMs": 10000,
+      "kind": "wsText",
+      "body": {
+        "type": "stateChange",
+        "botId": "fixture-bot-a",
+        "status": {
+          "id": "fixture-bot-a",
+          "name": "合成机器人 A",
+          "connected": true,
+          "playing": false,
+          "paused": false,
+          "currentSong": null,
+          "queueSize": 0,
+          "volume": 50,
+          "playMode": "seq",
+          "elapsed": 0
+        },
+        "queue": []
+      }
+    },
+    {
+      "atMs": 11000,
+      "kind": "wsText",
+      "body": {
+        "type": "botDisconnected",
+        "botId": "fixture-bot-a",
+        "status": {
+          "id": "fixture-bot-a",
+          "name": "合成机器人 A",
+          "connected": false,
+          "playing": false,
+          "paused": false,
+          "currentSong": null,
+          "queueSize": 0,
+          "volume": 50,
+          "playMode": "seq",
+          "elapsed": 0
+        }
+      }
+    },
+    {
+      "atMs": 12000,
+      "kind": "wsEof"
+    },
+    {
+      "atMs": 13000,
+      "kind": "wsText",
+      "body": {
+        "type": "init",
+        "bots": [
+          {
+            "id": "fixture-bot-a",
+            "name": "合成机器人 A",
+            "connected": true,
+            "playing": true,
+            "paused": false,
+            "currentSong": {
+              "id": "10002",
+              "name": "窗边节拍",
+              "artist": "合成乐团",
+              "album": "测试专辑",
+              "platform": "netease",
+              "coverUrl": "",
+              "duration": 96
+            },
+            "queueSize": 1,
+            "volume": 50,
+            "playMode": "seq",
+            "elapsed": 1
+          }
+        ]
+      }
+    },
+    {
+      "atMs": 14000,
+      "kind": "wsClose",
+      "code": 1008,
+      "reason": "guest mode disabled"
+    }
+  ]
+}
