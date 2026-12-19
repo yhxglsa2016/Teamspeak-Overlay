@@ -200,6 +200,9 @@ pub fn run() -> Result<(), StartupError> {
         system::confirm_main_close,
         system::set_hotkey_recording,
         commands::voice::get_voice_snapshot,
+        commands::voice::get_voice_collection,
+        commands::voice::get_voice_group,
+        commands::voice::get_voice_connections,
         commands::voice::get_source_status,
         voice::perf::record_perf_frame,
         commands::mock::get_mock_state,
@@ -244,30 +247,48 @@ pub fn run() -> Result<(), StartupError> {
             app.manage(overlay_manager);
 
             let handle = app.handle().clone();
-            let voice_store = Arc::new(voice::VoiceStateStore::new(move |event| {
-                // Store 在持锁时调用此闭包。主线程调度可能内联执行，回调只使用事件载荷。
-                voice::events::emit(&handle, event);
-                match event {
-                    voice::VoiceEvent::Snapshot { has_valid_data, .. }
-                    | voice::VoiceEvent::Delta { has_valid_data, .. } => {
-                        handle
-                            .state::<overlay::OverlayManager>()
-                            .set_has_valid_data(has_valid_data);
-                    }
-                    voice::VoiceEvent::Activity(_) => {}
-                    voice::VoiceEvent::SourceStatus(status) => {
-                        let active_source = status.active_source;
-                        let app = handle.clone();
-                        if let Err(error) = handle.run_on_main_thread(move || {
-                            if let Some(tray) = app.try_state::<tray::TrayController>() {
-                                tray.sync_active_source(active_source);
+            let collection_handle = handle.clone();
+            let voice_store = Arc::new(voice::VoiceStateStore::with_collection_publisher(
+                move |event| {
+                    // Store 在持锁时调用此闭包。主线程调度可能内联执行，回调只使用事件载荷。
+                    voice::events::emit(&handle, event);
+                    match event {
+                        voice::VoiceEvent::Snapshot { has_valid_data, .. }
+                        | voice::VoiceEvent::Delta { has_valid_data, .. } => {
+                            handle
+                                .state::<overlay::OverlayManager>()
+                                .set_has_valid_data(has_valid_data);
+                        }
+                        voice::VoiceEvent::Activity(_) => {}
+                        voice::VoiceEvent::SourceStatus(status) => {
+                            let active_source = status.active_source;
+                            let app = handle.clone();
+                            if let Err(error) = handle.run_on_main_thread(move || {
+                                if let Some(tray) = app.try_state::<tray::TrayController>() {
+                                    tray.sync_active_source(active_source);
+                                }
+                            }) {
+                                tracing::warn!(%error, "调度托盘状态同步失败");
                             }
-                        }) {
-                            tracing::warn!(%error, "调度托盘状态同步失败");
                         }
                     }
-                }
-            }));
+                },
+                move |event| {
+                    use voice::CollectionVoiceEvent;
+                    voice::events::emit_collection(&collection_handle, event);
+                    match event {
+                        CollectionVoiceEvent::Collection { has_valid_data, .. }
+                        | CollectionVoiceEvent::Snapshot { has_valid_data, .. }
+                        | CollectionVoiceEvent::Delta { has_valid_data, .. } => {
+                            collection_handle
+                                .state::<overlay::OverlayManager>()
+                                .set_has_valid_data(has_valid_data);
+                        }
+                        CollectionVoiceEvent::Activity(_)
+                        | CollectionVoiceEvent::ConnectionsChanged => {}
+                    }
+                },
+            ));
             if let Err(error) = voice_store.set_source_mode(initial_source_mode) {
                 tracing::warn!(%error, "初始化数据源模式到语音状态存储失败");
             }
@@ -509,6 +530,9 @@ mod tests {
                 "allow-confirm-main-close",
                 "allow-set-hotkey-recording",
                 "allow-get-voice-snapshot",
+                "allow-get-voice-collection",
+                "allow-get-voice-group",
+                "allow-get-voice-connections",
                 "allow-get-source-status",
                 "allow-get-mock-state",
                 "allow-start-mock-preset",
@@ -534,6 +558,8 @@ mod tests {
                 "allow-set-voice-overlay-content-size",
                 "allow-save-voice-overlay-position",
                 "allow-get-voice-snapshot",
+                "allow-get-voice-collection",
+                "allow-get-voice-group",
                 "allow-record-perf-frame"
             ])
         );

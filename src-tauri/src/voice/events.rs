@@ -2,8 +2,10 @@ use tauri::{AppHandle, Emitter, EventTarget};
 
 use crate::window_auth::{MAIN, OVERLAY_VOICE};
 
-use super::{perf, VoiceEvent};
+use super::{perf, CollectionVoiceEvent, VoiceEvent};
 
+pub const COLLECTION_EVENT: &str = "voice://collection";
+pub const CONNECTIONS_CHANGED_EVENT: &str = "source://connections-changed";
 pub const SNAPSHOT_EVENT: &str = "voice://snapshot";
 pub const DELTA_EVENT: &str = "voice://delta";
 pub const ACTIVITY_EVENT: &str = "voice://activity";
@@ -27,5 +29,25 @@ pub fn emit(app: &AppHandle, event: VoiceEvent<'_>) {
     };
     if result.is_err() {
         tracing::warn!("发送语音状态事件失败");
+    }
+}
+
+pub fn emit_collection(app: &AppHandle, event: CollectionVoiceEvent<'_>) {
+    let overlay = EventTarget::webview_window(OVERLAY_VOICE);
+    let result = match event {
+        CollectionVoiceEvent::Collection { event, .. } => {
+            app.emit_to(overlay, COLLECTION_EVENT, event)
+        }
+        CollectionVoiceEvent::Snapshot { event, .. } => app.emit_to(overlay, SNAPSHOT_EVENT, event),
+        CollectionVoiceEvent::Delta { event, .. } => app.emit_to(overlay, DELTA_EVENT, event),
+        CollectionVoiceEvent::Activity(event) => app.emit_to(overlay, ACTIVITY_EVENT, event),
+        CollectionVoiceEvent::ConnectionsChanged => app.emit_to(
+            EventTarget::webview_window(MAIN),
+            CONNECTIONS_CHANGED_EVENT,
+            (),
+        ),
+    };
+    if result.is_err() {
+        tracing::warn!("发送语音集合事件失败");
     }
 }

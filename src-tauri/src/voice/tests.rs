@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::domain::{PatchField, TalkStatus, Ts3Status, Ts6AuthState, Ts6Status};
 
-fn member() -> ChannelMember {
+pub(super) fn member() -> ChannelMember {
     serde_json::from_value(json!({
         "id": "mock:1:42", "nickname": "Alice", "isSelf": false, "talkStatus": "silent",
         "inputMuted": true, "outputMuted": true, "inputHardwareDisabled": false,

@@ -10,6 +10,8 @@
     "allow-set-voice-overlay-content-size",
     "allow-save-voice-overlay-position",
     "allow-get-voice-snapshot",
+    "allow-get-voice-collection",
+    "allow-get-voice-group",
     "allow-record-perf-frame"
   ]
 }
