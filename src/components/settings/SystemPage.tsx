@@ -46,7 +46,12 @@ function allocateRecordingSession() {
   return session;
 }
 
-export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWindow; active: boolean }) {
+export function SystemPage({ windowHandle, active, onAlert, modalOpen }: {
+  windowHandle: WebviewWindow;
+  active: boolean;
+  onAlert: (message: string, tone?: "error" | "warning") => void;
+  modalOpen: boolean;
+}) {
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const pending = useRef(false);
@@ -54,17 +59,14 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
   const [recordingReady, setRecordingReady] = useState(false);
   const [nativeSession, setNativeSession] = useState<number | null>(null);
   const currentRecording = useRef<Recording | null>(null);
-  const [error, setError] = useState("");
   const [diagnostics, setDiagnostics] = useState<DiagnosticsInfo | null>(null);
-  const [diagnosticsError, setDiagnosticsError] = useState("");
   const [openingLogs, setOpeningLogs] = useState(false);
 
   async function handleOpenLogsDirectory() {
     if (openingLogs) return;
     setOpeningLogs(true);
-    setDiagnosticsError("");
     const failure = await openLogsDirectory();
-    if (failure) setDiagnosticsError(failure);
+    if (failure) onAlert(failure);
     setOpeningLogs(false);
   }
 
@@ -72,17 +74,16 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
     if (!status || pending.current) return;
     pending.current = true;
     setBusy(true);
-    setError("");
     try {
       setStatus(await saveSystemChange(status, change, (next) =>
         invoke<SystemStatus>("set_system_setting", { change: next }),
       ));
     } catch (cause) {
-      setError(describeSystemError(cause));
       try {
         setStatus(await invoke<SystemStatus>("get_system_status"));
+        onAlert(describeSystemError(cause));
       } catch (refreshError) {
-        setError(`${describeSystemError(cause)}；刷新系统设置失败：${describeSystemError(refreshError)}`);
+        onAlert(`${describeSystemError(cause)}；刷新系统设置失败：${describeSystemError(refreshError)}`);
       }
     } finally {
       pending.current = false;
@@ -95,12 +96,11 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
     currentRecording.current = null;
     setRecording(null);
     setNativeSession(null);
-    void recordingRequests.stop(session).catch((cause) => setError(describeSystemError(cause)));
+    void recordingRequests.stop(session).catch((cause) => onAlert(describeSystemError(cause)));
   }
 
   async function beginRecording(setting: BindingSetting) {
     if (!active || !recordingReady || pending.current || currentRecording.current) return;
-    setError("");
     try {
       const session = allocateRecordingSession();
       const capture = { session, setting };
@@ -112,11 +112,11 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
       } catch (cause) {
         if (currentRecording.current?.session === session) {
           releaseRecording(session);
-          setError(describeSystemError(cause));
+          onAlert(describeSystemError(cause));
         }
       }
     } catch (cause) {
-      setError(describeSystemError(cause));
+      onAlert(describeSystemError(cause));
     }
   }
 
@@ -125,6 +125,16 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
     await changeSetting({ setting: capture.setting, value: shortcut });
     releaseRecording(capture.session);
   }
+
+  const reportStatusError = useEffectEvent((message: string) => onAlert(message, "warning"));
+  const autostartError = status?.autostartError;
+  const hotkeyError = status?.hotkeyError;
+  useEffect(() => {
+    if (autostartError) reportStatusError(autostartError);
+  }, [autostartError]);
+  useEffect(() => {
+    if (hotkeyError) reportStatusError(hotkeyError);
+  }, [hotkeyError]);
 
   const onNativeRecording = useEffectEvent(({ payload }: { payload: RecordingEvent }) => {
     const capture = currentRecording.current;
@@ -161,7 +171,7 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
         const diagnosticsInfo = await getDiagnosticsInfo();
         if (!disposed && diagnosticsInfo) setDiagnostics(diagnosticsInfo);
       } catch (cause) {
-        if (!disposed) setError(describeSystemError(cause));
+        if (!disposed) onAlert(describeSystemError(cause));
       }
     }
     void loadStatus();
@@ -181,7 +191,7 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
       () => currentRecording.current?.session === session && !pending.current,
       () => {
         releaseRecording(session);
-        setError("快捷键录制已结束，请重新录制");
+        onAlert("快捷键录制已结束，请重新录制");
       },
     ));
   useEffect(() => {
@@ -207,8 +217,8 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
     if (capture) releaseRecording(capture.session);
   });
   useEffect(() => {
-    if (!active) cancelOnNavigation();
-  }, [active]);
+    if (!active || modalOpen) cancelOnNavigation();
+  }, [active, modalOpen]);
   useEffect(() => {
     const cancelOnBlur = () => cancelOnNavigation();
     window.addEventListener("blur", cancelOnBlur);
@@ -217,18 +227,16 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
 
   const handleKeyDown = useEffectEvent((event: KeyboardEvent) => {
     const capture = currentRecording.current;
-    if (!capture) return;
+    if (!capture || modalOpen) return;
     event.preventDefault();
     event.stopPropagation();
     if (pending.current) return;
     const result = interpretRecordingKey(event);
     if (result.kind === "cancel") {
-      setError("");
       releaseRecording(capture.session);
-    } else if (result.kind === "invalid") {
-      setError(INVALID_SHORTCUT);
-    } else if (result.kind === "numpad") {
-      setError(NUMPAD_UNSUPPORTED);
+    } else if (result.kind === "invalid" || result.kind === "numpad") {
+      releaseRecording(capture.session);
+      onAlert(result.kind === "numpad" ? NUMPAD_UNSUPPORTED : INVALID_SHORTCUT, "warning");
     } else if (result.kind === "shortcut") {
       void acceptShortcut(capture, result.shortcut);
     }
@@ -244,8 +252,7 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
       <header className="settings-page-header">
         <h1 className="settings-page-title">通用与系统</h1>
       </header>
-      {error && <div className="settings-banner settings-banner--error" role="alert">{error}</div>}
-      {!status && !error && <p className="settings-row-desc" role="status">正在读取系统设置…</p>}
+      {!status && <p className="settings-row-desc" role="status">正在读取系统设置…</p>}
       {status && (
         <>
           <SettingsCard>
@@ -257,12 +264,11 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
                 label="开机自动启动"
               />
             </SettingRow>
-            {status.autostartError && (
-              <div className="settings-banner settings-banner--error" role="alert">{status.autostartError}</div>
-            )}
             <SettingRow
               title="关闭窗口时最小化到系统托盘"
-              description="开启后关闭设置窗口仍会保留悬浮窗和数据源，可从托盘重新打开设置或退出程序。"
+              description={status.config.closeBehaviorRemembered
+                ? "开启时点击关闭会隐藏设置窗口，悬浮窗和数据源继续运行。关闭此开关后，点击关闭会退出软件。"
+                : "首次关闭时会询问。切换此开关可直接保存关闭习惯。"}
             >
               <ToggleSwitch
                 checked={status.config.minimizeToTrayOnClose}
@@ -281,9 +287,6 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
                 label="全局快捷键"
               />
             </SettingRow>
-            {status.hotkeyError && (
-              <div className="settings-banner settings-banner--error" role="alert">{status.hotkeyError}</div>
-            )}
             {ACTIONS.map(({ setting, label }) => {
               const isRecording = recording?.setting === setting;
               const shortcut = status.config[setting];
@@ -359,9 +362,6 @@ export function SystemPage({ windowHandle, active }: { windowHandle: WebviewWind
                 </button>
               </div>
             </div>
-            {diagnosticsError && (
-              <div className="settings-banner settings-banner--error" role="alert">{diagnosticsError}</div>
-            )}
           </SettingsCard>
         </>
       )}

@@ -38,6 +38,36 @@ test("rejects numpad digits with or without Num Lock and accepts main keyboard d
     .toEqual({ kind: "shortcut", shortcut: "Ctrl+1" });
 });
 
+test.each([
+  ["Digit1", "Process", true, true, false, "Ctrl+1"],
+  ["Digit1", "1", true, true, false, "Ctrl+1"],
+  ["BracketLeft", "Process", true, false, true, "Alt+["],
+  ["BracketLeft", "【", true, false, true, "Alt+["],
+  ["BracketLeft", "【", false, false, true, "Alt+["],
+  ["KeyA", "Process", true, true, false, "Ctrl+A"],
+] as const)("records %s from the physical key during IME input", (code, key, isComposing, ctrlKey, altKey, shortcut) => {
+  expect(interpretRecordingKey(keyEvent({ code, key, isComposing, ctrlKey, altKey })))
+    .toEqual({ kind: "shortcut", shortcut });
+});
+
+test.each([
+  ["BracketLeft", "["], ["BracketRight", "]"], ["Minus", "-"], ["Equal", "="],
+  ["Backquote", "`"], ["Backslash", "\\"], ["Semicolon", ";"],
+  ["Quote", "'"], ["Comma", ","], ["Period", "."], ["Slash", "/"],
+])("normalizes and records physical punctuation %s", (code, symbol) => {
+  const shortcut = "Ctrl+Shift+" + symbol;
+  expect(normalizeShortcut("Shift+Ctrl+" + symbol)).toBe(shortcut);
+  expect(interpretRecordingKey(keyEvent({ code, key: "Process", ctrlKey: true, shiftKey: true })))
+    .toEqual({ kind: "shortcut", shortcut });
+});
+
+test("rejects composing numpad keys and ignores unmodified IME input", () => {
+  expect(interpretRecordingKey(keyEvent({ code: "Numpad1", key: "Process", isComposing: true, ctrlKey: true })))
+    .toEqual({ kind: "numpad" });
+  expect(interpretRecordingKey(keyEvent({ code: "Digit1", key: "Process", isComposing: true })))
+    .toEqual({ kind: "ignore" });
+});
+
 test("pressing Escape immediately cancels a queued start before any native request", async () => {
   const setNative = vi.fn(async () => undefined);
   const requests = createRecordingRequests(setNative);

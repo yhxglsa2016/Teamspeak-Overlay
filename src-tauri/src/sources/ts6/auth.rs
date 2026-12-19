@@ -1025,6 +1025,15 @@ fn publish_status(
     let _ = event_tx.try_send(Ts6AuthEvent::Status(status));
 }
 
+fn log_retry(attempt: u32, delay_ms: u64) {
+    const MESSAGE: &str = "TS6 连接将按退避策略重试";
+    if attempt < 3 {
+        tracing::info!(attempt, delay_ms, "{MESSAGE}");
+    } else {
+        tracing::debug!(attempt, delay_ms, "{MESSAGE}");
+    }
+}
+
 fn retry_attempt(effects: &[AuthEffect]) -> Option<u32> {
     effects.iter().find_map(|effect| match effect {
         AuthEffect::Retry { attempt } => Some(*attempt),
@@ -1178,7 +1187,7 @@ async fn run_supervisor(
             }
             RunMode::Backoff { attempt } => {
                 let delay_ms = config.backoff.delay_ms(attempt, config.jitter.sample());
-                tracing::info!(attempt, delay_ms, "TS6 连接将按退避策略重试");
+                log_retry(attempt, delay_ms);
                 let timer = sleep(Duration::from_millis(delay_ms));
                 tokio::pin!(timer);
                 loop {
@@ -1640,6 +1649,39 @@ impl<'a> Session<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retry_logging_limits_info_to_the_first_three_attempts() {
+        use std::sync::Mutex;
+        use tracing::{Event, Level, Subscriber};
+        use tracing_subscriber::{layer::Context, prelude::*, Layer};
+
+        struct RecordLevels(Arc<Mutex<Vec<Level>>>);
+        impl<S: Subscriber> Layer<S> for RecordLevels {
+            fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+                self.0.lock().unwrap().push(*event.metadata().level());
+            }
+        }
+
+        let levels = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(RecordLevels(Arc::clone(&levels)));
+        tracing::subscriber::with_default(subscriber, || {
+            for attempt in [0, 1, 2, 3, u32::MAX, 0] {
+                super::log_retry(attempt, 8000);
+            }
+        });
+        assert_eq!(
+            *levels.lock().unwrap(),
+            [
+                Level::INFO,
+                Level::INFO,
+                Level::INFO,
+                Level::DEBUG,
+                Level::DEBUG,
+                Level::INFO
+            ]
+        );
+    }
+
     use std::{
         env, fs,
         future::Future,

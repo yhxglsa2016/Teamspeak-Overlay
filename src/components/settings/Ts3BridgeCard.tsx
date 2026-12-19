@@ -10,6 +10,7 @@ interface Ts3BridgeCardProps {
   configuredPort: number;
   ts6Port: number;
   onPortSaved: (port: number) => void;
+  onAlert: (message: string, tone?: "error" | "warning") => void;
 }
 
 export function Ts3BridgeCard({
@@ -17,29 +18,30 @@ export function Ts3BridgeCard({
   configuredPort,
   ts6Port,
   onPortSaved,
+  onAlert,
 }: Ts3BridgeCardProps) {
   const ts3 = sourceStatus?.ts3;
   const currentPort = ts3?.port ?? configuredPort;
   const [draft, setDraft] = useState(String(currentPort));
   const [saving, setSaving] = useState(false);
-  const [portError, setPortError] = useState<string | null>(null);
-  const [openError, setOpenError] = useState<string | null>(null);
-
   useEffect(() => setDraft(String(currentPort)), [currentPort]);
 
   const details = describeTs3Status(sourceStatus);
   const validation = validatePorts(String(ts6Port), draft);
-  const canSave = !saving && validation.ok &&
-    (validation.ts3Port !== currentPort || Boolean(ts3 && !ts3.serverListening));
+  const canSave = !saving &&
+    (draft.trim() !== String(currentPort) || Boolean(ts3 && !ts3.serverListening));
 
   async function save() {
-    if (!canSave || !validation.ok) return;
+    if (!canSave) return;
+    if (!validation.ok) {
+      onAlert(validation.error, "warning");
+      return;
+    }
     setSaving(true);
-    setPortError(null);
     const result = await saveTs3BridgePort(validation.ts3Port, currentPort);
     setDraft(String(result.port));
-    setPortError(result.error);
-    if (result.error === null) onPortSaved(result.port);
+    if (result.error) onAlert(result.error);
+    else onPortSaved(result.port);
     setSaving(false);
   }
 
@@ -51,7 +53,6 @@ export function Ts3BridgeCard({
       </div>
       <div className="settings-status-guide" role="status">
         <p className="settings-row-desc">{details.guidance}</p>
-        {ts3?.lastError && <p className="settings-inline-error" role="alert">{ts3.lastError}</p>}
       </div>
       <dl className="settings-mock-meta">
         <div><dt>插件版本</dt><dd>{ts3?.pluginVersion ?? "—"}</dd></div>
@@ -70,16 +71,13 @@ export function Ts3BridgeCard({
             value={draft}
             disabled={saving}
             aria-invalid={!validation.ok}
-            onChange={(event) => { setDraft(event.currentTarget.value); setPortError(null); }}
+            onChange={(event) => setDraft(event.currentTarget.value)}
           />
           <button type="submit" className="settings-btn settings-btn--primary" disabled={!canSave}>
             {saving ? "保存中…" : "保存端口"}
           </button>
         </div>
       </form>
-      {(!validation.ok || portError) && (
-        <p className="settings-inline-error" role="alert">{validation.ok ? portError : validation.error}</p>
-      )}
       <div className="settings-row settings-bridge-port">
         <div className="settings-row-text">
           <div className="settings-row-title">安装插件</div>
@@ -89,11 +87,13 @@ export function Ts3BridgeCard({
           </div>
         </div>
         <button type="button" className="settings-btn"
-          onClick={async () => setOpenError(await openTs3PluginDirectory())}>
+          onClick={async () => {
+            const error = await openTs3PluginDirectory();
+            if (error) onAlert(error);
+          }}>
           打开插件目录
         </button>
       </div>
-      {openError && <p className="settings-inline-error" role="alert">{openError}</p>}
     </SettingsCard>
   );
 }

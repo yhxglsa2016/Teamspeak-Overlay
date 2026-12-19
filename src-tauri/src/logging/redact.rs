@@ -585,6 +585,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn bridge_target_delimiter_keeps_loopback_lifecycle_readable() {
+        for event in ["TS3 Bridge 已开始监听", "TS3 Bridge 已停止监听"] {
+            let line = format!(
+                "INFO teamspeak_overlay::sources::ts3::server | {event} loopback=127.0.0.1:23579"
+            );
+            assert_eq!(sanitize_log_line(&line), line);
+            let with_sensitive_fields =
+                format!("{line} server: remote.example.org:9987 token=private-value");
+            assert_eq!(
+                sanitize_log_line(&with_sensitive_fields),
+                format!("{line} server: [REDACTED] token=[REDACTED]")
+            );
+        }
+    }
+
+    #[test]
     fn line_redaction_masks_credentials_and_personal_fields_across_formats() {
         let line = concat!(
             r#"DEBUG TS6 apiKey="top secret" token=raw-token tokenDpapi=dpapi-cipher "#,

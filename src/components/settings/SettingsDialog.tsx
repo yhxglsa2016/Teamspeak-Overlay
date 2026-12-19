@@ -1,0 +1,114 @@
+import { CircleAlert, TriangleAlert, X } from "lucide-react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+
+interface SettingsDialogProps {
+  title: string;
+  message: string;
+  onDismiss: () => void;
+  actions: ReactNode;
+  children?: ReactNode;
+  tone?: "error" | "warning";
+  busy?: boolean;
+}
+
+function SettingsDialog({
+  title, message, onDismiss, actions, children, tone, busy = false,
+}: SettingsDialogProps) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+  const messageId = useId();
+  const Icon = tone === "warning" ? TriangleAlert : CircleAlert;
+
+  useEffect(() => {
+    const modal = dialog.current;
+    modal?.showModal();
+    return () => modal?.close();
+  }, []);
+
+  return (
+    <dialog
+      ref={dialog}
+      className="settings-dialog"
+      role={tone ? "alertdialog" : undefined}
+      aria-labelledby={titleId}
+      aria-describedby={messageId}
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!busy) onDismiss();
+      }}
+      onClick={(event) => {
+        if (!busy && event.target === event.currentTarget) onDismiss();
+      }}
+    >
+      <div className="settings-dialog-panel">
+        <header className="settings-dialog-header">
+          <h2 id={titleId}>
+            {tone && <Icon className="settings-dialog-icon" data-tone={tone} size={20} aria-hidden="true" />}
+            {title}
+          </h2>
+          <button type="button" className="settings-btn settings-dialog-close"
+            aria-label="关闭对话框" disabled={busy} onClick={onDismiss}>
+            <X size={16} aria-hidden="true" />
+          </button>
+        </header>
+        <p id={messageId}>{message}</p>
+        {children}
+        <footer className="settings-dialog-actions">{actions}</footer>
+      </div>
+    </dialog>
+  );
+}
+
+export function SettingsAlert({
+  message, tone, onDismiss,
+}: {
+  message: string;
+  tone: "error" | "warning";
+  onDismiss: () => void;
+}) {
+  return (
+    <SettingsDialog
+      title={tone === "warning" ? "提醒" : "操作或配置异常"}
+      message={message}
+      tone={tone}
+      onDismiss={onDismiss}
+      actions={<button type="button" className="settings-btn settings-btn--primary"
+        autoFocus onClick={onDismiss}>知道了</button>}
+    />
+  );
+}
+
+export function CloseBehaviorDialog({
+  busy, onDismiss, onChoose,
+}: {
+  busy: boolean;
+  onDismiss: () => void;
+  onChoose: (minimizeToTray: boolean, remember: boolean) => void;
+}) {
+  const [remember, setRemember] = useState(false);
+  return (
+    <SettingsDialog
+      title="关闭主窗口"
+      message="请选择点击关闭按钮时的行为"
+      onDismiss={onDismiss}
+      busy={busy}
+      actions={
+        <>
+          <button type="button" className="settings-btn" disabled={busy} onClick={() => onChoose(false, remember)}>
+            退出软件
+          </button>
+          <button type="button" className="settings-btn settings-btn--primary" autoFocus
+            disabled={busy} onClick={() => onChoose(true, remember)}>
+            最小化到托盘
+          </button>
+        </>
+      }
+    >
+      <label className="settings-dialog-checkbox">
+        <input type="checkbox" checked={remember} disabled={busy}
+          onChange={(event) => setRemember(event.currentTarget.checked)} />
+        记住我的选择，不再提示
+      </label>
+    </SettingsDialog>
+  );
+}

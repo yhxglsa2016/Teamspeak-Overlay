@@ -1,5 +1,6 @@
 import type { CSSProperties } from "react";
-import type { ActivityFeedDirection } from "./activityFeed";
+import { MAX_ACTIVITY_ITEMS, type ActivityFeedDirection } from "./activityFeed";
+import { requiredActivityHeightPx } from "./activityFeedView";
 import { hexToRgb, rgbChannels, type RgbColor } from "./components/voiceCapsuleStyles";
 
 /**
@@ -15,7 +16,7 @@ export const EDIT_HEADER_TOTAL_HEIGHT_PX = EDIT_HEADER_HEIGHT_PX + EDIT_HEADER_G
  * 向上展开动态条固定预留槽位高度：3 条(22px) + 2 处间距(3px) + 底部间距(4px) = 76px。
  * 固定槽位使 0~3 条动态条增删或退场时 HWND 顶部与成员列表屏幕 Y 零变化，彻底消除跨进程重绘抖动。
  */
-export const ABOVE_ACTIVITY_SLOT_HEIGHT_PX = 76;
+export const ABOVE_ACTIVITY_SLOT_HEIGHT_PX = requiredActivityHeightPx(MAX_ACTIVITY_ITEMS);
 export const EDIT_BUTTON_WIDTH_PX = 68;
 export const EDIT_BUTTON_HEIGHT_PX = 20;
 export const EDIT_WINDOW_MIN_LOGICAL_WIDTH_PX =
@@ -40,23 +41,16 @@ export const EDIT_QUICK_LOCK_BUTTON_RECT: LogicalRect = {
   height: EDIT_BUTTON_HEIGHT_PX,
 };
 
-/**
- * 计算成员列表上方的临时逻辑偏移量：
- * - 未锁定编辑态包含顶部拖拽条（24px）及其下间距（6px），共 30px；
- * - 启用动态条且向上展开时包含固定 76px 透明动态条槽位高度（与当前 0~3 条动态条数量无关）。
- * 槽位高度恒定确保增减成员与动态条出现/消失时 HWND 顶部坐标不变化，成员列表屏幕 Y 零跳动。
- */
+/** 成员上方始终预留控制栏，向上展开时另外预留 76px 动态条槽位。 */
 export function computeVoiceTopOffsetLogical(params: {
-  readonly locked: boolean;
   readonly activityFeedEnabled: boolean;
   readonly feedDirection: ActivityFeedDirection;
 }): number {
-  const editHeaderOffset = params.locked ? 0 : EDIT_HEADER_TOTAL_HEIGHT_PX;
   const aboveSlotOffset =
     params.activityFeedEnabled && params.feedDirection === "above"
       ? ABOVE_ACTIVITY_SLOT_HEIGHT_PX
       : 0;
-  return editHeaderOffset + aboveSlotOffset;
+  return EDIT_HEADER_TOTAL_HEIGHT_PX + aboveSlotOffset;
 }
 
 /**

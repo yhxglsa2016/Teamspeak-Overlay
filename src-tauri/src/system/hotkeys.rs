@@ -2,7 +2,9 @@ use std::{collections::BTreeMap, fmt, str::FromStr};
 
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOD_ALT, MOD_CONTROL, MOD_SHIFT, VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_HOME, VK_INSERT,
-    VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    VK_LEFT, VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
+    VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 
 use crate::config::SystemConfig;
@@ -28,6 +30,17 @@ const NAMED_KEYS: &[(&str, u16)] = &[
     ("Space", VK_SPACE),
     ("Tab", VK_TAB),
     ("Up", VK_UP),
+    ("[", VK_OEM_4),
+    ("]", VK_OEM_6),
+    ("-", VK_OEM_MINUS),
+    ("=", VK_OEM_PLUS),
+    ("`", VK_OEM_3),
+    ("\\", VK_OEM_5),
+    (";", VK_OEM_1),
+    ("'", VK_OEM_7),
+    (",", VK_OEM_COMMA),
+    (".", VK_OEM_PERIOD),
+    ("/", VK_OEM_2),
 ];
 const INVALID: &str = "请输入 Ctrl、Alt 或 Shift 加一个有效主键的组合";
 const NUMPAD_UNSUPPORTED: &str = "暂不支持小键盘按键，请使用主键盘区按键";
@@ -326,6 +339,19 @@ mod tests {
         for value in ["Ctrl+Numpad1", "Shift+numpad0", "Alt+NumpadEnter"] {
             assert_eq!(value.parse::<Hotkey>(), Err(NUMPAD_UNSUPPORTED), "{value}");
         }
+    }
+
+    #[test]
+    fn main_keyboard_punctuation_round_trips_with_native_virtual_keys() {
+        for &(symbol, virtual_key) in &NAMED_KEYS[14..] {
+            let shortcut = format!("Alt+{symbol}");
+            let hotkey = key(&shortcut);
+            assert_eq!(hotkey.key, virtual_key);
+            assert_eq!(hotkey.modifiers, MOD_ALT);
+            assert_eq!(hotkey.to_string(), shortcut);
+        }
+        assert_eq!(key("Ctrl+1").key, 0x31);
+        assert_eq!(key("Alt+[").key, VK_OEM_4);
     }
 
     #[test]

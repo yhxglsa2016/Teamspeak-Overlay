@@ -103,6 +103,8 @@ pub enum OverlayAlign {
 pub struct SystemConfig {
     pub auto_start: bool,
     pub minimize_to_tray_on_close: bool,
+    #[serde(default)]
+    pub close_behavior_remembered: bool,
     pub hotkey_enabled: bool,
     #[serde(deserialize_with = "Option::deserialize")]
     pub toggle_lock_hotkey: Option<String>,
@@ -267,6 +269,7 @@ impl Default for AppConfig {
             system: SystemConfig {
                 auto_start: false,
                 minimize_to_tray_on_close: true,
+                close_behavior_remembered: false,
                 hotkey_enabled: false,
                 toggle_lock_hotkey: None,
                 toggle_visibility_hotkey: None,

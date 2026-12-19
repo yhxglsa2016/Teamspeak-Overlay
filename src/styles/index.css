@@ -608,12 +608,6 @@ html[data-window="overlay-voice"] body::-webkit-scrollbar {
   margin-top: 8px;
 }
 
-.settings-inline-error {
-  margin: 6px 0 0;
-  font-size: 11.5px;
-  color: var(--danger);
-}
-
 .settings-status-guide {
   margin-top: 8px;
   padding: 9px 10px;
@@ -744,10 +738,92 @@ html[data-window="overlay-voice"] body::-webkit-scrollbar {
   line-height: 1.5;
 }
 
-.settings-banner--error {
-  border: 1px solid rgba(239, 68, 68, 0.3);
-  background-color: rgba(239, 68, 68, 0.12);
-  color: #f87171;
+/* Native modal top layer keeps alerts out of the settings layout and traps focus. */
+.settings-dialog {
+  position: fixed;
+  inset: 0;
+  width: min(420px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  margin: auto;
+  padding: 0;
+  overflow: auto;
+  color: var(--text-primary, #f3f3f3);
+  background: #25262b;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  border-radius: 12px;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.6);
+}
+
+.settings-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.56);
+}
+
+.settings-dialog-panel {
+  padding: 18px 20px 20px;
+}
+
+.settings-dialog-header,
+.settings-dialog-header h2,
+.settings-dialog-checkbox,
+.settings-dialog-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.settings-dialog-header {
+  justify-content: space-between;
+}
+
+.settings-dialog-header h2 {
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.settings-dialog-close {
+  display: grid;
+  flex: none;
+  place-items: center;
+  min-width: 30px;
+}
+
+.settings-dialog-icon {
+  flex: none;
+  color: #ff99a4;
+}
+
+.settings-dialog-icon[data-tone="warning"] {
+  color: #f9ce75;
+}
+
+.settings-dialog-panel > p {
+  margin: 12px 0;
+  color: #d2d3d9;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
+.settings-dialog-checkbox {
+  font-size: 13px;
+}
+
+.settings-dialog-checkbox input {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+}
+
+.settings-dialog-actions {
+  margin-top: 20px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+
+.voice-overlay-surface[data-locked="true"] :is(.voice-edit-header, .voice-edit-placeholders) {
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .settings-banner--ok {

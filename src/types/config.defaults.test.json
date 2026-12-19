@@ -34,6 +34,7 @@
   "system": {
     "autoStart": false,
     "minimizeToTrayOnClose": true,
+    "closeBehaviorRemembered": false,
     "hotkeyEnabled": false,
     "toggleLockHotkey": null,
     "toggleVisibilityHotkey": null

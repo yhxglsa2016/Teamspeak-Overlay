@@ -517,6 +517,8 @@ const protocol::SnapshotMember& memberById(const protocol::SnapshotPayload& snap
 void testInitSnapshotWhileInChannel() {
     Harness harness;
     configureStandardHandler(harness.fake);
+    harness.fake.handlers.at(7).clients.at(5).talking = 1;
+    harness.fake.handlers.at(7).clients.at(9).talking = 1;
     harness.state.initialize();
 
     const auto& snapshot = harness.state.snapshot();
@@ -545,6 +547,11 @@ void testInitSnapshotWhileInChannel() {
 
     const auto& me = memberById(snapshot, 5);
     check(me.isSelf && me.nickname == "Me", "自身成员标记错误");
+    const auto& bob = memberById(snapshot, 9);
+    check(me.talkStatus == protocol::TalkStatus::Talking && me.talkStartedAtMs == 1000,
+          "初始快照应采集自身 CLIENT_FLAG_TALKING");
+    check(bob.talkStatus == protocol::TalkStatus::Talking && bob.talkStartedAtMs == 1000,
+          "初始快照应采集远端 CLIENT_FLAG_TALKING");
     check(!me.inputMuted && !me.outputMuted && !me.inputHardwareDisabled && !me.away &&
               !me.isRecording && !me.prioritySpeaker,
           "自身默认属性应为 false");

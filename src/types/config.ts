@@ -50,6 +50,7 @@ export interface LyricsOverlayConfig {
 export interface SystemConfig {
   autoStart: boolean;
   minimizeToTrayOnClose: boolean;
+  closeBehaviorRemembered: boolean;
   hotkeyEnabled: boolean;
   toggleLockHotkey: string | null;
   toggleVisibilityHotkey: string | null;
@@ -126,6 +127,7 @@ export function createDefaultConfig(): AppConfig {
     system: {
       autoStart: false,
       minimizeToTrayOnClose: true,
+      closeBehaviorRemembered: false,
       hotkeyEnabled: false,
       toggleLockHotkey: null,
       toggleVisibilityHotkey: null,

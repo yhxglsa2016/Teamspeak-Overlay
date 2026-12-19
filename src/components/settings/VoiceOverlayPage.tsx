@@ -37,6 +37,7 @@ export interface VoiceOverlayPageProps {
   onSetLocked: (locked: boolean) => void;
   onResetPosition: () => void;
   onRecoverTopmost: () => void;
+  onAlert: (message: string, tone?: "error" | "warning") => void;
   onVoicePatch: (patch: Partial<VoiceOverlayConfig>) => void;
 }
 
@@ -49,6 +50,7 @@ export function VoiceOverlayPage({
   onResetPosition,
   onRecoverTopmost,
   onVoicePatch,
+  onAlert,
 }: VoiceOverlayPageProps) {
   const voiceConfig = config.overlays.voice;
   const runtime = overlay?.voice ?? null;
@@ -290,7 +292,9 @@ export function VoiceOverlayPage({
                 value={hexDraft}
                 onChange={(event) => handleHexChange(event.currentTarget.value)}
                 onBlur={() => {
-                  if (!normalizeHexColor(hexDraft).ok) {
+                  const validation = normalizeHexColor(hexDraft);
+                  if (!validation.ok) {
+                    onAlert(validation.error, "warning");
                     setHexDraft(voiceConfig.accentColor);
                     setHexError("");
                   }
@@ -298,11 +302,6 @@ export function VoiceOverlayPage({
               />
             </div>
           </div>
-          {hexError && (
-            <p className="settings-inline-error" role="alert">
-              {hexError}
-            </p>
-          )}
         </div>
       </SettingsCard>
     </>

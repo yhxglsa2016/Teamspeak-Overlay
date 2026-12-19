@@ -197,6 +197,7 @@ pub fn run() -> Result<(), StartupError> {
         commands::config::save_voice_overlay_position,
         system::get_system_status,
         system::set_system_setting,
+        system::confirm_main_close,
         system::set_hotkey_recording,
         commands::voice::get_voice_snapshot,
         commands::voice::get_source_status,
@@ -414,20 +415,7 @@ pub fn run() -> Result<(), StartupError> {
             match event {
                 WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
-                    system::SystemIntegration::cancel_recording(app);
-                    if !is_shutting_down(app) {
-                        let minimize_to_tray = app
-                            .state::<Result<config::ConfigStore, config::ConfigError>>()
-                            .as_ref()
-                            .ok()
-                            .and_then(|store| store.get().ok())
-                            .is_none_or(|config| config.system.minimize_to_tray_on_close);
-                        tray::on_main_close(
-                            minimize_to_tray,
-                            || window.hide(),
-                            || shutdown_app(app),
-                        );
-                    }
+                    system::on_main_close(window);
                 }
                 WindowEvent::Focused(false) => system::SystemIntegration::cancel_recording(app),
                 _ => {}
@@ -518,6 +506,7 @@ mod tests {
                 "allow-save-voice-overlay-position",
                 "allow-get-system-status",
                 "allow-set-system-setting",
+                "allow-confirm-main-close",
                 "allow-set-hotkey-recording",
                 "allow-get-voice-snapshot",
                 "allow-get-source-status",

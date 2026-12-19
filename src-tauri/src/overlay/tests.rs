@@ -10,12 +10,11 @@ use crate::config::{AppConfig, ConfigStore, VoiceOverlayPosition};
 use super::{
     apply_lock_transition, apply_visibility_if_changed,
     layout::{
-        capture_position, edit_header_y_offset_logical, ensure_rect_within_monitors,
-        is_rect_fully_visible, logical_to_physical, physical_size_for, physical_to_logical,
-        recompute_for_dpi_change, resolve_anchored_placement, resolve_drag_committed_placement,
-        resolve_placement, should_overlay_be_visible, top_offset_physical_px,
-        transition_layout_for_lock, LogicalSize, MonitorInfo, MonitorRect, PhysicalRect,
-        ABOVE_ACTIVITY_SLOT_HEIGHT_LOGICAL, EDIT_HEADER_TOTAL_HEIGHT_LOGICAL,
+        capture_position, ensure_rect_within_monitors, is_rect_fully_visible, logical_to_physical,
+        physical_size_for, physical_to_logical, recompute_for_dpi_change,
+        resolve_anchored_placement, resolve_drag_committed_placement, resolve_placement,
+        should_overlay_be_visible, top_offset_physical_px, LogicalSize, MonitorInfo, MonitorRect,
+        PhysicalRect, ABOVE_ACTIVITY_SLOT_HEIGHT_LOGICAL, EDIT_HEADER_TOTAL_HEIGHT_LOGICAL,
         EDIT_WINDOW_MIN_LOGICAL_WIDTH, SAFE_FALLBACK_LOGICAL_X, SAFE_FALLBACK_LOGICAL_Y,
     },
     registry::{OverlayId, OverlayRegistry, OVERLAY_LYRICS},
@@ -342,7 +341,6 @@ struct FaultInjectingLockOps {
     lock_calls: Vec<bool>,
     visible_calls: Vec<bool>,
     protective_hide_calls: u32,
-    prepare_unlocked_calls: u32,
 }
 
 impl LockTransitionOps for FaultInjectingLockOps {
@@ -364,11 +362,6 @@ impl LockTransitionOps for FaultInjectingLockOps {
         if let Some(error) = &self.fail_protective_hide {
             return Err(error.clone());
         }
-        Ok(())
-    }
-
-    fn prepare_unlocked_layout(&mut self) -> Result<(), String> {
-        self.prepare_unlocked_calls += 1;
         Ok(())
     }
 }
@@ -433,7 +426,6 @@ fn lock_and_visibility_transitions_skip_redundant_native_visibility_calls() {
     // Unlocking while already visible with valid data should NOT redundantly call set_visible(true).
     apply_lock_transition(&state, false, &mut ops).unwrap();
     assert_eq!(ops.lock_calls, vec![false]);
-    assert_eq!(ops.prepare_unlocked_calls, 1);
     assert!(ops.visible_calls.is_empty());
     assert!(!state.lock().unwrap().locked);
 
@@ -587,82 +579,59 @@ fn top_offset_is_runtime_only_and_never_changes_persisted_logical_y(
 }
 
 #[test]
-fn lock_unlock_transition_preserves_member_anchor_y_with_and_without_activity_feed() {
+fn lock_transition_preserves_size_and_member_anchor_on_mixed_dpi_monitors() {
     let monitors = dual_mixed_dpi_monitors();
-    let saved = VoiceOverlayPosition {
-        x: 120,
-        y: 260,
-        monitor_id: Some(r"\\.\DISPLAY1".into()),
-    };
-    let locked_size = LogicalSize {
-        width: 164.0,
-        height: 154.0,
-    };
-    let feed_offset = 75.0;
+    for monitor in &monitors {
+        for user_scale in [1.0, 1.25, 1.5] {
+            for feed_offset in [0.0, ABOVE_ACTIVITY_SLOT_HEIGHT_LOGICAL] {
+                let mut initial = ManagerState::new(AppConfig::default().overlays.voice);
+                initial.ready = true;
+                initial.actually_visible = true;
+                initial.has_valid_data = true;
+                let saved = VoiceOverlayPosition {
+                    x: 120,
+                    y: 260,
+                    monitor_id: Some(monitor.id.clone()),
+                };
+                let size = LogicalSize {
+                    width: EDIT_WINDOW_MIN_LOGICAL_WIDTH,
+                    height: 154.0 + EDIT_HEADER_TOTAL_HEIGHT_LOGICAL + feed_offset,
+                };
+                let offset = EDIT_HEADER_TOTAL_HEIGHT_LOGICAL + feed_offset;
+                initial.base_logical = size;
+                initial.top_offset_logical = offset;
+                initial.voice_config.x = saved.x;
+                initial.voice_config.y = saved.y;
+                initial.voice_config.monitor_id = saved.monitor_id.clone();
+                let expected =
+                    resolve_anchored_placement(&saved, size, user_scale, offset, &monitors);
+                let state = Mutex::new(initial);
+                let mut ops = FaultInjectingLockOps::default();
 
-    for user_scale in [1.0, 1.25, 1.5] {
-        let locked_base = resolve_placement(&saved, locked_size, user_scale, &monitors);
-        let anchor_top = locked_base.physical_rect.y;
-
-        // 锁定 -> 解锁编辑：宽度扩至 216，高度与 top_offset 同步加 30px，成员屏幕 Y 不动
-        let (unlocked_size, unlocked_offset) =
-            transition_layout_for_lock(locked_size, 0.0, true, false).unwrap();
-        assert_eq!(unlocked_size.width, EDIT_WINDOW_MIN_LOGICAL_WIDTH);
-        assert_eq!(
-            unlocked_size.height,
-            locked_size.height + EDIT_HEADER_TOTAL_HEIGHT_LOGICAL
-        );
-        assert_eq!(unlocked_offset, EDIT_HEADER_TOTAL_HEIGHT_LOGICAL);
-
-        let unlocked = resolve_anchored_placement(
-            &saved,
-            unlocked_size,
-            user_scale,
-            unlocked_offset,
-            &monitors,
-        );
-        let unlocked_offset_px = top_offset_physical_px(unlocked_offset, user_scale, 96);
-        assert_eq!(unlocked.physical_rect.y + unlocked_offset_px, anchor_top);
-
-        // 编辑态叠加 3 条向上展开动态条：offset = 30 + 75 = 105，成员屏幕 Y 仍不动
-        let unlocked_with_feed_size = LogicalSize {
-            width: unlocked_size.width,
-            height: unlocked_size.height + feed_offset,
-        };
-        let unlocked_with_feed_offset = unlocked_offset + feed_offset;
-        let unlocked_with_feed = resolve_anchored_placement(
-            &saved,
-            unlocked_with_feed_size,
-            user_scale,
-            unlocked_with_feed_offset,
-            &monitors,
-        );
-        let combined_offset_px = top_offset_physical_px(unlocked_with_feed_offset, user_scale, 96);
-        assert_eq!(
-            unlocked_with_feed.physical_rect.y + combined_offset_px,
-            anchor_top
-        );
-
-        // 带动态条直接点击「锁定穿透」：扣除 30px 编辑栏，保留 75px 动态条偏移，成员屏幕 Y 零跳变
-        let (relocked_size, relocked_offset) = transition_layout_for_lock(
-            unlocked_with_feed_size,
-            unlocked_with_feed_offset,
-            false,
-            true,
-        )
-        .unwrap();
-        assert_eq!(relocked_size.height, locked_size.height + feed_offset);
-        assert_eq!(relocked_offset, feed_offset);
-
-        let relocked = resolve_anchored_placement(
-            &saved,
-            relocked_size,
-            user_scale,
-            relocked_offset,
-            &monitors,
-        );
-        let relocked_offset_px = top_offset_physical_px(relocked_offset, user_scale, 96);
-        assert_eq!(relocked.physical_rect.y + relocked_offset_px, anchor_top);
+                for locked in [false, true] {
+                    apply_lock_transition(&state, locked, &mut ops).unwrap();
+                    let current = state.lock().unwrap();
+                    assert_eq!(current.locked, locked);
+                    assert_eq!(current.base_logical, size);
+                    assert_eq!(current.top_offset_logical, offset);
+                    let current_anchor = VoiceOverlayPosition {
+                        x: current.voice_config.x,
+                        y: current.voice_config.y,
+                        monitor_id: current.voice_config.monitor_id.clone(),
+                    };
+                    let actual = resolve_anchored_placement(
+                        &current_anchor,
+                        current.base_logical,
+                        user_scale,
+                        current.top_offset_logical,
+                        &monitors,
+                    );
+                    assert_eq!(actual.physical_rect, expected.physical_rect);
+                }
+                assert_eq!(ops.lock_calls, [false, true]);
+                assert!(ops.visible_calls.is_empty());
+            }
+        }
     }
 }
 
@@ -691,22 +660,18 @@ fn drag_commit_in_edit_mode_saves_member_anchor_without_bottom_edge_jump() {
     assert_eq!(committed.logical_x, 120);
     assert_eq!(committed.logical_y, 860);
 
-    // 锁定后窗口高度降为 180、top_offset 归零，窗口顶部正好位于 860，成员列表零位移
-    let locked_after_drag = resolve_anchored_placement(
+    let restored = resolve_anchored_placement(
         &VoiceOverlayPosition {
             x: committed.logical_x,
             y: committed.logical_y,
             monitor_id: committed.monitor_id.clone(),
         },
-        LogicalSize {
-            width: 164.0,
-            height: 180.0,
-        },
+        edit_size,
         1.0,
-        0.0,
+        EDIT_HEADER_TOTAL_HEIGHT_LOGICAL,
         &monitors,
     );
-    assert_eq!(locked_after_drag.physical_rect.y, 860);
+    assert_eq!(restored.physical_rect, bottom_dragged);
 
     // 拖出主屏顶边（y = -20）时先钳位窗口至 0，再记录成员锚点 logical_y = 30
     let top_clamped = resolve_drag_committed_placement(
@@ -723,21 +688,4 @@ fn drag_commit_in_edit_mode_saves_member_anchor_without_bottom_edge_jump() {
     );
     assert_eq!(top_clamped.physical_rect.y, 0);
     assert_eq!(top_clamped.logical_y, 30);
-
-    // 编辑态顶部拖拽栏偏移：锁定态恒为 0，编辑态扣除 30px 拖拽栏后精确等于上方透明槽位高度
-    assert_eq!(
-        edit_header_y_offset_logical(true, ABOVE_ACTIVITY_SLOT_HEIGHT_LOGICAL),
-        0.0
-    );
-    assert_eq!(
-        edit_header_y_offset_logical(false, EDIT_HEADER_TOTAL_HEIGHT_LOGICAL),
-        0.0
-    );
-    assert_eq!(
-        edit_header_y_offset_logical(
-            false,
-            ABOVE_ACTIVITY_SLOT_HEIGHT_LOGICAL + EDIT_HEADER_TOTAL_HEIGHT_LOGICAL
-        ),
-        ABOVE_ACTIVITY_SLOT_HEIGHT_LOGICAL
-    );
 }

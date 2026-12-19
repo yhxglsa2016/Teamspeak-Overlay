@@ -23,7 +23,8 @@ import {
   type AllocatedSeat,
   type SeatAllocatorPreviousState,
 } from "./seatAllocator";
-import { EDIT_HEADER_TOTAL_HEIGHT_PX } from "./voiceOverlayLayout";
+import { requiredActivityHeightPx } from "./activityFeedView";
+import { EDIT_HEADER_TOTAL_HEIGHT_PX, EDIT_SURFACE_PADDING_PX } from "./voiceOverlayLayout";
 import {
   initialVoiceState,
   subscribeVoice,
@@ -32,9 +33,6 @@ import {
   type VoiceTransport,
 } from "./voiceSync";
 
-export const ACTIVITY_ITEM_HEIGHT_PX = 22;
-export const ACTIVITY_ITEM_GAP_PX = 3;
-export const ACTIVITY_FEED_MARGIN_PX = 4;
 export const MEMBER_ROW_HEIGHT_PX = 26;
 export const MEMBER_ROW_GAP_PX = 2;
 export const OVERFLOW_BADGE_HEIGHT_PX = 20;
@@ -126,15 +124,6 @@ function defaultSetTimeout(callback: () => void, delayMs: number): TimerHandle {
 
 function defaultClearTimeout(handle: TimerHandle): void {
   globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>);
-}
-
-export function requiredActivityHeightPx(itemCount: number): number {
-  if (itemCount <= 0) return 0;
-  return (
-    itemCount * ACTIVITY_ITEM_HEIGHT_PX +
-    (itemCount - 1) * ACTIVITY_ITEM_GAP_PX +
-    ACTIVITY_FEED_MARGIN_PX
-  );
 }
 
 export function requiredMemberHeightPx(
@@ -416,9 +405,7 @@ export class VoiceOverlayController {
       requiredActivityHeightPx(MAX_ACTIVITY_ITEMS) * scale;
     const scaledMemberHeight =
       requiredMemberHeightPx(slotCount, hasOverflow) * scale;
-    const editHeaderReservePx = this.settings.locked
-      ? 0
-      : EDIT_HEADER_TOTAL_HEIGHT_PX * scale;
+    const editHeaderReservePx = (EDIT_HEADER_TOTAL_HEIGHT_PX + EDIT_SURFACE_PADDING_PX) * scale;
     const availableTopPx = Math.max(
       0,
       this.settings.logicalY - editHeaderReservePx,

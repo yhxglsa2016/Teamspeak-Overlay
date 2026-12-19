@@ -119,7 +119,9 @@ where
         line.push_str(metadata.level().as_str());
         line.push(' ');
         line.push_str(&escape_single_line(metadata.target()));
-        line.push_str(": ");
+        // A colon after a module such as `::server` looks like a sensitive
+        // key-value pair to the independent text sanitizers.
+        line.push_str(" | ");
 
         let mut first = true;
         if let Some(message) = captured.message {

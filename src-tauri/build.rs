@@ -17,6 +17,7 @@ fn main() -> tauri_build::Result<()> {
             "save_voice_overlay_position",
             "get_system_status",
             "set_system_setting",
+            "confirm_main_close",
             "set_hotkey_recording",
             "get_voice_snapshot",
             "get_source_status",

@@ -2,6 +2,15 @@ import { MAX_ACTIVITY_ITEMS, type ActivityFeedItem } from "./activityFeed";
 
 /** 动态条退场动画时长（docs/UI_SPEC.md §2.3） */
 export const ACTIVITY_EXIT_DURATION_MS = 160;
+const ACTIVITY_ITEM_HEIGHT_PX = 22;
+const ACTIVITY_ITEM_GAP_PX = 3;
+const ACTIVITY_MEMBER_GAP_PX = 4;
+
+export function requiredActivityHeightPx(itemCount: number): number {
+  if (itemCount <= 0) return 0;
+  return itemCount * ACTIVITY_ITEM_HEIGHT_PX +
+    (itemCount - 1) * ACTIVITY_ITEM_GAP_PX + ACTIVITY_MEMBER_GAP_PX;
+}
 
 export interface ActivityFeedRenderEntry {
   item: ActivityFeedItem;

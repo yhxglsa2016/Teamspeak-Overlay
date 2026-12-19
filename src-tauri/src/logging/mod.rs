@@ -510,6 +510,11 @@ mod tests {
                 apiKey = "INFO_API_SECRET",
                 "info 合成事件"
             );
+            tracing::info!(
+                target: "teamspeak_overlay::sources::ts3::server",
+                loopback = "127.0.0.1:23579",
+                "TS3 Bridge 已开始监听"
+            );
             tracing::warn!(token = "WARN_TOKEN_SECRET", "warn 合成事件");
             tracing::error!(secret = "ERROR_SECRET_VALUE", "error 合成事件");
             tracing::warn!("multi word apiKey=top secret words trailing-field=keep");
@@ -566,6 +571,9 @@ mod tests {
                 "日志文件泄露敏感值 {secret}: {logs}"
             );
         }
+        assert!(logs.contains(
+            "teamspeak_overlay::sources::ts3::server | TS3 Bridge 已开始监听 loopback=127.0.0.1:23579"
+        ));
         assert!(logs.contains("trailing-field=keep"));
         assert!(logs.contains("after-field=keep"));
         assert!(logs.contains("[REDACTED]"));

@@ -27,56 +27,10 @@ describe("voiceOverlayLayout", () => {
     });
   });
 
-  it("启用向上动态条时顶部偏移恒定为 76px/106px，不随 0~3 条动态条数量变化", () => {
-    // 锁定 + 启用 + 向上展开：恒定 76px 固定透明槽位
-    expect(
-      computeVoiceTopOffsetLogical({
-        locked: true,
-        activityFeedEnabled: true,
-        feedDirection: "above",
-      }),
-    ).toBe(76);
-
-    // 未锁定编辑态 + 启用 + 向上展开：恒定 76 + 30 = 106px
-    expect(
-      computeVoiceTopOffsetLogical({
-        locked: false,
-        activityFeedEnabled: true,
-        feedDirection: "above",
-      }),
-    ).toBe(106);
-
-    // 锁定 + 向下展开 / 关闭动态条：0px
-    expect(
-      computeVoiceTopOffsetLogical({
-        locked: true,
-        activityFeedEnabled: true,
-        feedDirection: "below",
-      }),
-    ).toBe(0);
-    expect(
-      computeVoiceTopOffsetLogical({
-        locked: true,
-        activityFeedEnabled: false,
-        feedDirection: "above",
-      }),
-    ).toBe(0);
-
-    // 未锁定编辑态 + 向下展开 / 关闭动态条：仅含 30px 顶部拖拽条
-    expect(
-      computeVoiceTopOffsetLogical({
-        locked: false,
-        activityFeedEnabled: true,
-        feedDirection: "below",
-      }),
-    ).toBe(30);
-    expect(
-      computeVoiceTopOffsetLogical({
-        locked: false,
-        activityFeedEnabled: false,
-        feedDirection: "above",
-      }),
-    ).toBe(30);
+  it("在两种显示方向下都预留固定控制栏，向上展开另预留 76px", () => {
+    expect(computeVoiceTopOffsetLogical({ activityFeedEnabled: true, feedDirection: "above" })).toBe(106);
+    expect(computeVoiceTopOffsetLogical({ activityFeedEnabled: true, feedDirection: "below" })).toBe(30);
+    expect(computeVoiceTopOffsetLogical({ activityFeedEnabled: false, feedDirection: "above" })).toBe(30);
   });
 
   it("测量内容尺寸时按缩放反算并向上取整，防止亚像素高度触发 WebView 滚动条", () => {

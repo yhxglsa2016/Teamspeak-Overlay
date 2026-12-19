@@ -22,6 +22,7 @@ pub(crate) use autostart::LOGIN_ARGUMENT;
 type ConfigState = Result<ConfigStore, ConfigError>;
 const RECORDING_EVENT: &str = "system://hotkey-recording";
 const STATUS_EVENT: &str = "system://status";
+const CLOSE_PROMPT_EVENT: &str = "system://close-prompt";
 
 pub(crate) struct SystemIntegration(Mutex<Runtime>);
 
@@ -208,6 +209,7 @@ impl Runtime {
             }
             SystemChange::MinimizeToTrayOnClose(value) => {
                 config.minimize_to_tray_on_close = value;
+                config.close_behavior_remembered = true;
                 save(&config)?;
                 return Ok(self.status(config));
             }
@@ -326,6 +328,70 @@ pub(crate) async fn set_system_setting(
         Ok(status)
     })
     .await
+}
+
+pub(crate) fn on_main_close(window: &tauri::Window) {
+    let app = window.app_handle();
+    SystemIntegration::cancel_recording(app);
+    if crate::is_shutting_down(app) {
+        return;
+    }
+
+    let config = app
+        .state::<ConfigState>()
+        .as_ref()
+        .ok()
+        .and_then(|store| store.get().ok());
+    match config.map(|config| config.system) {
+        Some(config) if config.close_behavior_remembered => {
+            tray::on_main_close(
+                config.minimize_to_tray_on_close,
+                || window.hide(),
+                || crate::shutdown_app(app),
+            );
+        }
+        _ => {
+            if let Err(error) = app.emit_to(MAIN, CLOSE_PROMPT_EVENT, ()) {
+                tracing::warn!(%error, "发送主窗口关闭询问失败");
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn confirm_main_close(
+    window: WebviewWindow,
+    minimize_to_tray: bool,
+    remember: bool,
+) -> Result<(), String> {
+    require_system_access(window.label())?;
+    let main = window.clone();
+    on_ui(window.app_handle().clone(), move |app, runtime| {
+        if remember {
+            let store = app.state::<ConfigState>();
+            let status = runtime.change(
+                store.as_ref().map_err(ToString::to_string)?,
+                SystemChange::MinimizeToTrayOnClose(minimize_to_tray),
+            )?;
+            if let Err(error) = app.emit_to(MAIN, STATUS_EVENT, &status) {
+                tracing::warn!(%error, "推送系统设置状态失败");
+            }
+        }
+        if minimize_to_tray {
+            main.hide()
+                .map_err(|_| "无法将主窗口最小化到托盘".to_owned())?;
+        }
+        Ok(())
+    })
+    .await?;
+    // Start shutdown after the main-thread callback has released the system lock.
+    if !minimize_to_tray {
+        let app = window.app_handle().clone();
+        window
+            .run_on_main_thread(move || crate::shutdown_app(&app))
+            .map_err(|_| "无法调度退出操作".to_owned())?;
+    }
+    Ok(())
 }
 
 #[tauri::command]

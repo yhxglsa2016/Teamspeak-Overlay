@@ -7,9 +7,10 @@ export interface SystemStatus {
   recordingSession: number | null;
 }
 
+type EditableSystemSetting = Exclude<keyof SystemConfig, "closeBehaviorRemembered">;
 export type SystemChange = {
-  [Setting in keyof SystemConfig]: { setting: Setting; value: SystemConfig[Setting] };
-}[keyof SystemConfig];
+  [Setting in EditableSystemSetting]: { setting: Setting; value: SystemConfig[Setting] };
+}[EditableSystemSetting];
 
 export type BindingSetting = "toggleLockHotkey" | "toggleVisibilityHotkey";
 
@@ -19,6 +20,7 @@ export interface RecordingEvent {
 }
 
 export const HOTKEY_RECORDING_EVENT = "system://hotkey-recording";
+export const CLOSE_PROMPT_EVENT = "system://close-prompt";
 export const SYSTEM_STATUS_EVENT = "system://status";
 export const INVALID_SHORTCUT = "请输入 Ctrl、Alt 或 Shift 加一个有效主键的组合";
 export const NUMPAD_UNSUPPORTED = "暂不支持小键盘按键，请使用主键盘区按键";
@@ -70,12 +72,18 @@ const NAMED_KEYS = [
   "PageDown", "PageUp", "Right", "Space", "Tab", "Up",
 ];
 
+const PUNCTUATION_KEYS: Readonly<Record<string, string>> = {
+  BracketLeft: "[", BracketRight: "]", Minus: "-", Equal: "=", Backquote: "`",
+  Backslash: "\\", Semicolon: ";", Quote: "'", Comma: ",", Period: ".", Slash: "/",
+};
+
 export function normalizeShortcut(value: string): string | null {
   const parts = value.split("+").map((part) => part.trim().toUpperCase());
   const key = parts.pop() ?? "";
   const primary = /^[A-Z0-9]$|^F(?:[1-9]|1[013-9]|2[0-4])$/.test(key)
     ? key
-    : NAMED_KEYS.find((name) => name.toUpperCase() === key);
+    : NAMED_KEYS.find((name) => name.toUpperCase() === key) ??
+      Object.values(PUNCTUATION_KEYS).find((symbol) => symbol === key);
   const modifiers = MODIFIERS.filter((name) => parts.includes(name.toUpperCase()));
   if (!primary || modifiers.length === 0 || modifiers.length !== parts.length) return null;
   return [...modifiers, primary].join("+");
@@ -89,19 +97,28 @@ export function interpretRecordingKey(
   event: Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "altKey" | "shiftKey" |
     "metaKey" | "repeat" | "isComposing" | "getModifierState">,
 ): RecordingKey {
-  if (event.key === "Escape") return { kind: "cancel" };
-  if (event.repeat || event.isComposing || ["Control", "Alt", "Shift", "Meta", "AltGraph"].includes(event.key)) {
+  if (event.code === "Escape" || event.key === "Escape") return { kind: "cancel" };
+  if (event.repeat || /^(Control|Alt|Shift|Meta)(Left|Right)$/.test(event.code) ||
+      ["Control", "Alt", "Shift", "Meta", "AltGraph"].includes(event.key)) {
     return { kind: "ignore" };
   }
   if (event.code.startsWith("Numpad")) return { kind: "numpad" };
   if (event.metaKey || event.getModifierState("AltGraph")) return { kind: "invalid" };
+  if ((event.isComposing || event.key === "Process") && !event.ctrlKey && !event.altKey) {
+    return { kind: "ignore" };
+  }
 
   const modifiers = [];
   if (event.ctrlKey) modifiers.push("Ctrl");
   if (event.altKey) modifiers.push("Alt");
   if (event.shiftKey) modifiers.push("Shift");
-  const digit = /^Digit([0-9])$/.exec(event.code)?.[1];
-  const key = digit ?? (event.key === " " ? "Space" : event.key.replace(/^Arrow/, ""));
+  const { code } = event;
+  const alphaNumeric = /^(?:Key|Digit)([A-Z0-9])$/.exec(code)?.[1];
+  const punctuation = Object.hasOwn(PUNCTUATION_KEYS, code) ? PUNCTUATION_KEYS[code] : undefined;
+  const key = alphaNumeric ?? punctuation
+    ?? (code && code !== "Unidentified"
+      ? code.replace(/^Arrow/, "")
+      : event.key === " " ? "Space" : event.key.replace(/^Arrow/, ""));
   const shortcut = normalizeShortcut([...modifiers, key].join("+"));
   return shortcut ? { kind: "shortcut", shortcut } : { kind: "invalid" };
 }

@@ -262,7 +262,10 @@ async fn run_server(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut connections = JoinSet::new();
-    tracing::info!("TS3 可信 Bridge Server 已开始监听");
+    let port = listener.local_addr().ok().map(|address| address.port());
+    if let Some(port) = port {
+        tracing::info!(loopback = %format_args!("127.0.0.1:{port}"), "TS3 Bridge 已开始监听");
+    }
 
     loop {
         tokio::select! {
@@ -307,7 +310,9 @@ async fn run_server(
     }
 
     drop(listener);
-    tracing::info!("TS3 可信 Bridge Server 正在停止");
+    if let Some(port) = port {
+        tracing::info!(loopback = %format_args!("127.0.0.1:{port}"), "TS3 Bridge 已停止监听");
+    }
 
     let deadline = Instant::now() + CONNECTION_SHUTDOWN_TIMEOUT;
     while !connections.is_empty() {

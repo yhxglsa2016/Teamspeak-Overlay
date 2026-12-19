@@ -75,34 +75,18 @@ struct QuickLockInteraction {
 }
 
 impl QuickLockInteraction {
-    fn on_lbutton_down(
-        &mut self,
-        rect: RECT,
-        point: POINT,
-        dpi: u32,
-        user_scale: f64,
-        header_y_offset_logical: f64,
-    ) -> bool {
-        let hit = classify_edit_hit(rect, point, dpi, user_scale, header_y_offset_logical)
-            == EditHitZone::QuickLockButton;
+    fn on_lbutton_down(&mut self, rect: RECT, point: POINT, dpi: u32, user_scale: f64) -> bool {
+        let hit = classify_edit_hit(rect, point, dpi, user_scale) == EditHitZone::QuickLockButton;
         self.pressed = hit;
         hit
     }
 
-    fn on_lbutton_up(
-        &mut self,
-        rect: RECT,
-        point: POINT,
-        dpi: u32,
-        user_scale: f64,
-        header_y_offset_logical: f64,
-    ) -> bool {
+    fn on_lbutton_up(&mut self, rect: RECT, point: POINT, dpi: u32, user_scale: f64) -> bool {
         if !self.pressed {
             return false;
         }
         self.pressed = false;
-        classify_edit_hit(rect, point, dpi, user_scale, header_y_offset_logical)
-            == EditHitZone::QuickLockButton
+        classify_edit_hit(rect, point, dpi, user_scale) == EditHitZone::QuickLockButton
     }
 
     fn cancel(&mut self) {
@@ -162,7 +146,6 @@ struct OverlayState {
     quick_lock: QuickLockInteraction,
     base_logical: LogicalSize,
     user_scale: f64,
-    header_y_offset_logical: f64,
 }
 
 pub struct WindowCallbacks {
@@ -289,7 +272,6 @@ pub(crate) fn initialize(
             quick_lock: QuickLockInteraction::default(),
             base_logical,
             user_scale,
-            header_y_offset_logical: 0.0,
         }));
         CALLBACKS.with(|slot| *slot.borrow_mut() = Some(callbacks));
     }
@@ -337,20 +319,12 @@ pub fn mark_ready(show_now: bool) -> Result<()> {
 pub fn apply_layout_bounds(
     base_logical: LogicalSize,
     user_scale: f64,
-    header_y_offset_logical: f64,
     bounds: PhysicalRect,
 ) -> Result<()> {
     let _ = probe()?;
-    let safe_header_offset = if header_y_offset_logical.is_finite() && header_y_offset_logical > 0.0
-    {
-        header_y_offset_logical
-    } else {
-        0.0
-    };
     update(|s| {
         s.base_logical = base_logical;
         s.user_scale = user_scale;
-        s.header_y_offset_logical = safe_header_offset;
     });
     set_bounds(bounds)
 }
@@ -431,9 +405,7 @@ pub fn snapshot() -> Result<NativeSnapshot> {
 
 pub fn set_locked(locked: bool) -> Result<()> {
     let state = probe()?;
-    if locked {
-        let _ = commit_pending_drag_save(state.hwnd);
-    }
+    // Leave pending position commits with the drag timer. A mode change only updates input style.
     if let Err(error) = apply_style(state.hwnd, locked) {
         let _ = apply_style(state.hwnd, state.locked);
         return Err(context("切换锁定样式", error));
@@ -532,21 +504,11 @@ enum EditHitZone {
     Border,
 }
 
-fn quick_lock_button_rect(
-    rect: RECT,
-    dpi: u32,
-    user_scale: f64,
-    header_y_offset_logical: f64,
-) -> RECT {
+fn quick_lock_button_rect(rect: RECT, dpi: u32, user_scale: f64) -> RECT {
     let scale = if user_scale.is_finite() && user_scale > 0.0 {
         user_scale
     } else {
         1.0
-    };
-    let header_offset = if header_y_offset_logical.is_finite() && header_y_offset_logical > 0.0 {
-        header_y_offset_logical
-    } else {
-        0.0
     };
     let effective_dpi = normalize_dpi(dpi);
     let to_px = |dip: f64| -> i32 {
@@ -563,11 +525,11 @@ fn quick_lock_button_rect(
         .clamp(left, rect.right);
     let top = rect
         .top
-        .saturating_add(to_px(header_offset + button.y))
+        .saturating_add(to_px(button.y))
         .clamp(rect.top, rect.bottom);
     let bottom = rect
         .top
-        .saturating_add(to_px(header_offset + button.y + button.height))
+        .saturating_add(to_px(button.y + button.height))
         .clamp(top, rect.bottom);
     RECT {
         left,
@@ -577,35 +539,12 @@ fn quick_lock_button_rect(
     }
 }
 
-fn classify_edit_hit(
-    rect: RECT,
-    point: POINT,
-    dpi: u32,
-    user_scale: f64,
-    header_y_offset_logical: f64,
-) -> EditHitZone {
+fn classify_edit_hit(rect: RECT, point: POINT, dpi: u32, user_scale: f64) -> EditHitZone {
     if point.x < rect.left || point.x >= rect.right || point.y < rect.top || point.y >= rect.bottom
     {
         return EditHitZone::Border;
     }
-    let scale = if user_scale.is_finite() && user_scale > 0.0 {
-        user_scale
-    } else {
-        1.0
-    };
-    let header_offset = if header_y_offset_logical.is_finite() && header_y_offset_logical > 0.0 {
-        header_y_offset_logical
-    } else {
-        0.0
-    };
-    let effective_dpi = normalize_dpi(dpi);
-    let edit_card_top = rect.top.saturating_add(
-        (header_offset * scale * f64::from(effective_dpi) / f64::from(BASE_DPI)).round() as i32,
-    );
-    if point.y < edit_card_top {
-        return EditHitZone::Border;
-    }
-    let button = quick_lock_button_rect(rect, dpi, user_scale, header_offset);
+    let button = quick_lock_button_rect(rect, dpi, user_scale);
     if point.x >= button.left
         && point.x < button.right
         && point.y >= button.top
@@ -764,7 +703,6 @@ unsafe extern "system" fn overlay_proc(
                         screen_point(lparam),
                         window_dpi(hwnd),
                         state.user_scale,
-                        state.header_y_offset_logical,
                     ) {
                         EditHitZone::QuickLockButton => HTCLIENT,
                         EditHitZone::DragArea => HTCAPTION,
@@ -795,7 +733,6 @@ unsafe extern "system" fn overlay_proc(
                         point,
                         window_dpi(hwnd),
                         state.user_scale,
-                        state.header_y_offset_logical,
                     );
                     update(|s| s.quick_lock = interaction);
                     if pressed {
@@ -832,13 +769,7 @@ unsafe extern "system" fn overlay_proc(
                     let mut interaction = state.quick_lock;
                     let should_lock = rect(hwnd).is_ok_and(|bounds| {
                         let point = client_to_screen(bounds, lparam);
-                        interaction.on_lbutton_up(
-                            bounds,
-                            point,
-                            window_dpi(hwnd),
-                            state.user_scale,
-                            state.header_y_offset_logical,
-                        )
+                        interaction.on_lbutton_up(bounds, point, window_dpi(hwnd), state.user_scale)
                     });
                     if !should_lock {
                         interaction.cancel();
@@ -1086,71 +1017,52 @@ mod tests {
         };
         // Button rect is [left+140, left+208) x [top+10, top+30) = [-360, -292) x [-190, -170).
         assert_eq!(
-            classify_edit_hit(rect, POINT { x: -360, y: -190 }, 96, 1.0, 0.0),
+            classify_edit_hit(rect, POINT { x: -360, y: -190 }, 96, 1.0),
             EditHitZone::QuickLockButton
         );
         assert_eq!(
-            classify_edit_hit(rect, POINT { x: -293, y: -171 }, 96, 1.0, 0.0),
+            classify_edit_hit(rect, POINT { x: -293, y: -171 }, 96, 1.0),
             EditHitZone::QuickLockButton
         );
         // Half-open upper bounds are excluded (belong to DragArea).
         assert_eq!(
-            classify_edit_hit(rect, POINT { x: -292, y: -190 }, 96, 1.0, 0.0),
+            classify_edit_hit(rect, POINT { x: -292, y: -190 }, 96, 1.0),
             EditHitZone::DragArea
         );
         assert_eq!(
-            classify_edit_hit(rect, POINT { x: -360, y: -170 }, 96, 1.0, 0.0),
+            classify_edit_hit(rect, POINT { x: -360, y: -170 }, 96, 1.0),
             EditHitZone::DragArea
         );
         // One pixel before left/top of button is DragArea.
         assert_eq!(
-            classify_edit_hit(rect, POINT { x: -361, y: -190 }, 96, 1.0, 0.0),
+            classify_edit_hit(rect, POINT { x: -361, y: -190 }, 96, 1.0),
             EditHitZone::DragArea
         );
         assert_eq!(
-            classify_edit_hit(rect, POINT { x: -360, y: -191 }, 96, 1.0, 0.0),
+            classify_edit_hit(rect, POINT { x: -360, y: -191 }, 96, 1.0),
             EditHitZone::DragArea
         );
         // Outside window rect is Border.
         assert_eq!(
-            classify_edit_hit(rect, POINT { x: -284, y: -180 }, 96, 1.0, 0.0),
+            classify_edit_hit(rect, POINT { x: -284, y: -180 }, 96, 1.0),
             EditHitZone::Border
         );
         assert_eq!(
-            classify_edit_hit(rect, POINT { x: -400, y: -100 }, 96, 1.0, 0.0),
+            classify_edit_hit(rect, POINT { x: -400, y: -100 }, 96, 1.0),
             EditHitZone::DragArea
         );
 
-        // When a 76px transparent above-feed slot sits above the edit card:
-        // top 76px is Border (non-drag), button shifts to [left+140, left+208) x [top+86, top+106).
+        // The above-feed slot increases height below the fixed header.
         let rect_with_slot = RECT {
-            left: -500,
-            top: -200,
-            right: -284,
-            bottom: 64,
+            bottom: rect.bottom + 76,
+            ..rect
         };
         assert_eq!(
-            classify_edit_hit(rect_with_slot, POINT { x: -360, y: -190 }, 96, 1.0, 76.0),
-            EditHitZone::Border
-        );
-        assert_eq!(
-            classify_edit_hit(rect_with_slot, POINT { x: -360, y: -125 }, 96, 1.0, 76.0),
-            EditHitZone::Border
-        );
-        assert_eq!(
-            classify_edit_hit(rect_with_slot, POINT { x: -360, y: -124 }, 96, 1.0, 76.0),
-            EditHitZone::DragArea
-        );
-        assert_eq!(
-            classify_edit_hit(rect_with_slot, POINT { x: -360, y: -114 }, 96, 1.0, 76.0),
+            classify_edit_hit(rect_with_slot, POINT { x: -360, y: -190 }, 96, 1.0),
             EditHitZone::QuickLockButton
         );
         assert_eq!(
-            classify_edit_hit(rect_with_slot, POINT { x: -293, y: -95 }, 96, 1.0, 76.0),
-            EditHitZone::QuickLockButton
-        );
-        assert_eq!(
-            classify_edit_hit(rect_with_slot, POINT { x: -360, y: -94 }, 96, 1.0, 76.0),
+            classify_edit_hit(rect_with_slot, POINT { x: -360, y: -114 }, 96, 1.0),
             EditHitZone::DragArea
         );
     }
@@ -1184,8 +1096,7 @@ mod tests {
                             y: expected_top
                         },
                         dpi,
-                        user_scale,
-                        0.0
+                        user_scale
                     ),
                     EditHitZone::QuickLockButton,
                     "dpi={dpi}, scale={user_scale}"
@@ -1198,8 +1109,7 @@ mod tests {
                             y: expected_bottom - 1
                         },
                         dpi,
-                        user_scale,
-                        0.0
+                        user_scale
                     ),
                     EditHitZone::QuickLockButton,
                     "dpi={dpi}, scale={user_scale}"
@@ -1225,7 +1135,7 @@ mod tests {
                     },
                 ] {
                     assert_eq!(
-                        classify_edit_hit(rect, miss, dpi, user_scale, 0.0),
+                        classify_edit_hit(rect, miss, dpi, user_scale),
                         EditHitZone::DragArea,
                         "dpi={dpi}, scale={user_scale}, point=({}, {})",
                         miss.x,
@@ -1250,28 +1160,28 @@ mod tests {
 
         // Press inside + release inside -> triggers quick lock.
         let mut interaction = QuickLockInteraction::default();
-        assert!(interaction.on_lbutton_down(rect, inside_btn, 96, 1.0, 0.0));
-        assert!(interaction.on_lbutton_up(rect, inside_btn, 96, 1.0, 0.0));
+        assert!(interaction.on_lbutton_down(rect, inside_btn, 96, 1.0));
+        assert!(interaction.on_lbutton_up(rect, inside_btn, 96, 1.0));
         assert!(!interaction.pressed);
 
         // Press inside + move to drag area + release -> does NOT trigger quick lock.
-        assert!(interaction.on_lbutton_down(rect, inside_btn, 96, 1.0, 0.0));
-        assert!(!interaction.on_lbutton_up(rect, on_drag_area, 96, 1.0, 0.0));
+        assert!(interaction.on_lbutton_down(rect, inside_btn, 96, 1.0));
+        assert!(!interaction.on_lbutton_up(rect, on_drag_area, 96, 1.0));
         assert!(!interaction.pressed);
 
         // Press inside + move outside window + release -> does NOT trigger quick lock.
-        assert!(interaction.on_lbutton_down(rect, inside_btn, 96, 1.0, 0.0));
-        assert!(!interaction.on_lbutton_up(rect, outside_window, 96, 1.0, 0.0));
+        assert!(interaction.on_lbutton_down(rect, inside_btn, 96, 1.0));
+        assert!(!interaction.on_lbutton_up(rect, outside_window, 96, 1.0));
         assert!(!interaction.pressed);
 
         // Press outside button + release inside button -> does NOT trigger quick lock.
-        assert!(!interaction.on_lbutton_down(rect, on_drag_area, 96, 1.0, 0.0));
-        assert!(!interaction.on_lbutton_up(rect, inside_btn, 96, 1.0, 0.0));
+        assert!(!interaction.on_lbutton_down(rect, on_drag_area, 96, 1.0));
+        assert!(!interaction.on_lbutton_up(rect, inside_btn, 96, 1.0));
 
         // Cancel clears pending pressed state.
-        assert!(interaction.on_lbutton_down(rect, inside_btn, 96, 1.0, 0.0));
+        assert!(interaction.on_lbutton_down(rect, inside_btn, 96, 1.0));
         interaction.cancel();
-        assert!(!interaction.on_lbutton_up(rect, inside_btn, 96, 1.0, 0.0));
+        assert!(!interaction.on_lbutton_up(rect, inside_btn, 96, 1.0));
     }
 
     #[test]

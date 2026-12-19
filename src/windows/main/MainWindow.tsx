@@ -16,6 +16,8 @@ import {
   deriveSharedOverlayStatus,
   withVoicePatch,
 } from "../../components/settings/settingsModel";
+import { CloseBehaviorDialog, SettingsAlert } from "../../components/settings/SettingsDialog";
+import { CLOSE_PROMPT_EVENT } from "../../components/settings/systemSettings";
 import { SystemPage } from "../../components/settings/SystemPage";
 import { ToggleSwitch } from "../../components/settings/SettingsControls";
 import { VoiceOverlayPage } from "../../components/settings/VoiceOverlayPage";
@@ -70,9 +72,34 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
   const [mockBusy, setMockBusy] = useState(false);
   const [ts6RepairBusy, setTs6RepairBusy] = useState(false);
   const [overlayBusy, setOverlayBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [alerts, setAlerts] = useState<{ message: string; tone: "error" | "warning" }[]>([]);
+  const [closePrompt, setClosePrompt] = useState(false);
+  const [closeBusy, setCloseBusy] = useState(false);
+  const closePending = useRef(false);
   const [notice, setNotice] = useState("");
   const [exiting, setExiting] = useState(false);
+
+  function reportAlert(message: string, tone: "error" | "warning" = "error") {
+    if (!message) return;
+    setAlerts((pending) => pending.some((alert) => alert.message === message)
+      ? pending
+      : [...pending, { message, tone }]);
+  }
+
+  async function chooseCloseBehavior(minimizeToTray: boolean, remember: boolean) {
+    if (closePending.current) return;
+    closePending.current = true;
+    setCloseBusy(true);
+    try {
+      await invoke("confirm_main_close", { minimizeToTray, remember });
+    } catch (cause) {
+      reportAlert(describeError(cause));
+    } finally {
+      setClosePrompt(false);
+      closePending.current = false;
+      setCloseBusy(false);
+    }
+  }
 
   function applyConfig(next: AppConfig) {
     if (bridgePortRef.current !== null) {
@@ -113,17 +140,15 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
   }
 
   async function submitConfigPatch(patch: AppConfigPatch) {
-    setError("");
     try {
       const fresh = await invoke<AppConfig>("patch_config", { patch });
       applyMergedConfigResponse(fresh);
     } catch (cause) {
-      setError(describeError(cause));
       try {
-        const fresh = await invoke<AppConfig>("get_config");
-        applyConfig(fresh);
+        applyConfig(await invoke<AppConfig>("get_config"));
+        reportAlert(describeError(cause));
       } catch (refreshCause) {
-        setError(describeError(refreshCause));
+        reportAlert(describeError(cause) + "\n刷新配置失败：" + describeError(refreshCause));
       }
     }
   }
@@ -131,7 +156,6 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
   function updateConfigPatch(patch: AppConfigPatch) {
     const current = configRef.current;
     if (!current) return;
-    setError("");
     applyConfig(applyConfigPatch(current, patch));
     patchSchedulerRef.current?.enqueue(patch);
   }
@@ -153,7 +177,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
     const scheduler = new ConfigPatchScheduler({ submit: submitConfigPatch });
     patchSchedulerRef.current = scheduler;
     const report = (cause: unknown) => {
-      if (!disposed) setError(describeError(cause));
+      if (!disposed) reportAlert(describeError(cause));
     };
 
     async function bootstrap() {
@@ -171,6 +195,12 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
           return;
         }
         unlisteners.push(unlistenExit);
+
+        const unlistenClose = await windowHandle.listen(CLOSE_PROMPT_EVENT, () => {
+          if (!disposed) setClosePrompt(true);
+        });
+        if (disposed) return unlistenClose();
+        unlisteners.push(unlistenClose);
 
         const unlistenOverlay = await windowHandle.listen<OverlayStateSnapshot>(
           OVERLAY_STATE_EVENT,
@@ -273,7 +303,6 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
     okText?: string,
   ) {
     setOverlayBusy(true);
-    setError("");
     setNotice("");
     try {
       const snapshot = await invoke<OverlayStateSnapshot>(command, args);
@@ -282,7 +311,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
       syncLocalConfigFromOverlay(snapshot.voice);
       if (okText) setNotice(okText);
     } catch (cause) {
-      setError(describeError(cause));
+      reportAlert(describeError(cause));
     } finally {
       setOverlayBusy(false);
     }
@@ -322,7 +351,6 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
 
   async function runMockCommand(command: string, args?: Record<string, unknown>) {
     setMockBusy(true);
-    setError("");
     setNotice("");
     try {
       const next = await invoke<MockRuntimeState>(command, args);
@@ -332,7 +360,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
         () => undefined,
       );
     } catch (cause) {
-      setError(describeError(cause));
+      reportAlert(describeError(cause));
     } finally {
       setMockBusy(false);
     }
@@ -366,7 +394,6 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
       return;
     }
     setTs6RepairBusy(true);
-    setError("");
     setNotice("");
     try {
       await invoke("repair_ts6_pairing");
@@ -376,11 +403,31 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
         () => undefined,
       );
     } catch (cause) {
-      setError(describeError(cause));
+      reportAlert(describeError(cause));
     } finally {
       setTs6RepairBusy(false);
     }
   }
+
+  const ts3Error = sourceStatus?.ts3.lastError;
+  const ts6State = sourceStatus?.ts6.authState;
+  const ts6Error = ts6State === "rejected" || ts6State === "incompatible"
+    ? sourceStatus?.ts6.lastError
+    : null;
+  useEffect(() => {
+    if (ts3Error) reportAlert(ts3Error, "warning");
+  }, [ts3Error]);
+  useEffect(() => {
+    if (ts6Error) reportAlert(ts6Error, "warning");
+  }, [ts6Error]);
+
+  const alert = alerts[0];
+  const modal = exiting ? null : closePrompt ? (
+    <CloseBehaviorDialog busy={closeBusy} onDismiss={() => setClosePrompt(false)}
+      onChoose={(minimizeToTray, remember) => void chooseCloseBehavior(minimizeToTray, remember)} />
+  ) : alert ? (
+    <SettingsAlert {...alert} onDismiss={() => setAlerts((pending) => pending.slice(1))} />
+  ) : null;
 
   if (!config) {
     return (
@@ -394,13 +441,9 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
           </div>
         </aside>
         <main className="settings-content">
-          {error && (
-            <div className="settings-banner settings-banner--error" role="alert">
-              {error}
-            </div>
-          )}
           <p className="settings-row-desc">正在加载配置…</p>
         </main>
+        {modal}
       </div>
     );
   }
@@ -464,11 +507,6 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
       </aside>
 
       <main className="settings-content">
-        {error && (
-          <div className="settings-banner settings-banner--error" role="alert">
-            {error}
-          </div>
-        )}
         {notice && (
           <div className="settings-banner settings-banner--ok" role="status">
             {notice}
@@ -496,6 +534,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
             onMockRandom={handleMockRandom}
             onMockAction={handleMockAction}
             onMockStop={handleMockStop}
+            onAlert={reportAlert}
           />
         )}
 
@@ -508,6 +547,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
             onSetLocked={handleToggleLocked}
             onResetPosition={handleResetPosition}
             onRecoverTopmost={handleRecoverTopmost}
+            onAlert={reportAlert}
             onVoicePatch={(patch: Partial<VoiceOverlayConfig>) =>
               updateConfigPatch(createVoicePatch(patch))
             }
@@ -516,7 +556,8 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
 
         {page === "extensions" && <ExtensionsPage config={config} overlay={overlay} />}
 
-        <SystemPage windowHandle={windowHandle} active={page === "system"} />
+        <SystemPage windowHandle={windowHandle} active={page === "system"}
+          onAlert={reportAlert} modalOpen={modal !== null} />
 
         {voiceReady ? null : (
           <p className="settings-row-desc" aria-live="polite">
@@ -524,6 +565,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
           </p>
         )}
       </main>
+      {modal}
     </div>
   );
 }

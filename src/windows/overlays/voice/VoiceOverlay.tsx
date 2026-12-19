@@ -30,6 +30,7 @@ import {
   EDIT_BUTTON_WIDTH_PX,
   EDIT_HEADER_GAP_PX,
   EDIT_HEADER_HEIGHT_PX,
+  EDIT_HEADER_TOTAL_HEIGHT_PX,
   EDIT_HEADER_WIDTH_PX,
   EDIT_SURFACE_PADDING_PX,
   computeVoiceTopOffsetLogical,
@@ -138,13 +139,14 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
 
   const slots = viewState?.slots ?? [];
   const hasLiveMembers = slots.length > 0;
-  const showPlaceholders = shouldShowEditPlaceholders(locked, hasValidData || hasLiveMembers);
-  const showMembers = !showPlaceholders && hasLiveMembers;
+  const reservePlaceholders = shouldShowEditPlaceholders(false, hasValidData || hasLiveMembers);
+  const showMembers = hasLiveMembers;
   const hiddenCount = viewState?.hiddenCount ?? 0;
   const hiddenTalkingCount = viewState?.hiddenTalkingCount ?? 0;
   const activityItems = viewState?.activityItems ?? [];
   const fallbackDirection: ActivityFeedDirection =
-    (voiceState?.logicalY ?? 0) >= DEFAULT_ACTIVITY_TOP_THRESHOLD_PX * scale
+    (voiceState?.logicalY ?? 0) >= Math.max(DEFAULT_ACTIVITY_TOP_THRESHOLD_PX,
+      EDIT_HEADER_TOTAL_HEIGHT_PX + ABOVE_ACTIVITY_SLOT_HEIGHT_PX + EDIT_SURFACE_PADDING_PX) * scale
       ? "above"
       : "below";
   const feedDirection: ActivityFeedDirection =
@@ -152,7 +154,6 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
   const activityFeedEnabled = voiceState?.activityFeedEnabled ?? true;
   const hasAboveActivitySlot = activityFeedEnabled && feedDirection === "above";
   const topOffsetLogical = computeVoiceTopOffsetLogical({
-    locked,
     activityFeedEnabled,
     feedDirection,
   });
@@ -190,14 +191,11 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
   }, []);
 
   useEffect(() => {
-    if (!locked || showMembers || activityItems.length > 0 || belowFeedRenderedCount > 0) {
-      scheduleContentSizeSync();
-    }
+    scheduleContentSizeSync();
   }, [
-    locked,
     alignRight,
     showMembers,
-    showPlaceholders,
+    reservePlaceholders,
     activityItems.length,
     feedDirection,
     activityFeedEnabled,
@@ -259,31 +257,6 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
           transformOrigin: "top left",
         }}
       >
-        {hasAboveActivitySlot && (
-          <div
-            data-testid="voice-activity-above-slot"
-            style={{
-              boxSizing: "border-box",
-              height: ABOVE_ACTIVITY_SLOT_HEIGHT_PX,
-              paddingLeft: EDIT_SURFACE_PADDING_PX,
-              paddingRight: EDIT_SURFACE_PADDING_PX,
-              display: "flex",
-              flexDirection: "column",
-              justifyContent: "flex-end",
-              alignItems: alignRight ? "flex-end" : "flex-start",
-            }}
-          >
-            <ActivityFeed
-              items={activityItems}
-              direction="above"
-              align={align}
-              paused={paused}
-              enabled={activityFeedEnabled}
-              sessionId={viewState?.sessionId ?? null}
-            />
-          </div>
-        )}
-
         <div
           style={{
             boxSizing: "content-box",
@@ -295,37 +268,61 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
             ...(!locked ? resolveEditSurfaceStyle(accent) : undefined),
           }}
         >
-          {!locked && (
-            <header
-              className="flex shrink-0 items-center justify-between gap-1.5 rounded-full bg-black/75 text-[10.5px] text-white/90"
+          <header
+            inert={locked}
+            className="voice-edit-header flex shrink-0 items-center justify-between gap-1.5 rounded-full bg-black/75 text-[10.5px] text-white/90"
+            style={{
+              boxSizing: "border-box",
+              alignSelf: "flex-start",
+              width: EDIT_HEADER_WIDTH_PX,
+              height: EDIT_HEADER_HEIGHT_PX,
+              marginBottom: EDIT_HEADER_GAP_PX,
+              paddingLeft: 8,
+              paddingRight: 0,
+            }}
+          >
+            <span className="truncate font-medium">语音悬浮窗 · 拖动</span>
+            <button
+              type="button"
+              onClick={handleQuickLock}
+              style={{
+                width: EDIT_BUTTON_WIDTH_PX,
+                height: EDIT_BUTTON_HEIGHT_PX,
+              }}
+              className="flex shrink-0 items-center justify-center rounded-full bg-white/15 text-[10px] font-medium text-white hover:bg-white/25"
+            >
+              锁定穿透
+            </button>
+          </header>
+
+          {hasAboveActivitySlot && (
+            <div
+              data-testid="voice-activity-above-slot"
               style={{
                 boxSizing: "border-box",
-                width: EDIT_HEADER_WIDTH_PX,
-                height: EDIT_HEADER_HEIGHT_PX,
-                marginBottom: EDIT_HEADER_GAP_PX,
-                paddingLeft: 8,
-                paddingRight: 0,
+                height: ABOVE_ACTIVITY_SLOT_HEIGHT_PX,
+                display: "flex",
+                flexDirection: "column",
+                justifyContent: "flex-end",
+                alignItems: alignRight ? "flex-end" : "flex-start",
               }}
             >
-              <span className="truncate font-medium">语音悬浮窗 · 拖动</span>
-              <button
-                type="button"
-                onClick={handleQuickLock}
-                style={{
-                  width: EDIT_BUTTON_WIDTH_PX,
-                  height: EDIT_BUTTON_HEIGHT_PX,
-                }}
-                className="flex shrink-0 items-center justify-center rounded-full bg-white/15 text-[10px] font-medium text-white hover:bg-white/25"
-              >
-                锁定穿透
-              </button>
-            </header>
+              <ActivityFeed
+                items={activityItems}
+                direction="above"
+                align={align}
+                paused={paused}
+                enabled={activityFeedEnabled}
+                sessionId={viewState?.sessionId ?? null}
+              />
+            </div>
           )}
 
-          {showPlaceholders && (
+          {reservePlaceholders && (
             <ul
-              className={memberListClassName}
+              className={memberListClassName + " voice-edit-placeholders"}
               style={memberListStyle}
+              aria-hidden={locked}
               aria-label="编辑态占位成员"
             >
               {EDIT_PLACEHOLDER_MEMBERS.map((member) => (

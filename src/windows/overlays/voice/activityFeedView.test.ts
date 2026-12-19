@@ -5,6 +5,7 @@ import {
   buildActivityFeedRenderItems,
   computeActivityFeedLeaving,
   removeActivityFeedLeaving,
+  requiredActivityHeightPx,
 } from "./activityFeedView";
 
 function item(eventId: string): ActivityFeedItem {
@@ -27,6 +28,10 @@ const activeOptions = {
 } as const;
 
 describe("activityFeedView 渲染上限与退场状态", () => {
+  it("在 1～3 条动态时保持 4px 成员间距，并为 3 条预留 76px", () => {
+    expect([0, 1, 2, 3].map(requiredActivityHeightPx)).toEqual([0, 26, 51, 76]);
+  });
+
   it("第 4 条到达淘汰最旧条时渲染列表严格为 3 条且不保留退场占位", () => {
     const previous = [item("e1"), item("e2"), item("e3")];
     const items = [item("e2"), item("e3"), item("e4")];

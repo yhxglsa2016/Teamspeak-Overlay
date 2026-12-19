@@ -18,6 +18,7 @@
     "allow-save-voice-overlay-position",
     "allow-get-system-status",
     "allow-set-system-setting",
+    "allow-confirm-main-close",
     "allow-set-hotkey-recording",
     "allow-get-voice-snapshot",
     "allow-get-source-status",

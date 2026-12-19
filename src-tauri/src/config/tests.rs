@@ -60,6 +60,7 @@ fn existing_version_one_config_keeps_saved_system_values_and_defaults_the_new_bi
     let mut legacy = serde_json::to_value(AppConfig::default()).unwrap();
     let system = legacy["system"].as_object_mut().unwrap();
     system.remove("toggleVisibilityHotkey");
+    system.remove("closeBehaviorRemembered");
     system.insert("autoStart".into(), json!(true));
     system.insert("toggleLockHotkey".into(), json!("Ctrl+K"));
     let original = serde_json::to_vec(&legacy).unwrap();
@@ -69,6 +70,7 @@ fn existing_version_one_config_keeps_saved_system_values_and_defaults_the_new_bi
     assert_eq!(loaded.schema_version, 1);
     assert!(loaded.system.auto_start);
     assert!(loaded.system.minimize_to_tray_on_close);
+    assert!(!loaded.system.close_behavior_remembered);
     assert!(!loaded.system.hotkey_enabled);
     assert_eq!(loaded.system.toggle_lock_hotkey.as_deref(), Some("Ctrl+K"));
     assert_eq!(loaded.system.toggle_visibility_hotkey, None);

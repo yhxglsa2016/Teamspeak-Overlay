@@ -10,6 +10,7 @@ pub const EDIT_HEADER_HEIGHT_LOGICAL: f64 = 24.0;
 pub const EDIT_HEADER_GAP_LOGICAL: f64 = 6.0;
 pub const EDIT_HEADER_TOTAL_HEIGHT_LOGICAL: f64 =
     EDIT_HEADER_HEIGHT_LOGICAL + EDIT_HEADER_GAP_LOGICAL;
+#[cfg(test)]
 pub const ABOVE_ACTIVITY_SLOT_HEIGHT_LOGICAL: f64 = 76.0;
 pub const EDIT_BUTTON_WIDTH_LOGICAL: f64 = 68.0;
 pub const EDIT_BUTTON_HEIGHT_LOGICAL: f64 = 20.0;
@@ -607,60 +608,6 @@ pub fn ensure_rect_within_monitors(
 
     // 3. Target monitor unavailable (e.g. unplugged) or cannot fit the window: fallback to primary.
     primary_safe_placement(primary, base_logical, user_scale, true)
-}
-
-/// 计算编辑态顶部拖拽栏相对 HWND 顶部的逻辑纵向偏移：
-/// - 锁定态恒为 0；
-/// - 编辑态等于运行态 `top_offset_logical` 扣除拖拽栏自身高度（30px）后的上方透明槽位高度（如 76px 或 0px）。
-pub fn edit_header_y_offset_logical(locked: bool, top_offset_logical: f64) -> f64 {
-    if locked {
-        0.0
-    } else {
-        (normalized_top_offset(top_offset_logical) - EDIT_HEADER_TOTAL_HEIGHT_LOGICAL).max(0.0)
-    }
-}
-
-/// 锁定/解锁切换时同步估算窗口尺寸与顶部临时偏移（编辑态含 30px 顶部拖拽条），
-/// 使成员列表在 React 回传实测尺寸前即保持屏幕 Y 锚点不跳动。
-pub fn transition_layout_for_lock(
-    base_logical: LogicalSize,
-    top_offset_logical: f64,
-    was_locked: bool,
-    locked: bool,
-) -> Option<(LogicalSize, f64)> {
-    let current_offset = normalized_top_offset(top_offset_logical);
-    match (was_locked, locked) {
-        (true, false) => Some((
-            LogicalSize {
-                width: base_logical.width.max(EDIT_WINDOW_MIN_LOGICAL_WIDTH),
-                height: (base_logical.height + EDIT_HEADER_TOTAL_HEIGHT_LOGICAL).min(900.0),
-            },
-            (current_offset + EDIT_HEADER_TOTAL_HEIGHT_LOGICAL).min(900.0),
-        )),
-        (false, true) => Some((
-            LogicalSize {
-                width: base_logical.width,
-                height: (base_logical.height - EDIT_HEADER_TOTAL_HEIGHT_LOGICAL).max(48.0),
-            },
-            (current_offset - EDIT_HEADER_TOTAL_HEIGHT_LOGICAL).max(0.0),
-        )),
-        (false, false) => {
-            if base_logical.width < EDIT_WINDOW_MIN_LOGICAL_WIDTH
-                || current_offset < EDIT_HEADER_TOTAL_HEIGHT_LOGICAL
-            {
-                Some((
-                    LogicalSize {
-                        width: base_logical.width.max(EDIT_WINDOW_MIN_LOGICAL_WIDTH),
-                        height: base_logical.height,
-                    },
-                    current_offset.max(EDIT_HEADER_TOTAL_HEIGHT_LOGICAL),
-                ))
-            } else {
-                None
-            }
-        }
-        (true, true) => None,
-    }
 }
 
 /// 拖拽提交时先按完整窗口矩形做工作区越界保护，再扣除运行态顶部偏移反算成员锚点逻辑 Y，

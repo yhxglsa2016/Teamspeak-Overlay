@@ -36,6 +36,7 @@ function render(ts3: Partial<SourceStatus["ts3"]>, activeSource = base.activeSou
       configuredPort={23579}
       ts6Port={5899}
       onPortSaved={vi.fn()}
+      onAlert={vi.fn()}
     />,
   );
 }
@@ -61,7 +62,7 @@ test("shows the runtime port, authenticated version and Windows installation con
   expect(markup).toContain("package_inst.exe");
   expect(markup).toContain("ts_overlay_bridge.ts3_plugin");
   expect(render({ serverListening: false, lastError: "TS3 Bridge 端口已被占用" }))
-    .toContain('role="alert">TS3 Bridge 端口已被占用');
+    .not.toContain('role="alert"');
 });
 
 test("saves through the dedicated command and uses the backend's effective port", async () => {

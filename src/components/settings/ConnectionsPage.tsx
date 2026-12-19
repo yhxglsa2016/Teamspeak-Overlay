@@ -41,6 +41,7 @@ export interface ConnectionsPageProps {
   onMockRandom: (seed: number | null) => void;
   onMockAction: (action: MockAction) => void;
   onMockStop: () => void;
+  onAlert: (message: string, tone?: "error" | "warning") => void;
 }
 
 export function ConnectionsPage({
@@ -59,17 +60,17 @@ export function ConnectionsPage({
   onMockRandom,
   onMockAction,
   onMockStop,
+  onAlert,
 }: ConnectionsPageProps) {
   const [ts6Draft, setTs6Draft] = useState(String(config.dataSource.ts6Port));
   const [seedDraft, setSeedDraft] = useState("");
-  const [seedError, setSeedError] = useState("");
 
   useEffect(() => {
     setTs6Draft(String(config.dataSource.ts6Port));
   }, [config.dataSource.ts6Port]);
 
   const portValidation = validatePorts(ts6Draft, String(config.dataSource.ts3BridgePort));
-  const ts6PortDirty = portValidation.ok && portValidation.ts6Port !== config.dataSource.ts6Port;
+  const ts6PortDirty = ts6Draft.trim() !== String(config.dataSource.ts6Port);
   const ts6Details = describeTs6Status(sourceStatus, ts6RepairBusy);
   const ts6Pill = ts6Details.pill;
   const activeSource = describeActiveSource(sourceStatus);
@@ -77,16 +78,16 @@ export function ConnectionsPage({
   const mockEnabled = mockState?.enabled ?? false;
 
   function applyTs6Port() {
-    if (portValidation.ok && ts6PortDirty) onSaveTs6Port(portValidation.ts6Port);
+    if (!portValidation.ok) onAlert(portValidation.error, "warning");
+    else if (ts6PortDirty) onSaveTs6Port(portValidation.ts6Port);
   }
 
   function startRandom() {
     const parsed = parseOptionalSeed(seedDraft);
     if (!parsed.ok) {
-      setSeedError(parsed.error);
+      onAlert(parsed.error, "warning");
       return;
     }
-    setSeedError("");
     onMockRandom(parsed.value);
   }
 
@@ -138,13 +139,14 @@ export function ConnectionsPage({
           </div>
           <div className="settings-status-guide" role="status">
             <p className="settings-row-desc">{ts6Details.guidance}</p>
+            {ts6Details.lastError && (
+              <button type="button" className="settings-btn"
+                onClick={() => onAlert(ts6Details.lastError ?? "", "warning")}>
+                查看连接诊断
+              </button>
+            )}
             {ts6Details.repair.showRevokeHint && (
               <p className="settings-revoke-hint">{TS6_REVOKE_GUIDANCE}</p>
-            )}
-            {ts6Details.lastError && (
-              <p className="settings-inline-error" role="alert">
-                脱敏诊断：{ts6Details.lastError}
-              </p>
             )}
           </div>
           <dl className="settings-mock-meta">
@@ -178,7 +180,6 @@ export function ConnectionsPage({
             />
           </div>
           <div className="settings-port-row">
-            {!portValidation.ok && <p className="settings-inline-error" role="alert">{portValidation.error}</p>}
             <button
               type="button"
               className="settings-btn settings-btn--primary"
@@ -217,6 +218,7 @@ export function ConnectionsPage({
           configuredPort={config.dataSource.ts3BridgePort}
           ts6Port={config.dataSource.ts6Port}
           onPortSaved={onTs3PortSaved}
+          onAlert={onAlert}
         />
       </div>
 
@@ -310,11 +312,6 @@ export function ConnectionsPage({
               可控随机模拟
             </button>
           </div>
-          {seedError && (
-            <p className="settings-inline-error" role="alert">
-              {seedError}
-            </p>
-          )}
         </div>
 
         <div className="settings-subsection">
