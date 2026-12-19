@@ -6,7 +6,6 @@ import {
   parseDecimalU64,
   type ChannelActivityEvent,
   type ConnectionKey,
-  type VoiceCollectionDeltaEvent,
   type VoiceCollectionEvent,
   type VoiceCollectionGroup,
   type VoiceCollectionRemovalBarrier,
@@ -16,6 +15,7 @@ import {
   type VoiceGroupRecoveryRequest,
   type VoiceGroupRecoveryResponse,
 } from "../../../types/voice";
+import { tagCollectionTalkFrames, type MeasuredCollectionDelta } from "./voicePerf";
 import { applyMemberDelta, voiceEvents, type VoiceSubscription } from "./voiceSync";
 
 export const collectionVoiceEvents = { ...voiceEvents, collection: "voice://collection" } as const;
@@ -27,14 +27,14 @@ export type CollectionActivity = Omit<ChannelActivityEvent, "serverLabel"> & Voi
 type Payloads = {
   "voice://collection": VoiceCollectionEvent;
   "voice://snapshot": GroupSnapshot;
-  "voice://delta": VoiceCollectionDeltaEvent;
+  "voice://delta": MeasuredCollectionDelta;
   "voice://activity": CollectionActivity;
 };
 
 type CollectionEvent =
   | { kind: "collection"; payload: VoiceCollectionEvent }
   | { kind: "snapshot"; payload: GroupSnapshot }
-  | { kind: "delta"; payload: VoiceCollectionDeltaEvent }
+  | { kind: "delta"; payload: MeasuredCollectionDelta }
   | { kind: "activity"; payload: CollectionActivity; silent: boolean };
 
 export interface VoiceCollectionTransport {
@@ -53,6 +53,7 @@ export interface VoiceCollectionState {
   recoveringKeys: readonly ConnectionKey[];
   /** 每组至多三条，含连接归属。 */
   activities: ReadonlyMap<string, readonly CollectionActivity[]>;
+  admissions: ReadonlyMap<string, string>;
 }
 
 export const MAX_COLLECTION_BUFFER = 1024;
@@ -124,6 +125,7 @@ export function subscribeVoiceCollection(
   transport: VoiceCollectionTransport,
   onState: (state: VoiceCollectionState) => void,
   onError: (error: unknown) => void,
+  isPaused: () => boolean = () => false,
 ): VoiceSubscription {
   let disposed = false;
   let listening = false;
@@ -146,9 +148,11 @@ export function subscribeVoiceCollection(
 
   function publish() {
     const activities = new Map<string, readonly CollectionActivity[]>();
+    const admissions = new Map<string, string>();
     const recoveringKeys: ConnectionKey[] = [];
     if (!loading && collection) {
       for (const [id, state] of groups) {
+        admissions.set(id, state.admittedAt);
         if (state.activities.length) activities.set(id, state.activities);
         if (state.recovery) recoveringKeys.push(state.group.key);
       }
@@ -163,6 +167,7 @@ export function subscribeVoiceCollection(
       hasValidData: snapshot?.groups.some(isDisplayable) ?? false,
       recoveringKeys,
       activities,
+      admissions,
     };
     onState(published);
   }
@@ -350,7 +355,7 @@ export function subscribeVoiceCollection(
     return true;
   }
 
-  function applyDelta(state: GroupState, delta: VoiceCollectionDeltaEvent) {
+  function applyDelta(state: GroupState, delta: MeasuredCollectionDelta, silent: boolean) {
     const group = state.group;
     const snapshot = group.snapshot;
     const members = delta.kind === "group_updated"
@@ -361,6 +366,7 @@ export function subscribeVoiceCollection(
       micEvidence: delta.kind === "group_updated" ? normalizeMicEvidence(delta.micEvidence) : group.micEvidence,
       snapshot: { ...snapshot, members, updatedAtMs: delta.timestampMs },
     };
+    if (!silent && !isPaused() && !state.recovery) tagCollectionTalkFrames(state.group, group, delta);
   }
 
   function drain(silent = false) {
@@ -383,7 +389,7 @@ export function subscribeVoiceCollection(
 
     const version = collection;
     const deferred: CollectionEvent[] = [];
-    const deltas: VoiceCollectionDeltaEvent[] = [];
+    const deltas: MeasuredCollectionDelta[] = [];
     const activities: Extract<CollectionEvent, { kind: "activity" }>[] = [];
     for (const event of buffered) {
       if (event.kind === "collection" || event.payload.viewEpoch !== version.viewEpoch) continue;
@@ -393,7 +399,8 @@ export function subscribeVoiceCollection(
       const revision = event.payload.collectionRevision;
       if (removal && compareDecimalU64(revision, removal.removalCollectionRevision) <= 0) continue;
       if (compareDecimalU64(revision, version.collectionRevision) > 0) {
-        deferred.push(event);
+        deferred.push(event.kind === "activity" && isPaused() && version.layout.multiServer.enabled
+          ? { ...event, silent: true } : event);
         continue;
       }
       if (!state || compareDecimalU64(revision, state.admittedAt) < 0) continue;
@@ -424,7 +431,7 @@ export function subscribeVoiceCollection(
       if (compareVoiceGroupCursor(delta, groupCursor) <= 0) continue;
       if (!state.recovery || state.recovery.canReplay) {
         if (sameRevision(delta, groupCursor) && isSuccessor(delta.sequence, groupCursor.sequence)) {
-          applyDelta(state, delta);
+          applyDelta(state, delta, silent);
           changed = true;
           continue;
         }
@@ -442,7 +449,10 @@ export function subscribeVoiceCollection(
       const state = groups.get(groupId(event))!;
       const groupCursor = cursor(state.group);
       if (compareVoiceGroupCursor(activity, groupCursor) > 0) {
-        deferred.push({ ...event, silent: event.silent || silent || !!state.recovery });
+        deferred.push({
+          ...event,
+          silent: event.silent || silent || !!state.recovery || (isPaused() && version.layout.multiServer.enabled),
+        });
         continue;
       }
       if (!sameRevision(activity, groupCursor) ||
@@ -526,7 +536,11 @@ export function subscribeVoiceCollection(
       if ("group" in payload) receive({ kind: "snapshot", payload });
     }),
     listen(collectionVoiceEvents.delta, (payload) => {
-      if ("key" in payload) receive({ kind: "delta", payload });
+      if ("key" in payload) {
+        // A delta queued while hidden must not become a sample after resume.
+        const delta = payload.perfFrame && isPaused() ? { ...payload, perfFrame: undefined } : payload;
+        receive({ kind: "delta", payload: delta });
+      }
     }),
     listen(collectionVoiceEvents.activity, (payload) => {
       if ("key" in payload) {

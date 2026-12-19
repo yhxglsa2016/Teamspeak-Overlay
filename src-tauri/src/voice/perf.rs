@@ -12,11 +12,14 @@ use serde::Serialize;
 use tauri::WebviewWindow;
 
 use crate::{
-    domain::{SyncState, TalkStatus, VoiceDeltaEvent, VoiceDeltaKind},
+    domain::{
+        SyncState, TalkStatus, VoiceCollectionDeltaEvent, VoiceCollectionDeltaKind,
+        VoiceDeltaEvent, VoiceDeltaKind,
+    },
     window_auth::WindowRole,
 };
 
-use super::VoiceEvent;
+use super::{CollectionVoiceEvent, VoiceEvent};
 
 const MAX_RECORDS: u32 = 100_000;
 static OUTPUT: OnceLock<Mutex<Output>> = OnceLock::new();
@@ -121,39 +124,77 @@ pub(super) struct MeasuredDelta<'a> {
     pub frame: FrameProbe,
 }
 
+#[derive(Clone, Serialize)]
+pub(super) struct MeasuredCollectionDelta<'a> {
+    #[serde(flatten)]
+    pub delta: &'a VoiceCollectionDeltaEvent,
+    #[serde(rename = "perfFrame")]
+    pub frame: FrameProbe,
+}
+
 pub(super) fn observe_store(event: VoiceEvent<'_>) -> Option<FrameProbe> {
-    OUTPUT.get()?;
-    PROBE
-        .try_with(|probe| {
-            match event {
-                VoiceEvent::Snapshot { snapshot, .. }
-                    if snapshot.sync_state == SyncState::Ready =>
-                {
-                    probe.event.set(Some(("snapshot", snapshot.members.len())));
+    match event {
+        VoiceEvent::Snapshot { snapshot, .. } if snapshot.sync_state == SyncState::Ready => {
+            observe("snapshot", snapshot.members.len())
+        }
+        VoiceEvent::Delta { delta, .. } => {
+            use VoiceDeltaKind::*;
+            let kind = match delta.kind {
+                TalkChanged => talk_kind(delta.patch.as_ref().and_then(|patch| patch.talk_status)),
+                MemberJoined | MemberLeft => "roster",
+                MemberUpdated => "update",
+            };
+            observe(kind, 0)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn observe_collection(event: CollectionVoiceEvent<'_>) -> Option<FrameProbe> {
+    match event {
+        CollectionVoiceEvent::Collection { event, .. } => {
+            if let [group] = event.added_groups.as_slice() {
+                if group.snapshot.sync_state == SyncState::Ready {
+                    return observe("snapshot", group.snapshot.members.len());
                 }
-                VoiceEvent::Delta { delta, .. } => {
-                    let kind = match delta.kind {
-                        VoiceDeltaKind::TalkChanged
-                            if delta.patch.as_ref().and_then(|patch| patch.talk_status)
-                                == Some(TalkStatus::Talking) =>
-                        {
-                            "talk_start"
-                        }
-                        VoiceDeltaKind::TalkChanged => "talk",
-                        VoiceDeltaKind::MemberJoined | VoiceDeltaKind::MemberLeft => "roster",
-                        VoiceDeltaKind::MemberUpdated => "update",
-                    };
-                    probe.event.set(Some((kind, 0)));
-                    if kind == "talk_start" {
-                        return Some(FrameProbe {
-                            seq: probe.seq,
-                            received_us: probe.receipt.unix_us,
-                        });
-                    }
-                }
-                _ => {}
             }
             None
+        }
+        CollectionVoiceEvent::Snapshot { event, .. }
+            if event.group.snapshot.sync_state == SyncState::Ready =>
+        {
+            observe("snapshot", event.group.snapshot.members.len())
+        }
+        CollectionVoiceEvent::Delta { event, .. } => {
+            use VoiceCollectionDeltaKind::*;
+            let kind = match event.kind {
+                TalkChanged => talk_kind(event.patch.as_ref().and_then(|patch| patch.talk_status)),
+                MemberJoined | MemberLeft => "roster",
+                GroupUpdated | MemberUpdated => "update",
+            };
+            observe(kind, 0)
+        }
+        _ => None,
+    }
+}
+
+fn talk_kind(status: Option<TalkStatus>) -> &'static str {
+    if status == Some(TalkStatus::Talking) {
+        "talk_start"
+    } else {
+        "talk"
+    }
+}
+
+fn observe(kind: &'static str, members: usize) -> Option<FrameProbe> {
+    // The scope is installed only by a receipt captured with instrumentation enabled.
+    PROBE
+        .try_with(|probe| {
+            probe.event.set(Some((kind, members)));
+            (kind == "talk_start").then_some(FrameProbe {
+                seq: probe.seq,
+                received_us: probe.receipt.unix_us,
+            })
         })
         .ok()
         .flatten()
@@ -171,4 +212,70 @@ pub(crate) fn record_perf_frame(
     }
     record(format_args!("frame,{seq},talk_start,{elapsed_us},0,\n"))
         .map_err(|_| "性能帧数据未写入".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collection_talk_start_observes_store_and_preserves_the_group_cursor_on_the_wire() {
+        let delta: VoiceCollectionDeltaEvent = serde_json::from_value(serde_json::json!({
+            "viewEpoch": "2",
+            "collectionRevision": "3",
+            "key": { "source": "ts3", "connectionId": "7" },
+            "sessionId": "11",
+            "revision": "13",
+            "sequence": "17",
+            "kind": "talk_changed",
+            "memberId": "42",
+            "patch": { "talkStatus": "talking" },
+            "timestampMs": 123,
+        }))
+        .unwrap();
+        fn event(delta: &VoiceCollectionDeltaEvent) -> CollectionVoiceEvent<'_> {
+            CollectionVoiceEvent::Delta {
+                event: delta,
+                has_valid_data: true,
+            }
+        }
+        assert!(observe_collection(event(&delta)).is_none());
+        assert!(serde_json::to_value(&delta)
+            .unwrap()
+            .get("perfFrame")
+            .is_none());
+
+        PROBE.sync_scope(
+            Probe {
+                seq: 19,
+                receipt: Receipt {
+                    start: Instant::now(),
+                    unix_us: 123_000,
+                },
+                event: std::cell::Cell::new(None),
+            },
+            || {
+                let frame = observe_collection(event(&delta)).unwrap();
+                let measured = serde_json::to_value(MeasuredCollectionDelta {
+                    delta: &delta,
+                    frame,
+                })
+                .unwrap();
+                assert_eq!(
+                    measured["perfFrame"],
+                    serde_json::json!({ "seq": 19, "receivedUs": 123000 })
+                );
+                assert_eq!(
+                    serde_json::from_value::<VoiceCollectionDeltaEvent>(measured).unwrap(),
+                    delta
+                );
+                PROBE.with(|probe| assert_eq!(probe.event.get(), Some(("talk_start", 0))));
+
+                let mut silent = delta.clone();
+                silent.patch.as_mut().unwrap().talk_status = Some(TalkStatus::Silent);
+                assert!(observe_collection(event(&silent)).is_none());
+                PROBE.with(|probe| assert_eq!(probe.event.get(), Some(("talk", 0))));
+            },
+        );
+    }
 }

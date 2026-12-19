@@ -64,7 +64,7 @@ export function syncMultiActivityEnabled(
   state: MultiServerActivityState,
   enabled: boolean,
 ): MultiServerActivityState {
-  if (state.enabled === enabled && (enabled || state.items.length === 0)) {
+  if (state.enabled === enabled && (enabled || (state.items.length === 0 && state.windows.length === 0))) {
     return state;
   }
   if (enabled) {

@@ -1,9 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { WebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 
 import type { VoiceConnectionsSnapshot, VoiceConnectionStatus } from "../../types/voice";
-import { connectionKeyId, ServerLabelRegistry, sourceShortName } from "../../windows/overlays/voice/serverLabels";
+import { connectionKeyId, resolveServerLabel, sourceShortName } from "../../windows/overlays/voice/serverLabels";
 import { SettingRow, SettingsCard } from "./SettingsControls";
 
 export function VoiceConnectionsCard({ windowHandle, onAlert }: {
@@ -14,7 +14,6 @@ export function VoiceConnectionsCard({ windowHandle, onAlert }: {
   const [error, setError] = useState(false);
   const [busy, setBusy] = useState(false);
   const [refreshCount, setRefreshCount] = useState(0);
-  const labels = useRef(new ServerLabelRegistry());
 
   useEffect(() => {
     let disposed = false;
@@ -25,7 +24,6 @@ export function VoiceConnectionsCard({ windowHandle, onAlert }: {
       try {
         const next = await invoke<VoiceConnectionsSnapshot>("get_voice_connections");
         if (disposed || id !== request) return;
-        labels.current.ingest(next.connections);
         setSnapshot(next);
         setError(false);
       } catch {
@@ -77,7 +75,7 @@ export function VoiceConnectionsCard({ windowHandle, onAlert }: {
         const state = reconnecting ? "重连中" : hidden ? "已隐藏" :
           selected ? "正在展示" : !inServer ? "未入服" :
             syncState === "ready" ? "未入选" : "同步中";
-        const label = labels.current.labelFor(key) ?? serverName ?? `#${key.connectionId}`;
+        const label = resolveServerLabel(key, serverName).label;
         return (
           <SettingRow
             key={connectionKeyId(key)}

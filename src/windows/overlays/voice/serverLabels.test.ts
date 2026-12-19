@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ConnectionKey } from "../../../types/voice";
 import {
-  ServerLabelRegistry,
+  resolveServerLabel,
   formatActivityPrefix,
   resolveServerLabels,
   sourceShortName,
@@ -21,9 +21,9 @@ describe("多服来源与服务器稳定短编号", () => {
       { key: key("ts6", "1"), serverName: "主服" },
       { key: key("ts3", "2"), serverName: "备用" },
     ]);
-    expect(labels.get("ts6:1")?.headerLabel).toBe("TS6·主服");
-    expect(labels.get("ts6:1")?.activityPrefix).toBe("[TS6·主服]");
-    expect(labels.get("ts3:2")?.headerLabel).toBe("TS3·备用");
+    expect(labels.get("ts6:1")?.headerLabel).toBe("TS6·主服#1");
+    expect(labels.get("ts6:1")?.activityPrefix).toBe("[TS6·主服#1]");
+    expect(labels.get("ts3:2")?.headerLabel).toBe("TS3·备用#2");
     expect(formatActivityPrefix("Mock·预览")).toBe("[Mock·预览]");
   });
 
@@ -34,13 +34,13 @@ describe("多服来源与服务器稳定短编号", () => {
       { key: key("ts3", "9"), serverName: "主服" },
       { key: key("ts6", "10"), serverName: "主服" },
     ]);
-    expect(labels.get("ts6:1")?.label).toBe("主服");
+    expect(labels.get("ts6:1")?.label).toBe("主服#1");
     expect(labels.get("ts6:2")?.label).toBe("主服#2");
-    expect(labels.get("ts6:10")?.label).toBe("主服#3");
+    expect(labels.get("ts6:10")?.label).toBe("主服#10");
     expect(labels.get("ts6:2")?.headerLabel).toBe("TS6·主服#2");
     expect(labels.get("ts6:2")?.activityPrefix).toBe("[TS6·主服#2]");
-    expect(labels.get("ts3:9")?.label).toBe("主服");
-    expect(labels.get("ts3:9")?.headerLabel).toBe("TS3·主服");
+    expect(labels.get("ts3:9")?.label).toBe("主服#9");
+    expect(labels.get("ts3:9")?.headerLabel).toBe("TS3·主服#9");
   });
 
   it("缺少服务器名时使用连接短编号，控制字符在分配前被清理", () => {
@@ -49,27 +49,18 @@ describe("多服来源与服务器稳定短编号", () => {
       { key: key("ts3", "8"), serverName: " \u0000\u202E主服 " },
     ]);
     expect(labels.get("ts6:7")?.headerLabel).toBe("TS6·#7");
-    expect(labels.get("ts3:8")?.headerLabel).toBe("TS3·主服");
+    expect(labels.get("ts3:8")?.headerLabel).toBe("TS3·主服#8");
   });
 
-  it("注册表在组移除后保持既有编号稳定，不因显示顺序变化漂移", () => {
-    const registry = new ServerLabelRegistry();
-    const first = key("ts6", "1");
-    const second = key("ts6", "2");
-    registry.ingest([
-      { key: first, serverName: "主服" },
-      { key: second, serverName: "主服" },
-    ]);
-    expect(registry.resolve(first).label).toBe("主服");
-    expect(registry.resolve(second).label).toBe("主服#2");
 
-    // 第一组移除后再次入库，第二组仍保持 #2
-    registry.ingest([{ key: second, serverName: "主服" }]);
-    expect(registry.resolve(second).label).toBe("主服#2");
-
-    // 新同服连接继续追加 #3
-    const third = key("ts6", "3");
-    registry.ingest([{ key: third, serverName: "主服" }]);
-    expect(registry.resolve(third).label).toBe("主服#3");
+  it("入选子集、观察顺序、名称更新与移除互不影响连接编号", () => {
+    const first = { key: key("ts6", "1"), serverName: "主服" };
+    const second = { key: key("ts6", "2"), serverName: "主服" };
+    const all = resolveServerLabels([first, second]);
+    expect(resolveServerLabels([second, first])).toEqual(all);
+    expect(resolveServerLabels([second]).get("ts6:2")).toEqual(all.get("ts6:2"));
+    expect(resolveServerLabels([second]).has("ts6:1")).toBe(false);
+    expect(resolveServerLabel(second.key, null).label).toBe("#2");
+    expect(resolveServerLabel(second.key, "新名称").label).toBe("新名称#2");
   });
 });

@@ -1,3 +1,8 @@
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { deepEqual, equal, throws } from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -199,4 +204,39 @@ test("legacy capped workloads can report fewer timings than total rounds or only
   });
   equal(explicitShortCount.burstRounds.truncated, true);
   equal(explicitShortCount.burstRounds.complete, false);
+});
+
+test("Active20 summary rejects zero valid committed samples", () => {
+  const directory = mkdtempSync(join(tmpdir(), "overlay-perf-"));
+  try {
+    const run = {
+      scenario: "Active20", logicalProcessors: 4,
+      intervalSeconds: 1, durationSeconds: 2, instrumented: true,
+    };
+    writeFileSync(join(directory, "run.json"), JSON.stringify(run));
+    const start = Date.UTC(2026, 0, 1);
+    const rows = completeProcessRows(2).map((row, index) => ({
+      ...row, utc: new Date(start + index * 1000).toISOString(),
+    }));
+    writeFileSync(join(directory, "process.csv"), [
+      Object.keys(rows[0]).join(","), ...rows.map((row) => Object.values(row).join(",")),
+    ].join("\n"));
+    const pipeline = [
+      "point,seq,kind,elapsed_us,members,received_us",
+      `store,1,talk_start,10,0,${start * 1000 + 1000}`,
+      "frame,2,talk_start,100,0,",
+    ];
+    const path = join(directory, "pipeline.csv");
+    const script = fileURLToPath(new URL("./summarize.mjs", import.meta.url));
+    writeFileSync(path, pipeline.join("\n"));
+    const failure = spawnSync(process.execPath, [script, directory], { encoding: "utf8" });
+    equal(failure.status, 1);
+    equal(failure.stderr.includes("No committed start-of-talk frame was sampled"), true);
+
+    writeFileSync(path, [...pipeline.slice(0, -1), "frame,1,talk_start,100,0,"].join("\n"));
+    const success = spawnSync(process.execPath, [script, directory], { encoding: "utf8" });
+    equal(success.status, 0, success.stderr);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

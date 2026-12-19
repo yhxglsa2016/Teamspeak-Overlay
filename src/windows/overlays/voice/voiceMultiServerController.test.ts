@@ -2,12 +2,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   ChannelMember,
   ConnectionKey,
-  VoiceCollectionDeltaEvent,
   VoiceCollectionEvent,
   VoiceCollectionGroup,
   VoiceCollectionLayout,
   VoiceCollectionSnapshot,
 } from "../../../types/voice";
+import { invoke } from "@tauri-apps/api/core";
+import { recordCommittedTalk, type MeasuredCollectionDelta } from "./voicePerf";
 import { formatActivityFeedItemText } from "./activityFeed";
 import {
   GROUP_GAP_PX,
@@ -22,6 +23,8 @@ import {
   type CollectionActivity,
   type VoiceCollectionTransport,
 } from "./voiceCollectionSync";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn().mockResolvedValue(undefined) }));
 
 const disposers: (() => void)[] = [];
 afterEach(() => {
@@ -282,9 +285,9 @@ async function createHarness(
   const emitDelta = (
     target: VoiceCollectionGroup,
     sequence: string,
-    payload: Partial<VoiceCollectionDeltaEvent> & Pick<VoiceCollectionDeltaEvent, "kind">,
+    payload: Partial<MeasuredCollectionDelta> & Pick<MeasuredCollectionDelta, "kind">,
   ) => {
-    const delta: VoiceCollectionDeltaEvent = {
+    const delta: MeasuredCollectionDelta = {
       ...version(collectionRevision),
       key: target.key,
       sessionId: target.snapshot.sessionId,
@@ -353,7 +356,7 @@ describe("多服分组视图、独立席位与高度降级", () => {
     expect(view.multiServer).toBe(true);
     expect(view.groups).toHaveLength(2);
     expect(view.groups.map((entry) => entry.label)).toEqual([
-      "TS6·主服",
+      "TS6·主服#1",
       "TS6·主服#2",
     ]);
     expect(view.groups.map((entry) => entry.capacity)).toEqual([2, 2]);
@@ -537,7 +540,7 @@ describe("多服全局单一动态条（MS16）", () => {
     expect(harness.latest().activityItems).toHaveLength(1);
     expect(
       formatActivityFeedItemText(harness.latest().activityItems[0]).fullText,
-    ).toBe("[TS6·主服] + Alice 进入");
+    ).toBe("[TS6·主服#1] + Alice 进入");
 
     harness.clock.advanceTo(1200);
     harness.emitDelta(a, "2", { kind: "group_updated", micEvidence: "none" });
@@ -546,7 +549,7 @@ describe("多服全局单一动态条（MS16）", () => {
     expect(aggregated).toHaveLength(1);
     expect(aggregated[0].aggregatedCount).toBe(2);
     expect(formatActivityFeedItemText(aggregated[0]).fullText).toBe(
-      "[TS6·主服] + 2 人进入",
+      "[TS6·主服#1] + 2 人进入",
     );
 
     harness.clock.advanceTo(1300);
@@ -575,7 +578,7 @@ describe("多服全局单一动态条（MS16）", () => {
       "ts6:1",
     ]);
     expect(formatActivityFeedItemText(capped[2]).fullText).toBe(
-      "[TS6·主服] + Eve 进入",
+      "[TS6·主服#1] + Eve 进入",
     );
 
     // B 组断线占位仅清 B 连接动态，A 动态保留
@@ -588,7 +591,7 @@ describe("多服全局单一动态条（MS16）", () => {
     expect(afterDisconnect).toHaveLength(1);
     expect(afterDisconnect[0].connectionKeyId).toBe("ts6:1");
     expect(formatActivityFeedItemText(afterDisconnect[0]).fullText).toBe(
-      "[TS6·主服] + Eve 进入",
+      "[TS6·主服#1] + Eve 进入",
     );
   });
 
@@ -615,7 +618,7 @@ describe("多服全局单一动态条（MS16）", () => {
     const items = harness.latest().activityItems;
     expect(items.map((item) => item.eventId)).toEqual(["ts6:1:3"]);
     expect(formatActivityFeedItemText(items[0]).fullText).toBe(
-      "[TS6·主服] + Newcomer 进入",
+      "[TS6·主服#1] + Newcomer 进入",
     );
   });
 });
@@ -690,5 +693,85 @@ describe("原生几何世代与固定槽位（MS13–MS15）", () => {
     expect(harness.latest().activityItems).toHaveLength(0);
     expect(harness.latest().groups[0].micEvidence).toBe("none");
     expect(positions(harness.latest())).toEqual(before);
+  });
+});
+
+describe("多服动态消费水位", () => {
+  it("隐藏后立即清空动态，4 秒内重显也不重播隐藏期间的进出", async () => {
+    const a = group(key("1"), [member("a")]);
+    const b = group(key("2"), [member("b")]);
+    const harness = await createHarness([a, b]);
+    const guest = member("guest");
+    harness.emitDelta(a, "1", { kind: "member_joined", memberId: guest.id, member: guest });
+    harness.emitActivity(a, "1");
+    expect(harness.latest().activityItems).toHaveLength(1);
+
+    harness.controller.setOverlayState({ actuallyVisible: false });
+    expect(harness.latest().activityItems).toHaveLength(0);
+    harness.emitDelta(b, "1", { kind: "member_joined", memberId: guest.id, member: guest });
+    harness.emitActivity(b, "1");
+    harness.emitDelta(b, "2", { kind: "member_left", memberId: guest.id });
+    harness.emitActivity(b, "2", { kind: "leave" });
+    harness.clock.advanceTo(1200);
+    harness.controller.setOverlayState({ actuallyVisible: true });
+    expect(harness.latest().activityItems).toHaveLength(0);
+  });
+
+  it("B 消费 1025 条动态后 A 保留的旧动态仍不会重播", async () => {
+    const a = group(key("1"), [member("a")]);
+    const b = group(key("2"), [member("b")]);
+    const harness = await createHarness([a, b]);
+    const guest = member("guest");
+    harness.emitDelta(a, "1", { kind: "member_joined", memberId: guest.id, member: guest });
+    harness.emitActivity(a, "1");
+    expect(harness.latest().activityItems.map(({ eventId }) => eventId)).toEqual(["ts6:1:1"]);
+    harness.clock.advanceTo(5001);
+    expect(harness.latest().activityItems).toHaveLength(0);
+    for (let index = 1; index <= 1025; index++) {
+      const sequence = String(index);
+      const joining = index % 2 === 1;
+      harness.emitDelta(b, sequence, joining
+        ? { kind: "member_joined", memberId: guest.id, member: guest }
+        : { kind: "member_left", memberId: guest.id });
+      harness.emitActivity(b, sequence, { kind: joining ? "join" : "leave" });
+      expect(harness.latest().activityItems.every(({ connectionKeyId }) =>
+        connectionKeyId === "ts6:2")).toBe(true);
+    }
+  });
+});
+
+describe("集合语音首帧探针", () => {
+  it.each(["single", "first", "second"] as const)("提交 %s 可见发言席位时采样", async (mode) => {
+    const a = group(key("1"), [member("shared")]);
+    const b = group(key("2"), [member("shared")]);
+    const layout = makeLayout();
+    if (mode === "single") layout.multiServer.enabled = false;
+    const harness = await createHarness(mode === "single" ? [a] : [a, b], layout);
+    vi.useFakeTimers();
+    vi.setSystemTime(2000);
+    vi.stubGlobal("document", { visibilityState: "visible" });
+    vi.stubGlobal("requestAnimationFrame", (callback: () => void) => setTimeout(callback, 16));
+    vi.mocked(invoke).mockClear();
+    try {
+      const target = mode === "second" ? b : a;
+      harness.emitDelta(target, "1", {
+        kind: "talk_changed", memberId: "shared",
+        patch: { talkStatus: "talking", talkStartedAtMs: 1000 },
+        perfFrame: { seq: 42, receivedUs: 2_000_000 },
+      });
+      if (mode === "second") {
+        expect(harness.latest().groups[0].slots[0].visualTalkStatus).toBe("silent");
+        expect(harness.latest().groups[1].slots[0].visualTalkStatus).toBe("talking");
+      }
+      expect(invoke).not.toHaveBeenCalled();
+      recordCommittedTalk(harness.latest(), true, harness.latest);
+      harness.emitDelta(target, "2", { kind: "group_updated", micEvidence: "high" });
+      recordCommittedTalk(harness.latest(), true, harness.latest);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(invoke).toHaveBeenCalledExactlyOnceWith("record_perf_frame", { seq: 42, elapsedUs: 17_000 });
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
   });
 });

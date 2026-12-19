@@ -47,7 +47,18 @@ import {
 } from "./voiceOverlayLayout";
 import "./activityFeed.css";
 
-const CONTENT_SIZE_DEBOUNCE_MS = 16;
+const CONTENT_SIZE_DELAY_MS = 16;
+
+export function scheduleVoiceContentMeasurement(
+  timer: { current: ReturnType<typeof setTimeout> | null },
+  measure: () => void,
+): void {
+  if (timer.current !== null) return;
+  timer.current = setTimeout(() => {
+    timer.current = null;
+    measure();
+  }, CONTENT_SIZE_DELAY_MS);
+}
 
 function settingsFromRuntime(state: VoiceOverlayRuntimeState): VoiceOverlaySettings {
   return {
@@ -148,7 +159,15 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
   const align: OverlayAlign = alignRight ? "right" : "left";
   const scale = clampScale(voiceState?.scale ?? 1);
   const paused = voiceState ? !voiceState.actuallyVisible : true;
-  useLayoutEffect(() => recordCommittedTalk(viewState, !paused), [viewState, paused]);
+  const committedView = useRef<VoiceOverlayViewState | null>(null);
+  useLayoutEffect(() => {
+    committedView.current = paused ? null : viewState;
+    const cleanup = recordCommittedTalk(viewState, !paused, () => committedView.current);
+    return () => {
+      committedView.current = null;
+      cleanup?.();
+    };
+  }, [viewState, paused]);
 
   const multiServer = viewState?.multiServer === true;
   const multiGeneration = voiceState?.multiLayoutGeometry?.generation;
@@ -188,9 +207,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
   scaleRef.current = scale;
 
   const scheduleContentSizeSync = useCallback(() => {
-    if (sizeTimerRef.current) clearTimeout(sizeTimerRef.current);
-    sizeTimerRef.current = setTimeout(() => {
-      sizeTimerRef.current = null;
+    scheduleVoiceContentMeasurement(sizeTimerRef, () => {
       const element = contentRef.current;
       const { ready, generation: layoutGeneration } = layoutRequestRef.current;
       if (!element || !ready) return;
@@ -222,7 +239,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
         if (lastSizeRef.current === measurement) lastSizeRef.current = null;
         console.error("同步语音悬浮窗内容尺寸失败");
       });
-    }, CONTENT_SIZE_DEBOUNCE_MS);
+    });
   }, []);
 
   useEffect(() => {
@@ -255,7 +272,8 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
 
   useEffect(
     () => () => {
-      if (sizeTimerRef.current) clearTimeout(sizeTimerRef.current);
+      if (sizeTimerRef.current !== null) clearTimeout(sizeTimerRef.current);
+      sizeTimerRef.current = null;
     },
     [],
   );

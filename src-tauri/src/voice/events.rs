@@ -33,13 +33,24 @@ pub fn emit(app: &AppHandle, event: VoiceEvent<'_>) {
 }
 
 pub fn emit_collection(app: &AppHandle, event: CollectionVoiceEvent<'_>) {
+    let frame = perf::observe_collection(event);
     let overlay = EventTarget::webview_window(OVERLAY_VOICE);
     let result = match event {
         CollectionVoiceEvent::Collection { event, .. } => {
             app.emit_to(overlay, COLLECTION_EVENT, event)
         }
         CollectionVoiceEvent::Snapshot { event, .. } => app.emit_to(overlay, SNAPSHOT_EVENT, event),
-        CollectionVoiceEvent::Delta { event, .. } => app.emit_to(overlay, DELTA_EVENT, event),
+        CollectionVoiceEvent::Delta { event, .. } => match frame {
+            Some(frame) => app.emit_to(
+                overlay,
+                DELTA_EVENT,
+                perf::MeasuredCollectionDelta {
+                    delta: event,
+                    frame,
+                },
+            ),
+            None => app.emit_to(overlay, DELTA_EVENT, event),
+        },
         CollectionVoiceEvent::Activity(event) => app.emit_to(overlay, ACTIVITY_EVENT, event),
         CollectionVoiceEvent::ConnectionsChanged => app.emit_to(
             EventTarget::webview_window(MAIN),
