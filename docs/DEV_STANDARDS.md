@@ -89,6 +89,11 @@
 | **M3 TS3 接入** | 累积 M2 全部门禁 + Rust Bridge 拆包/粘包/HMAC-SHA256 鉴权/超时单测 + CMake MSVC x64 Release (`/MT`, `/W4`) 零错误编译 `ts_overlay_bridge_win64.dll` + `pack-plugin.ps1` 自动校验 `.ts3_plugin` 结构。 |
 | **M4 发布验收** | 累积 M3 全部门禁 + NSIS 打包验证 + 干净 Windows 无 VS 环境插件加载验证 + `PRD.md` 全量异常用例矩阵（`W01`~`A01`）回归。 |
 
+### 5.1 GitHub Actions
+
+- [持续集成](../.github/workflows/ci.yml)在 `main`、`dev` 的推送与拉取请求上运行。使用 `windows-latest` 和 `windows-2022` 双环境验证前端、Rust、性能脚本、TS6 脱敏夹具与 TS3 插件。插件门禁运行 `.\scripts\release\build-release.ps1 -PluginOnly`，自动选择与当前 Visual Studio 兼容的 CMake 生成器，构建 MSVC x64 Release 后执行 CTest 与插件打包校验。
+- [发布构建](../.github/workflows/release.yml)复用同一门禁，并在 `windows-latest` 运行完整发布脚本。与项目版本一致的 `v*` 标签触发 Release 草稿及三件资产上传。手动触发可从 Actions 下载打包产物。干净机安装和 TeamSpeak 客户端实机验收依照 M4 门禁另外执行。
+
 ---
 
 ## 6. Git 提交与文档同步规范
@@ -107,3 +112,4 @@
 | 2026-12-18 | 初始化工程开发规范，并合入 Codex 终审 P0/P1 修订（DPAPI 契约、累积式里程碑门禁、Command 窗口鉴权）。 |
 | 2026-12-18 | 同步 §6 Git 提交规范（中文 subject、英文半角格式）与语义化子分支 / Worktree 纪律，与 `AGENTS.md` 保持一致。 |
 | 2026-12-18 | §2 补充 M1-T3 可空增量字段的三态语义。 |
+| 2026-12-19 | §5.1 记录 GitHub Actions 双环境门禁、仅插件构建及发布草稿流程。 |

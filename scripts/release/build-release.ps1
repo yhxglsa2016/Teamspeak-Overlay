@@ -1,6 +1,9 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Release')]
 param(
-    [switch]$StagePlugin
+    [Parameter(Mandatory, ParameterSetName = 'Stage')]
+    [switch]$StagePlugin,
+    [Parameter(Mandatory, ParameterSetName = 'Plugin')]
+    [switch]$PluginOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -161,18 +164,21 @@ try {
     }
 
     $cmakeTools = Find-CMakeTools
-    $sevenZip = Find-SevenZip
     $releaseDir = Join-Path $cargo.target_directory 'release'
     $nsisDir = Join-Path $releaseDir 'bundle/nsis'
     $checksumsPath = Join-Path $nsisDir 'SHA256SUMS.txt'
 
+    if (-not $PluginOnly) {
+        $sevenZip = Find-SevenZip
+    }
     Invoke-Checked $cmakeTools.CMake @('-S', 'ts3-plugin', '-B', 'ts3-plugin/build', '-G', $cmakeTools.Generator, '-A', 'x64')
     Invoke-Checked $cmakeTools.CMake @('--build', 'ts3-plugin/build', '--config', 'Release')
     Invoke-Checked $cmakeTools.CTest @('--test-dir', 'ts3-plugin/build', '-C', 'Release', '--output-on-failure', '--no-tests=error')
-    if (Test-Path -LiteralPath $checksumsPath -PathType Leaf) {
+    if (-not $PluginOnly -and (Test-Path -LiteralPath $checksumsPath -PathType Leaf)) {
         Remove-Item -LiteralPath $checksumsPath
     }
     & './ts3-plugin/scripts/pack-plugin.ps1'
+    if ($PluginOnly) { return }
     Copy-PluginResource
     Invoke-Checked pnpm @('exec', 'tauri', 'build', '--bundles', 'nsis')
 

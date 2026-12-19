@@ -1,0 +1,104 @@
+name: Windows 发布构建
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    name: 运行完整门禁
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: 构建并校验 Windows 发布包
+    needs: checks
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: 核对发布标签版本
+        if: github.event_name == 'push'
+        run: |
+          $package = Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json
+          if ($env:GITHUB_REF_NAME -cne "v$($package.version)") {
+              throw '发布标签必须与 package.json 中的版本一致。'
+          }
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - name: 安装 Node.js 并缓存 pnpm 依赖
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '26'
+          cache: pnpm
+      - name: 安装 Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal &&
+          rustup default stable
+      - name: 缓存 Rust 依赖
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          key: ${{ runner.os }}-release
+      - name: 构建 NSIS 安装程序、独立插件及 SHA-256 清单
+        run: pnpm install --frozen-lockfile && .\scripts\release\build-release.ps1
+      - name: 收集三件发布资产
+        run: |
+          $stage = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'overlay-release')
+          $app = Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json
+          $nsis = 'src-tauri/target/release/bundle/nsis'
+          Copy-Item -LiteralPath @(
+              "$nsis/$($app.productName)_$($app.version)_x64-setup.exe"
+              "$nsis/SHA256SUMS.txt"
+              'ts3-plugin/ts_overlay_bridge.ts3_plugin'
+          ) -Destination $stage.FullName
+      - name: 保存发布资产
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-x64-release
+          path: ${{ runner.temp }}/overlay-release/
+          if-no-files-found: error
+          compression-level: 0
+
+  draft:
+    name: 创建 GitHub Release 草稿
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 下载已校验的发布资产
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-x64-release
+          path: ${{ runner.temp }}/overlay-release/
+      - name: 上传安装程序、独立插件及 SHA-256 清单
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        working-directory: ${{ runner.temp }}/overlay-release
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $installer = "TeamSpeak Overlay_${version}_x64-setup.exe"
+          $notes = @'
+          ## Windows x64 安装与校验
+
+          下载 NSIS 安装程序和 `SHA256SUMS.txt`。使用 TeamSpeak 3.6.x 时可单独下载 `ts_overlay_bridge.ts3_plugin`，安装程序也已附带同一份插件包。
+
+          在下载目录中对每个文件运行 `Get-FileHash -Algorithm SHA256 -LiteralPath '.\实际下载的文件名'`。将输出的 SHA-256 与清单中对应文件行的第一列比较，一致后再安装。清单中的路径是构建时相对于仓库根目录的路径。
+          '@
+          $notesPath = Join-Path $env:RUNNER_TEMP 'overlay-release-notes.md'
+          Set-Content -LiteralPath $notesPath -Value $notes -Encoding utf8
+          gh release create $env:GITHUB_REF_NAME $installer ts_overlay_bridge.ts3_plugin SHA256SUMS.txt `
+              --verify-tag --draft --title "TeamSpeak Overlay $env:GITHUB_REF_NAME" --notes-file $notesPath
