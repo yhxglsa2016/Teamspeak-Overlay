@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import type { OverlayAlign } from "../../../../types/config";
-import type { ActivityFeedDirection, ActivityFeedItem } from "../activityFeed";
+import {
+  formatActivityFeedItemText,
+  type ActivityFeedDirection,
+  type ActivityFeedItem,
+} from "../activityFeed";
 import {
   ACTIVITY_EXIT_DURATION_MS,
   buildActivityFeedRenderItems,
   computeActivityFeedLeaving,
   removeActivityFeedLeaving,
 } from "../activityFeedView";
-import { sanitizeDisplayText } from "./textSanitizer";
 
 export interface ActivityFeedProps {
   items: readonly ActivityFeedItem[];
@@ -141,22 +144,26 @@ export function ActivityFeed({
       aria-live="polite"
     >
       {rendered.map(({ item, leaving }) => {
-        const sign = item.kind === "join" ? "+" : "-";
-        const action = item.kind === "join" ? "进入频道" : "离开频道";
-        const nickname = sanitizeDisplayText(item.nickname);
-        const text = `${nickname} ${action}`;
+        const { prefix, sign, body, fullText, aggregated } =
+          formatActivityFeedItemText(item);
         return (
           <div
             key={item.eventId}
             className="voice-activity-item"
             data-kind={item.kind}
             data-leaving={leaving ? "true" : undefined}
-            title={`${sign} ${text}`}
+            data-aggregated={aggregated ? "true" : undefined}
+            title={fullText}
           >
+            {prefix && (
+              <span aria-hidden="true" className="voice-activity-prefix">
+                {prefix}
+              </span>
+            )}
             <span aria-hidden="true" className="voice-activity-sign">
               {sign}
             </span>
-            <span className="voice-activity-text">{text}</span>
+            <span className="voice-activity-text">{body}</span>
           </div>
         );
       })}

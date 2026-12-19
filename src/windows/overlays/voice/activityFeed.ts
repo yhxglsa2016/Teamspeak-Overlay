@@ -26,6 +26,12 @@ export interface ActivityFeedItem {
   nickname: string;
   arrivedAtMs: number;
   expiresAtMs: number;
+  /** v1.1 多服归属连接键（如 "ts6:1"） */
+  connectionKeyId?: string;
+  /** v1.1 多服来源服务器前缀（如 "TS6·主服"） */
+  serverLabel?: string | null;
+  /** v1.1 同窗口聚合计数（1 表示单条昵称文案） */
+  aggregatedCount?: number;
 }
 
 export interface ActivityFeedState {
@@ -242,6 +248,36 @@ export function applyActivityEvent(
   const seenEventIds = [...pruned.seenEventIds, event.eventId].slice(-MAX_SEEN_EVENT_IDS);
 
   return { ...pruned, enabled: true, items, seenEventIds };
+}
+
+export interface ActivityFeedItemTextModel {
+  prefix: string | null;
+  sign: "+" | "-";
+  body: string;
+  fullText: string;
+  aggregated: boolean;
+}
+
+/** 统一计算单条动态的纯文本展示模型（单服沿用“进入频道/离开频道”，多服带来源前缀） */
+export function formatActivityFeedItemText(
+  item: ActivityFeedItem,
+): ActivityFeedItemTextModel {
+  const sign: "+" | "-" = item.kind === "join" ? "+" : "-";
+  const isMultiServer = item.serverLabel !== undefined && item.serverLabel !== null;
+  const action =
+    item.kind === "join"
+      ? isMultiServer
+        ? "进入"
+        : "进入频道"
+      : isMultiServer
+        ? "离开"
+        : "离开频道";
+  const nickname = sanitizeDisplayText(item.nickname);
+  const count = Math.max(1, Math.trunc(item.aggregatedCount ?? 1));
+  const body = count > 1 ? `${count} 人${action}` : `${nickname} ${action}`;
+  const prefix = isMultiServer && item.serverLabel ? `[${item.serverLabel}]` : null;
+  const fullText = `${prefix ? `${prefix} ` : ""}${sign} ${body}`;
+  return { prefix, sign, body, fullText, aggregated: count > 1 };
 }
 
 export interface ActivityFeedDirectionInput {

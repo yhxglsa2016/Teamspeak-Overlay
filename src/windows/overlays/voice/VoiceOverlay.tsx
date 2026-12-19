@@ -13,8 +13,10 @@ import {
   type ActivityFeedDirection,
 } from "./activityFeed";
 import { ActivityFeed } from "./components/ActivityFeed";
+import { ExtraServersSummary } from "./components/ExtraServersSummary";
 import { OverflowBadge } from "./components/OverflowBadge";
 import { VoiceCapsule } from "./components/VoiceCapsule";
+import { VoiceGroupHeader } from "./components/VoiceGroupHeader";
 import { tauriVoiceCollectionTransport } from "./voiceTransport";
 import { recordCommittedTalk } from "./voicePerf";
 import {
@@ -139,8 +141,10 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
   const paused = voiceState ? !voiceState.actuallyVisible : true;
   useLayoutEffect(() => recordCommittedTalk(viewState, !paused), [viewState, paused]);
 
+  const multiServer = viewState?.multiServer === true;
+  const groups = multiServer ? (viewState?.groups ?? []) : [];
   const slots = viewState?.slots ?? [];
-  const hasLiveMembers = slots.length > 0;
+  const hasLiveMembers = multiServer ? groups.length > 0 : slots.length > 0;
   const reservePlaceholders = shouldShowEditPlaceholders(false, hasValidData || hasLiveMembers);
   const showMembers = hasLiveMembers;
   const hiddenCount = viewState?.hiddenCount ?? 0;
@@ -154,11 +158,16 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
   const feedDirection: ActivityFeedDirection =
     viewState?.activityDirection ?? fallbackDirection;
   const activityFeedEnabled = voiceState?.activityFeedEnabled ?? true;
-  const hasAboveActivitySlot = activityFeedEnabled && feedDirection === "above";
+  const showActivityFeed =
+    activityFeedEnabled && (viewState?.showActivityFeed ?? true);
+  const hasAboveActivitySlot = showActivityFeed && feedDirection === "above";
   const topOffsetLogical = computeVoiceTopOffsetLogical({
-    activityFeedEnabled,
+    activityFeedEnabled: showActivityFeed,
     feedDirection,
   });
+  const feedSessionId = multiServer
+    ? (viewState?.feedSessionId ?? null)
+    : (viewState?.sessionId ?? null);
   topOffsetRef.current = topOffsetLogical;
   scaleRef.current = scale;
 
@@ -200,12 +209,13 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
     reservePlaceholders,
     activityItems.length,
     feedDirection,
-    activityFeedEnabled,
+    showActivityFeed,
     topOffsetLogical,
     scale,
     belowFeedRenderedCount,
     slots.length,
     hiddenCount,
+    multiServer,
     viewState,
     scheduleContentSizeSync,
   ]);
@@ -281,8 +291,8 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
               direction="above"
               align={align}
               paused={paused}
-              enabled={activityFeedEnabled}
-              sessionId={viewState?.sessionId ?? null}
+              enabled={showActivityFeed}
+              sessionId={feedSessionId}
             />
           </div>
         )}
@@ -346,7 +356,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
             </ul>
           )}
 
-          {showMembers && (
+          {showMembers && !multiServer && (
             <ul
               className={memberListClassName}
               style={memberListStyle}
@@ -365,7 +375,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
             </ul>
           )}
 
-          {showMembers && hiddenCount > 0 && (
+          {showMembers && !multiServer && hiddenCount > 0 && (
             <OverflowBadge
               hiddenCount={hiddenCount}
               hiddenTalkingCount={hiddenTalkingCount}
@@ -375,14 +385,121 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
             />
           )}
 
-          {activityFeedEnabled && feedDirection === "below" && (
+          {showMembers && multiServer && (
+            <div
+              data-testid="voice-multi-server-groups"
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                alignItems: alignRight ? "flex-end" : "flex-start",
+                width: "max-content",
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  alignItems: alignRight ? "flex-end" : "flex-start",
+                  width: "max-content",
+                }}
+              >
+                {groups.map((group) => (
+                  <section
+                    key={group.keyId}
+                    data-testid="voice-group"
+                    data-group-key={group.keyId}
+                    data-reconnecting={group.reconnecting ? "true" : undefined}
+                    data-capacity={group.capacity}
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      alignItems: alignRight ? "flex-end" : "flex-start",
+                      width: "max-content",
+                    }}
+                  >
+                    <VoiceGroupHeader
+                      label={group.label}
+                      micEvidence={group.micEvidence}
+                      reconnecting={group.reconnecting}
+                      align={align}
+                      accentColor={accent}
+                    />
+                    <div aria-hidden="true" style={{ height: 2, flexShrink: 0 }} />
+                    {group.reconnecting ? (
+                      <div
+                        data-testid="voice-group-reconnecting"
+                        style={{
+                          boxSizing: "border-box",
+                          height: group.reservedRowsHeightPx,
+                          minWidth: 104,
+                          width: "fit-content",
+                          padding: "0 10px",
+                          borderRadius: 10,
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          fontSize: 11,
+                          lineHeight: 1,
+                          color: "rgba(255, 255, 255, 0.68)",
+                          background: "rgba(10, 12, 16, 0.48)",
+                          border: "1px solid rgba(255, 255, 255, 0.06)",
+                        }}
+                      >
+                        重连中
+                      </div>
+                    ) : (
+                      <>
+                        {group.slots.length > 0 && (
+                          <ul
+                            className={memberListClassName}
+                            style={memberListStyle}
+                            aria-label={`${group.label} 频道成员`}
+                          >
+                            {group.slots.map((seat) => (
+                              <VoiceCapsule
+                                key={seat.member.id}
+                                member={seat.member}
+                                talkStatus={seat.visualTalkStatus}
+                                align={align}
+                                accentColor={accent}
+                                bgOpacity={bgOpacity}
+                              />
+                            ))}
+                          </ul>
+                        )}
+                        {group.slots.length > 0 && group.hiddenCount > 0 && (
+                          <OverflowBadge
+                            hiddenCount={group.hiddenCount}
+                            hiddenTalkingCount={group.hiddenTalkingCount}
+                            align={align}
+                            accentColor={accent}
+                            bgOpacity={bgOpacity}
+                          />
+                        )}
+                      </>
+                    )}
+                  </section>
+                ))}
+              </div>
+              {(viewState?.overflowServerCount ?? 0) > 0 && (
+                <ExtraServersSummary
+                  count={viewState?.overflowServerCount ?? 0}
+                  align={align}
+                  bgOpacity={bgOpacity}
+                />
+              )}
+            </div>
+          )}
+
+          {showActivityFeed && feedDirection === "below" && (
             <ActivityFeed
               items={activityItems}
               direction="below"
               align={align}
               paused={paused}
-              enabled={activityFeedEnabled}
-              sessionId={viewState?.sessionId ?? null}
+              enabled={showActivityFeed}
+              sessionId={feedSessionId}
               onRenderedCountChange={handleBelowFeedRendered}
             />
           )}

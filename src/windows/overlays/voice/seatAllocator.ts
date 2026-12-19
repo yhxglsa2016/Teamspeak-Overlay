@@ -19,6 +19,8 @@ export interface SeatAllocatorPreviousState {
 export interface SeatAllocatorInput {
   members: readonly ChannelMember[];
   maxVisibleUsers: number;
+  /** 多服有效容量允许低至 1；省略时沿用单服 3～20 钳位。 */
+  minimumCapacity?: number;
   /** 外部传入的当前时间戳，模块内部不读取系统时钟 */
   nowMs: number;
   previousState?: SeatAllocatorPreviousState;
@@ -42,15 +44,27 @@ export interface SeatAllocationResult {
   nextState: SeatAllocatorPreviousState;
 }
 
-/** 将 maxVisibleUsers 安全钳位为 3 ~ 20 的整数 */
+/** 将可见容量钳位到指定下界（多服最低 1）与 20 之间 */
+export function clampVisibleCapacity(value: number, minimum: number): number {
+  const min = Number.isFinite(minimum)
+    ? Math.min(20, Math.max(1, Math.trunc(minimum)))
+    : 3;
+  if (!Number.isFinite(value)) return Math.min(20, Math.max(min, DEFAULT_MAX_VISIBLE_USERS));
+  return Math.min(20, Math.max(min, Math.trunc(value)));
+}
+
+/** 将 maxVisibleUsers 安全钳位为 3 ~ 20 的整数（单服基线不变） */
 export function clampMaxVisibleUsers(value: number): number {
   if (!Number.isFinite(value)) return DEFAULT_MAX_VISIBLE_USERS;
-  return Math.min(20, Math.max(3, Math.trunc(value)));
+  return clampVisibleCapacity(value, 3);
 }
 
 export function allocateSeats(input: SeatAllocatorInput): SeatAllocationResult {
   const { members, nowMs, previousState } = input;
-  const maxVisible = clampMaxVisibleUsers(input.maxVisibleUsers);
+  const maxVisible =
+    input.minimumCapacity === undefined
+      ? clampMaxVisibleUsers(input.maxVisibleUsers)
+      : clampVisibleCapacity(input.maxVisibleUsers, input.minimumCapacity);
   const wasVisibleIds = new Set(previousState?.previousSlotIds ?? []);
   const previousVisual = previousState?.previousVisualTalkStatuses;
 

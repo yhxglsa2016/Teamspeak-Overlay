@@ -1,7 +1,10 @@
 import type { OverlayAlign } from "../../../types/config";
 import type {
+  ConnectionKey,
   DataSourceKind,
+  MicEvidence,
   SyncState,
+  VoiceCollectionSnapshot,
   VoiceSnapshot,
 } from "../../../types/voice";
 import {
@@ -39,6 +42,21 @@ import {
   type VoiceCollectionState,
   type VoiceCollectionTransport,
 } from "./voiceCollectionSync";
+import {
+  computeGroupRowsHeightPx,
+  computeMultiServerLayout,
+  type MultiServerLayoutResult,
+} from "./multiServerLayout";
+import {
+  applyMultiServerActivityEvent,
+  clearConnectionActivity,
+  getNextMultiActivityExpiryAtMs,
+  initialMultiServerActivityState,
+  pruneMultiActivityItems,
+  syncMultiActivityEnabled,
+  type MultiServerActivityState,
+} from "./multiServerActivity";
+import { ServerLabelRegistry } from "./serverLabels";
 
 export const MEMBER_ROW_HEIGHT_PX = 26;
 export const MEMBER_ROW_GAP_PX = 2;
@@ -76,6 +94,27 @@ export const DEFAULT_VOICE_OVERLAY_SETTINGS: VoiceOverlaySettings = {
   scale: 1,
 };
 
+export interface VoiceGroupViewState {
+  key: ConnectionKey;
+  keyId: string;
+  source: ConnectionKey["source"];
+  serverName: string | null;
+  /** 标头纯文本，如 "TS6·主服" */
+  label: string;
+  /** 动态条前缀，如 "[TS6·主服]" */
+  activityPrefix: string;
+  micEvidence: MicEvidence;
+  reconnecting: boolean;
+  capacity: number;
+  slots: readonly AllocatedSeat[];
+  hiddenCount: number;
+  hiddenTalkingCount: number;
+  /** 占位或固定槽位预留高度（按有效容量计算） */
+  reservedRowsHeightPx: number;
+  sessionId: string | null;
+  syncState: SyncState | null;
+}
+
 export interface VoiceOverlayViewState {
   nowMs: number;
   /** 悬浮窗不可见时为 true：停止动画与到期刷新 */
@@ -96,6 +135,18 @@ export interface VoiceOverlayViewState {
   nextActivityExpiryAtMs: number | null;
   /** 单次到期计时器实际计划的时刻（取席位与动态条最早值） */
   nextTimerAtMs: number | null;
+  /** v1.1 多服同屏是否启用 */
+  multiServer: boolean;
+  /** 多服分组视图（单服模式为空数组，沿用既有渲染路径） */
+  groups: readonly VoiceGroupViewState[];
+  /** 额外服务器摘要角标数量（0 表示不显示） */
+  overflowServerCount: number;
+  /** 极端降级时隐藏动态条 */
+  showActivityFeed: boolean;
+  /** 极端降级态（仅保留最高优先级组标头与 1 行） */
+  extreme: boolean;
+  /** 动态条退场状态重置标识（多服按连接清理时静默清退场） */
+  feedSessionId: string | null;
 }
 
 export type TimerHandle = unknown;
@@ -174,6 +225,31 @@ export class VoiceOverlayController {
   private activityFeed: ActivityFeedState = initialActivityFeedState;
   private previousSeatState: SeatAllocatorPreviousState | undefined;
   private seatSessionKey: string | null = null;
+
+  private collectionState: VoiceCollectionState | null = null;
+  private wasMulti = false;
+  private multiEpoch: string | null = null;
+  private readonly labelRegistry = new ServerLabelRegistry();
+  private readonly groupSeats = new Map<
+    string,
+    { sessionKey: string | null; previousState?: SeatAllocatorPreviousState }
+  >();
+  private readonly groupCursors = new Map<
+    string,
+    { sessionId: string; revision: string; syncState: SyncState; reconnecting: boolean }
+  >();
+  private knownGroupIds = new Set<string>();
+  private multiFeed: MultiServerActivityState = initialMultiServerActivityState;
+  private feedResetCounter = 0;
+  private frozenMulti: {
+    viewEpoch: string;
+    keysSignature: string;
+    configSignature: string;
+    geometrySignature: string;
+    prioritySignature: string;
+    result: MultiServerLayoutResult;
+  } | null = null;
+  private lastMultiResult: MultiServerLayoutResult | null = null;
 
   private timerHandle: TimerHandle = null;
   private hasTimer = false;
@@ -258,7 +334,11 @@ export class VoiceOverlayController {
       const wasVisible = previous.actuallyVisible;
       this.paused = true;
       this.clearTimer();
-      this.syncActivityFeedOnly(nowMs);
+      if (this.isMultiActive()) {
+        this.syncMultiFeedOnly(nowMs);
+      } else {
+        this.syncActivityFeedOnly(nowMs);
+      }
       if (wasVisible) {
         const pausedView: VoiceOverlayViewState = this.viewState
           ? { ...this.viewState, paused: true, nowMs }
@@ -271,7 +351,9 @@ export class VoiceOverlayController {
 
     const wasPaused = this.paused;
     this.paused = false;
-    if (this.voiceState.snapshot) {
+    if (this.isMultiActive()) {
+      this.recomputeAndPublish();
+    } else if (this.voiceState.snapshot) {
       this.recomputeAndPublish();
     } else if (wasPaused && this.options.collectionTransport) {
       this.recomputeAndPublish();
@@ -290,9 +372,56 @@ export class VoiceOverlayController {
     return this.viewState;
   }
 
+  private isMultiActive(): boolean {
+    return (
+      this.collectionState?.collection?.layout.multiServer.enabled === true &&
+      this.collectionState.collection !== null
+    );
+  }
+
+  private resetMultiRuntime(): void {
+    this.groupSeats.clear();
+    this.groupCursors.clear();
+    this.knownGroupIds = new Set();
+    this.multiFeed = initialMultiServerActivityState;
+    this.frozenMulti = null;
+    this.lastMultiResult = null;
+    this.feedResetCounter = 0;
+  }
+
   private handleCollectionState(state: VoiceCollectionState): void {
     if (this.disposed) return;
+    this.collectionState = state;
     const collection = state.collection;
+    if (collection?.layout.multiServer.enabled) {
+      if (this.multiEpoch !== collection.viewEpoch) {
+        this.multiEpoch = collection.viewEpoch;
+        this.resetMultiRuntime();
+        this.seatSessionKey = null;
+        this.previousSeatState = undefined;
+        this.activityFeed = initialActivityFeedState;
+      }
+      this.wasMulti = true;
+      this.labelRegistry.ingest(
+        collection.groups.map((entry) => ({
+          key: entry.key,
+          serverName: entry.snapshot.serverName,
+        })),
+      );
+      if (this.paused) {
+        this.syncMultiFeedOnly(this.nowFn());
+      } else {
+        this.recomputeAndPublish();
+      }
+      if (this.options.collectionTransport) this.options.onCollectionState?.(state);
+      return;
+    }
+
+    if (this.wasMulti) {
+      this.wasMulti = false;
+      this.multiEpoch = null;
+      this.resetMultiRuntime();
+    }
     const group = collection?.groups[0];
     const key = group ? connectionKeyId(group.key) : null;
     const identity = key ? `${collection?.viewEpoch}:${key}` : null;
@@ -351,6 +480,10 @@ export class VoiceOverlayController {
 
   private recomputeAndPublish(): void {
     if (this.disposed) return;
+    if (this.isMultiActive()) {
+      this.recomputeMultiAndPublish();
+      return;
+    }
     const nowMs = this.nowFn();
     const snapshot = this.voiceState.snapshot;
     const ready = snapshot?.syncState === "ready";
@@ -408,6 +541,340 @@ export class VoiceOverlayController {
       nextRecomputeAtMs,
       nextActivityExpiryAtMs,
       nextTimerAtMs,
+      multiServer: false,
+      groups: [],
+      overflowServerCount: 0,
+      showActivityFeed: true,
+      extreme: false,
+      feedSessionId: ready && snapshot ? snapshot.sessionId : null,
+    };
+    this.viewState = view;
+    this.scheduleTimer(nowMs, nextTimerAtMs);
+    this.onState(view);
+  }
+
+  private resolveMultiLayout(
+    collection: VoiceCollectionSnapshot,
+  ): MultiServerLayoutResult {
+    const config = collection.layout.multiServer;
+    const effectiveFeedEnabled =
+      collection.layout.activityFeedEnabled && this.settings.activityFeedEnabled;
+    const keysSignature = collection.groups
+      .map((entry) => connectionKeyId(entry.key))
+      .join("|");
+    const configSignature = [
+      config.enabled,
+      config.maxVisibleServers,
+      config.maxVisibleUsersPerGroup,
+      config.maxVisibleUsersTotal,
+      collection.layout.overflowServerCount,
+      effectiveFeedEnabled,
+    ].join("|");
+    const geometrySignature = [
+      this.settings.logicalY,
+      this.settings.workAreaLogicalHeight,
+      this.settings.scale,
+    ].join("|");
+    const prioritySignature = collection.layout.heightPriorityKeys
+      .map(connectionKeyId)
+      .join("|");
+    const statusChanged = collection.groups.some((entry) => {
+      const previous = this.groupCursors.get(connectionKeyId(entry.key));
+      return previous !== undefined && previous.reconnecting !== entry.reconnecting;
+    });
+
+    const frozen = this.frozenMulti;
+    if (
+      frozen &&
+      frozen.viewEpoch === collection.viewEpoch &&
+      frozen.keysSignature === keysSignature &&
+      frozen.configSignature === configSignature &&
+      frozen.geometrySignature === geometrySignature &&
+      (statusChanged || frozen.prioritySignature === prioritySignature)
+    ) {
+      const statusByKey = new Map(
+        collection.groups.map((entry) => [connectionKeyId(entry.key), entry.reconnecting]),
+      );
+      const result: MultiServerLayoutResult = {
+        ...frozen.result,
+        groups: frozen.result.groups.map((entry) => ({
+          ...entry,
+          reconnecting: statusByKey.get(entry.keyId) ?? entry.reconnecting,
+        })),
+      };
+      this.frozenMulti = { ...frozen, prioritySignature, result };
+      this.lastMultiResult = result;
+      return result;
+    }
+
+    const frozenCapacities = new Map<string, number>();
+    if (this.lastMultiResult) {
+      for (const entry of this.lastMultiResult.groups) {
+        frozenCapacities.set(entry.keyId, entry.capacity);
+      }
+    }
+    const result = computeMultiServerLayout({
+      groups: collection.groups.map((entry) => ({
+        key: entry.key,
+        reconnecting: entry.reconnecting,
+      })),
+      layout: {
+        ...collection.layout,
+        activityFeedEnabled: effectiveFeedEnabled,
+      },
+      geometry: {
+        logicalY: this.settings.logicalY,
+        workAreaLogicalHeight: this.settings.workAreaLogicalHeight,
+        scale: this.settings.scale,
+      },
+      frozenCapacities,
+    });
+    this.frozenMulti = {
+      viewEpoch: collection.viewEpoch,
+      keysSignature,
+      configSignature,
+      geometrySignature,
+      prioritySignature,
+      result,
+    };
+    this.lastMultiResult = result;
+    return result;
+  }
+
+  private syncMultiActivity(
+    collection: VoiceCollectionSnapshot,
+    result: MultiServerLayoutResult,
+    state: VoiceCollectionState,
+    nowMs: number,
+  ): void {
+    const groupsById = new Map(
+      collection.groups.map((entry) => [connectionKeyId(entry.key), entry]),
+    );
+    const recovering = new Set(state.recoveringKeys.map(connectionKeyId));
+    const currentIds = new Set(groupsById.keys());
+    const displayedIds = new Set(result.groups.map((entry) => entry.keyId));
+    let feed = this.multiFeed;
+    let clearedAny = false;
+
+    for (const previousId of this.knownGroupIds) {
+      if (currentIds.has(previousId)) continue;
+      const next = clearConnectionActivity(feed, previousId);
+      if (next !== feed) {
+        feed = next;
+        clearedAny = true;
+      }
+    }
+
+    for (const [id, group] of groupsById) {
+      const previous = this.groupCursors.get(id);
+      const cursor = {
+        sessionId: group.snapshot.sessionId,
+        revision: group.snapshot.revision,
+        syncState: group.snapshot.syncState,
+        reconnecting: group.reconnecting,
+      };
+      const unready =
+        group.reconnecting ||
+        group.snapshot.syncState !== "ready" ||
+        recovering.has(id) ||
+        !displayedIds.has(id);
+      const sessionChanged =
+        previous !== undefined &&
+        (previous.sessionId !== cursor.sessionId ||
+          previous.revision !== cursor.revision);
+      if (unready || sessionChanged) {
+        const next = clearConnectionActivity(feed, id);
+        if (next !== feed) {
+          feed = next;
+          clearedAny = true;
+        }
+      }
+      this.groupCursors.set(id, cursor);
+    }
+    for (const id of [...this.groupCursors.keys()]) {
+      if (!currentIds.has(id)) this.groupCursors.delete(id);
+    }
+    this.knownGroupIds = currentIds;
+
+    const feedEnabled =
+      collection.layout.activityFeedEnabled &&
+      this.settings.activityFeedEnabled &&
+      result.showActivityFeed;
+    const previousEnabled = feed.enabled;
+    feed = syncMultiActivityEnabled(feed, feedEnabled);
+    if (previousEnabled && !feedEnabled) clearedAny = true;
+    feed = pruneMultiActivityItems(feed, nowMs);
+
+    for (const [keyId, events] of state.activities) {
+      const group = groupsById.get(keyId);
+      if (!group) continue;
+      const resolved = this.labelRegistry.resolve(
+        group.key,
+        group.snapshot.serverName,
+      );
+      const visible =
+        feedEnabled &&
+        displayedIds.has(keyId) &&
+        !group.reconnecting &&
+        group.snapshot.syncState === "ready" &&
+        !recovering.has(keyId);
+      for (const event of events) {
+        feed = applyMultiServerActivityEvent(
+          feed,
+          {
+            eventId: event.eventId,
+            sessionId: event.sessionId,
+            source: event.source,
+            kind: event.kind,
+            memberId: event.memberId,
+            nickname: event.nickname,
+            timestampMs: event.timestampMs,
+            connectionKeyId: keyId,
+            serverLabel: resolved.headerLabel,
+          },
+          {
+            nowMs,
+            durationSec: this.settings.activityFeedDurationSec,
+            enabled: feedEnabled,
+            visible,
+          },
+        );
+      }
+    }
+    this.multiFeed = feed;
+    if (clearedAny) this.feedResetCounter += 1;
+  }
+
+  private syncMultiFeedOnly(nowMs: number): void {
+    const state = this.collectionState;
+    const collection = state?.collection;
+    if (!state || !collection) return;
+    const result = this.resolveMultiLayout(collection);
+    this.syncMultiActivity(collection, result, state, nowMs);
+  }
+
+  private recomputeMultiAndPublish(): void {
+    const state = this.collectionState;
+    const collection = state?.collection;
+    if (!state || !collection) return;
+    const nowMs = this.nowFn();
+    const result = this.resolveMultiLayout(collection);
+    this.syncMultiActivity(collection, result, state, nowMs);
+
+    const groupsById = new Map(
+      collection.groups.map((entry) => [connectionKeyId(entry.key), entry]),
+    );
+    const currentIds = new Set(groupsById.keys());
+    for (const id of [...this.groupSeats.keys()]) {
+      if (!currentIds.has(id)) this.groupSeats.delete(id);
+    }
+
+    const groupViews: VoiceGroupViewState[] = [];
+    let nextRecomputeAtMs: number | null = null;
+    let firstAliveView: VoiceGroupViewState | null = null;
+
+    for (const layoutGroup of result.groups) {
+      const group = groupsById.get(layoutGroup.keyId);
+      if (!group) continue;
+      const resolved = this.labelRegistry.resolve(
+        group.key,
+        group.snapshot.serverName,
+      );
+      let slots: readonly AllocatedSeat[] = [];
+      let hiddenCount = 0;
+      let hiddenTalkingCount = 0;
+
+      if (group.reconnecting) {
+        this.groupSeats.delete(layoutGroup.keyId);
+      } else if (group.snapshot.syncState === "ready") {
+        const sessionKey = `${layoutGroup.keyId}:${group.snapshot.sessionId}`;
+        let runtime = this.groupSeats.get(layoutGroup.keyId);
+        if (!runtime || runtime.sessionKey !== sessionKey) {
+          runtime = { sessionKey, previousState: undefined };
+          this.groupSeats.set(layoutGroup.keyId, runtime);
+        }
+        const seatResult = allocateSeats({
+          members: group.snapshot.members,
+          maxVisibleUsers: layoutGroup.capacity,
+          minimumCapacity: 1,
+          nowMs,
+          previousState: runtime.previousState,
+        });
+        runtime.previousState = seatResult.nextState;
+        slots = seatResult.slots;
+        hiddenCount = seatResult.hiddenCount;
+        hiddenTalkingCount = seatResult.hiddenTalkingCount;
+        nextRecomputeAtMs = minNullable(
+          nextRecomputeAtMs,
+          seatResult.nextRecomputeAtMs,
+        );
+      } else {
+        this.groupSeats.delete(layoutGroup.keyId);
+      }
+
+      const view: VoiceGroupViewState = {
+        key: group.key,
+        keyId: layoutGroup.keyId,
+        source: group.key.source,
+        serverName: group.snapshot.serverName,
+        label: resolved.headerLabel,
+        activityPrefix: resolved.activityPrefix,
+        micEvidence: group.reconnecting ? "none" : group.micEvidence,
+        reconnecting: group.reconnecting,
+        capacity: layoutGroup.capacity,
+        slots,
+        hiddenCount,
+        hiddenTalkingCount,
+        reservedRowsHeightPx: computeGroupRowsHeightPx(layoutGroup.capacity),
+        sessionId: group.snapshot.sessionId,
+        syncState: group.snapshot.syncState,
+      };
+      groupViews.push(view);
+      if (
+        !firstAliveView &&
+        !group.reconnecting &&
+        group.snapshot.syncState === "ready"
+      ) {
+        firstAliveView = view;
+      }
+    }
+
+    const firstAliveGroup = firstAliveView
+      ? groupsById.get(firstAliveView.keyId)
+      : null;
+    const legacySnapshot: VoiceSnapshot | null = firstAliveGroup
+      ? {
+          ...firstAliveGroup.snapshot,
+          revision: Number(firstAliveGroup.snapshot.revision),
+        }
+      : null;
+    const feed = this.multiFeed;
+    const activityItems = feed.items;
+    const nextActivityExpiryAtMs = getNextMultiActivityExpiryAtMs(feed);
+    const nextTimerAtMs = minNullable(nextRecomputeAtMs, nextActivityExpiryAtMs);
+
+    const view: VoiceOverlayViewState = {
+      nowMs,
+      paused: false,
+      ready: legacySnapshot?.syncState === "ready",
+      sessionId: legacySnapshot?.sessionId ?? null,
+      source: legacySnapshot?.source ?? null,
+      syncState: legacySnapshot?.syncState ?? null,
+      snapshot: legacySnapshot,
+      slots: firstAliveView?.slots ?? [],
+      hiddenCount: firstAliveView?.hiddenCount ?? 0,
+      hiddenTalkingCount: firstAliveView?.hiddenTalkingCount ?? 0,
+      activityItems,
+      activityDirection: result.direction,
+      nextRecomputeAtMs,
+      nextActivityExpiryAtMs,
+      nextTimerAtMs,
+      multiServer: true,
+      groups: groupViews,
+      overflowServerCount: result.overflowSummaryCount,
+      showActivityFeed: result.showActivityFeed,
+      extreme: result.extreme,
+      feedSessionId: `${collection.viewEpoch}:${this.feedResetCounter}`,
     };
     this.viewState = view;
     this.scheduleTimer(nowMs, nextTimerAtMs);
@@ -480,6 +947,12 @@ export class VoiceOverlayController {
       nextRecomputeAtMs: null,
       nextActivityExpiryAtMs: null,
       nextTimerAtMs: null,
+      multiServer: false,
+      groups: [],
+      overflowServerCount: 0,
+      showActivityFeed: true,
+      extreme: false,
+      feedSessionId: null,
     };
   }
 }

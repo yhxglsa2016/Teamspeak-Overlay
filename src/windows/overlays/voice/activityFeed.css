@@ -49,6 +49,12 @@
   animation: voice-activity-out 160ms ease-in forwards;
 }
 
+.voice-activity-prefix {
+  flex-shrink: 0;
+  color: rgba(255, 255, 255, 0.58);
+  font-weight: 500;
+}
+
 .voice-activity-sign {
   flex-shrink: 0;
   font-weight: 700;
