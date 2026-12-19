@@ -16,10 +16,12 @@ use tokio::time::Instant;
 use crate::security::BridgeSecret;
 
 use super::auth::{auth_error, HandshakeStep, ServerHandshake};
+use super::protocol::v2::{BridgeFrame, ReceivedFrame, V2Message, Version};
 use super::protocol::{
     AuthErrorCode, DataFrameHeader, DeltaFrame, DeltaPayload, Message, ResyncReason, ResyncReq,
     SnapshotChunk, SnapshotFrame, SnapshotPayload, SnapshotReassembler,
 };
+use super::v2_session::V2Session;
 
 /// Bridge Server 向上层输出的无敏感凭据事件。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +36,19 @@ pub enum BridgeEvent {
     Authenticated {
         bridge_session_id: String,
         plugin_version: String,
+    },
+    AuthenticatedV2 {
+        bridge_session_id: String,
+        plugin_version: String,
+    },
+    V2Update {
+        bridge_session_id: String,
+        update: V2Update,
+    },
+    V2Delta {
+        bridge_session_id: String,
+        connection_id: u64,
+        payload: DeltaPayload,
     },
     Synchronizing {
         bridge_session_id: String,
@@ -56,9 +71,26 @@ pub enum BridgeEvent {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct V2Update {
+    pub(crate) changes: Vec<(u64, V2Change)>,
+    // None means leave the current hint alone. Some(None) clears it.
+    pub(crate) focus: Option<Option<u64>>,
+    pub(crate) syncing: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum V2Change {
+    Ready(u64, SnapshotPayload, super::protocol::v2::MicEvidence),
+    Unavailable(bool),
+    Removed,
+    Mic(super::protocol::v2::MicEvidence),
+}
+
 #[derive(Default)]
 pub(crate) struct SessionOutcome {
     pub(crate) responses: Vec<Message>,
+    pub(crate) scoped_responses: Vec<V2Message>,
     pub(crate) events: Vec<BridgeEvent>,
     pub(crate) close: bool,
 }
@@ -76,6 +108,8 @@ impl Drop for ActiveSessionGuard {
 /// 维护单个 TCP 连接的全部协议状态。
 pub struct BridgeSession {
     handshake: ServerHandshake,
+    version: Option<Version>,
+    v2: Option<V2Session>,
     active_slot: Arc<AtomicBool>,
     active_guard: Option<ActiveSessionGuard>,
     bridge_session_id: Option<String>,
@@ -96,6 +130,8 @@ impl BridgeSession {
     ) -> Self {
         Self {
             handshake: ServerHandshake::new(token),
+            version: None,
+            v2: None,
             active_slot,
             active_guard: None,
             bridge_session_id: None,
@@ -118,10 +154,16 @@ impl BridgeSession {
     }
 
     pub(crate) fn chunk_deadline(&self) -> Option<Instant> {
-        self.chunk_deadline
+        self.v2
+            .as_ref()
+            .and_then(V2Session::deadline)
+            .or(self.chunk_deadline)
     }
 
     pub(crate) fn expire_chunks(&mut self) -> SessionOutcome {
+        if let Some(v2) = &mut self.v2 {
+            return v2.tick(Instant::now());
+        }
         let mut outcome = SessionOutcome::default();
         if self
             .chunk_deadline
@@ -138,12 +180,40 @@ impl BridgeSession {
         self.chunk_deadline = None;
     }
 
-    pub(crate) fn handle_message(&mut self, message: Message) -> SessionOutcome {
-        let mut outcome = SessionOutcome::default();
-        if !self.is_authenticated() {
-            self.handle_handshake(message, &mut outcome);
-            return outcome;
+    pub(crate) fn version(&self) -> Option<Version> {
+        self.version
+    }
+
+    pub(crate) fn handle_frame(&mut self, frame: ReceivedFrame) -> SessionOutcome {
+        if let Some(v2) = &mut self.v2 {
+            return v2.receive(frame, Instant::now());
         }
+        let mut outcome = SessionOutcome::default();
+        match frame {
+            ReceivedFrame::Frame(frame) if !self.is_authenticated() => {
+                self.version = Some(frame.version());
+                self.handle_handshake(frame, &mut outcome);
+            }
+            ReceivedFrame::Frame(BridgeFrame::V1(message)) => return self.handle_v1(message),
+            _ => outcome.close = true,
+        }
+        outcome
+    }
+
+    pub(crate) fn request_full_sync(&mut self) -> SessionOutcome {
+        self.v2.as_mut().map_or_else(SessionOutcome::default, |v2| {
+            v2.request_full_sync(Instant::now())
+        })
+    }
+
+    pub(crate) fn start_initial_sync_clock(&mut self) {
+        if let Some(v2) = &mut self.v2 {
+            v2.start(Instant::now());
+        }
+    }
+
+    fn handle_v1(&mut self, message: Message) -> SessionOutcome {
+        let mut outcome = SessionOutcome::default();
 
         match message {
             Message::Ping(ping) => {
@@ -163,8 +233,8 @@ impl BridgeSession {
         outcome
     }
 
-    fn handle_handshake(&mut self, message: Message, outcome: &mut SessionOutcome) {
-        match self.handshake.process(message) {
+    fn handle_handshake(&mut self, frame: BridgeFrame, outcome: &mut SessionOutcome) {
+        match self.handshake.process_frame(frame) {
             HandshakeStep::Challenge(challenge) => {
                 if self.active_slot.load(Ordering::Acquire) {
                     tracing::warn!(code = "busy", "已有活跃的 TS3 Bridge 插件会话，拒绝新连接");
@@ -192,10 +262,19 @@ impl BridgeSession {
                     let bridge_session_id = auth_ok.bridge_session_id.clone();
                     self.bridge_session_id = Some(bridge_session_id.clone());
                     outcome.responses.push(Message::AuthOk(auth_ok));
-                    outcome.events.push(BridgeEvent::Authenticated {
-                        bridge_session_id,
-                        plugin_version,
-                    });
+                    let event = if self.version == Some(Version::V2) {
+                        self.v2 = Some(V2Session::new(bridge_session_id.clone()));
+                        BridgeEvent::AuthenticatedV2 {
+                            bridge_session_id,
+                            plugin_version,
+                        }
+                    } else {
+                        BridgeEvent::Authenticated {
+                            bridge_session_id,
+                            plugin_version,
+                        }
+                    };
+                    outcome.events.push(event);
                 } else {
                     tracing::warn!(code = "busy", "已有活跃的 TS3 Bridge 插件会话，拒绝新连接");
                     outcome.responses.push(Message::AuthErr(auth_error(

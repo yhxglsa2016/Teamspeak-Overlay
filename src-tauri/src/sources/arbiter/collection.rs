@@ -39,6 +39,10 @@ impl CollectionArbiter {
         self.current.insert(key.source, key);
     }
 
+    pub fn clear_current(&mut self, source: ConnectionSource) {
+        self.current.remove(&source);
+    }
+
     fn wake_at(&mut self, deadline: u64, now: u64) {
         if deadline > now {
             self.deadline = Some(self.deadline.map_or(deadline, |old| old.min(deadline)));

@@ -4,19 +4,28 @@ use std::{collections::HashSet, sync::Arc};
 
 use crate::{
     domain::{
-        ChannelMember, DataSourceKind, DecimalId, PatchField, SyncState, TalkStatus, Ts3Status,
-        VoiceDeltaEvent, VoiceDeltaKind, VoiceMemberPatch, VoiceSnapshot,
+        BridgeProtocolVersion, ChannelMember, DataSourceKind, DecimalId, DecimalU64, MicEvidence,
+        PatchField, SyncState, TalkStatus, Ts3Status, VoiceDeltaEvent, VoiceDeltaKind,
+        VoiceMemberPatch, VoiceSnapshot,
     },
-    sources::{arbiter::ResyncReason, coordinator::SourceCoordinator},
-    voice::StoreError,
+    sources::{
+        arbiter::{legacy_member_change, ResyncReason},
+        coordinator::SourceCoordinator,
+    },
+    voice::{ConnectionChange, ConnectionSnapshotInput, StoreError, Ts3ConnectionUpdate},
 };
 
-use super::{protocol as wire, BridgeEvent};
+use super::{
+    protocol as wire,
+    session::{V2Change, V2Update},
+    BridgeEvent,
+};
 
 pub(crate) struct Ts3Runtime {
     coordinator: Arc<SourceCoordinator>,
     status: Ts3Status,
     handshakes: usize,
+    collection_mode: bool,
     bridge_session: Option<String>,
     voice_session: Option<(u64, u64, u64)>,
 }
@@ -27,6 +36,7 @@ impl Ts3Runtime {
             coordinator,
             status: Ts3Status::default(),
             handshakes: 0,
+            collection_mode: false,
             bridge_session: None,
             voice_session: None,
         }
@@ -39,8 +49,10 @@ impl Ts3Runtime {
     }
 
     fn apply(&mut self, event: BridgeEvent) -> Result<(), StoreError> {
+        let mut disconnect = false;
         match event {
             BridgeEvent::Listening { port } => {
+                disconnect = true;
                 self.handshakes = 0;
                 self.bridge_session = None;
                 self.voice_session = None;
@@ -51,6 +63,7 @@ impl Ts3Runtime {
                 };
             }
             BridgeEvent::Stopped => {
+                disconnect = true;
                 self.handshakes = 0;
                 self.bridge_session = None;
                 self.voice_session = None;
@@ -71,19 +84,76 @@ impl Ts3Runtime {
                 bridge_session_id,
                 plugin_version,
             } => {
+                self.collection_mode = false;
                 self.bridge_session = Some(bridge_session_id);
                 self.voice_session = None;
+                self.status.bridge_protocol_version = Some(BridgeProtocolVersion::V1);
+                self.status.ready_connection_count = 0;
                 self.status.plugin_authenticated = true;
                 self.status.plugin_version = Some(plugin_version);
                 self.status.in_server = false;
                 self.status.syncing = false;
                 self.status.ready = false;
             }
+            BridgeEvent::AuthenticatedV2 {
+                bridge_session_id,
+                plugin_version,
+            } => {
+                self.collection_mode = true;
+                self.bridge_session = Some(bridge_session_id);
+                self.voice_session = None;
+                self.status = Ts3Status {
+                    port: self.status.port,
+                    server_listening: self.status.server_listening,
+                    plugin_authenticated: true,
+                    plugin_version: Some(plugin_version),
+                    bridge_protocol_version: Some(BridgeProtocolVersion::V2),
+                    syncing: true,
+                    ..Ts3Status::default()
+                };
+            }
+            BridgeEvent::V2Update {
+                bridge_session_id,
+                update,
+            } if self.collection_mode && self.is_current(&bridge_session_id) => {
+                return self.update_v2(update);
+            }
+            BridgeEvent::V2Delta {
+                bridge_session_id,
+                connection_id,
+                mut payload,
+            } if self.collection_mode && self.is_current(&bridge_session_id) => {
+                let time = payload.timestamp_ms;
+                return self.coordinator.apply_ts3_connection_delta(
+                    connection_id,
+                    |key, self_client| {
+                        if payload.kind == wire::DeltaKind::MemberLeft
+                            && payload.client_id == self_client
+                        {
+                            return None;
+                        }
+                        // The plugin emits fixed movement reasons. Do not
+                        // send arbitrary Bridge text in activity metadata.
+                        let reported_reason = payload.reason.take();
+                        let reason = match reported_reason.as_deref() {
+                            Some(
+                                reason @ ("moved" | "timeout" | "kick_channel" | "kick_server"
+                                | "ban"),
+                            ) => Some(reason),
+                            _ => None,
+                        };
+                        let delta = map_delta(key, self_client, payload)?;
+                        legacy_member_change(&delta, reason).map(ConnectionChange::Member)
+                    },
+                    time,
+                );
+            }
             BridgeEvent::Synchronizing { bridge_session_id }
                 if self.is_current(&bridge_session_id) =>
             {
                 self.status.syncing = true;
                 self.status.ready = false;
+                self.status.ready_connection_count = 0;
                 return self.coordinator.mark_ts3_synchronizing(self.status.clone());
             }
             BridgeEvent::Snapshot {
@@ -108,8 +178,11 @@ impl Ts3Runtime {
             BridgeEvent::Disconnected { bridge_session_id }
                 if self.is_current(&bridge_session_id) =>
             {
+                disconnect = true;
                 self.bridge_session = None;
                 self.voice_session = None;
+                self.status.bridge_protocol_version = None;
+                self.status.ready_connection_count = 0;
                 self.status.plugin_authenticated = false;
                 self.status.plugin_version = None;
                 self.status.in_server = false;
@@ -119,8 +192,75 @@ impl Ts3Runtime {
             _ => return Ok(()),
         }
         self.status.plugin_connected = self.status.plugin_authenticated || self.handshakes > 0;
-        self.coordinator.update_ts3_status(self.status.clone())?;
-        Ok(())
+        if self.collection_mode {
+            self.coordinator.apply_ts3_connections(
+                self.status.clone(),
+                Vec::new(),
+                disconnect.then_some(None),
+                disconnect,
+            )
+        } else {
+            self.coordinator.update_ts3_status(self.status.clone())?;
+            Ok(())
+        }
+    }
+
+    fn update_v2(&mut self, update: V2Update) -> Result<(), StoreError> {
+        if let Some(syncing) = update.syncing {
+            self.status.syncing = syncing;
+        }
+        let now = self.coordinator.current_time_ms();
+        let mut changes = Vec::with_capacity(update.changes.len());
+        for (id, change) in update.changes {
+            let change = match change {
+                V2Change::Ready(voice_session, payload, mic) => Ts3ConnectionUpdate::Snapshot {
+                    voice_session: Some(voice_session),
+                    input: ConnectionSnapshotInput {
+                        in_server: true,
+                        self_client_id: Some(DecimalU64(payload.self_client_id)),
+                        channel_id: Some(DecimalU64(payload.channel_id)),
+                        server_name: payload.server_name,
+                        channel_name: payload.channel_name,
+                        sync_state: SyncState::Ready,
+                        mic_evidence: map_mic(mic),
+                        timestamp_ms: payload.updated_at_ms,
+                        members: payload
+                            .members
+                            .into_iter()
+                            .map(|member| map_member(id, payload.self_client_id, member))
+                            .collect(),
+                    },
+                },
+                V2Change::Unavailable(syncing) => Ts3ConnectionUpdate::Snapshot {
+                    voice_session: None,
+                    input: ConnectionSnapshotInput {
+                        in_server: true,
+                        sync_state: if syncing {
+                            SyncState::Syncing
+                        } else {
+                            SyncState::Invalidated
+                        },
+                        timestamp_ms: now,
+                        ..ConnectionSnapshotInput::default()
+                    },
+                },
+                V2Change::Removed => Ts3ConnectionUpdate::Remove,
+                V2Change::Mic(evidence) => {
+                    self.coordinator.apply_ts3_connection_delta(
+                        id,
+                        |_, _| Some(ConnectionChange::MicEvidence(map_mic(evidence))),
+                        now,
+                    )?;
+                    continue;
+                }
+            };
+            changes.push((id, change));
+        }
+        if changes.is_empty() && update.focus.is_none() && update.syncing.is_none() {
+            return Ok(());
+        }
+        self.coordinator
+            .apply_ts3_connections(self.status.clone(), changes, update.focus, false)
     }
 
     fn is_current(&self, bridge_session_id: &str) -> bool {
@@ -143,6 +283,7 @@ impl Ts3Runtime {
                 .iter()
                 .all(|member| member.client_id != 0 && ids.insert(member.client_id))
             && ids.contains(&self_client);
+        self.status.ready_connection_count = u64::from(self.status.ready);
         self.status.syncing = !self.status.ready
             && (self.status.in_server || payload.sync_state == wire::SyncState::Syncing);
         if !self.status.ready {
@@ -194,49 +335,65 @@ impl Ts3Runtime {
         self_client: u64,
         payload: wire::DeltaPayload,
     ) -> Result<(), StoreError> {
-        let mut patch = payload.properties.map(map_patch);
-        let kind = match payload.kind {
-            wire::DeltaKind::Talk => {
-                patch
-                    .get_or_insert_with(VoiceMemberPatch::default)
-                    .talk_status = payload.talk_status.map(map_talk);
-                VoiceDeltaKind::TalkChanged
-            }
-            wire::DeltaKind::MemberUpdate => VoiceDeltaKind::MemberUpdated,
-            wire::DeltaKind::MemberJoined => {
-                if payload.client_id == 0
-                    || payload.client_id == self_client
-                    || !payload
-                        .member
-                        .as_ref()
-                        .is_some_and(|member| member.client_id == payload.client_id)
-                {
-                    return Ok(());
-                }
-                VoiceDeltaKind::MemberJoined
-            }
-            wire::DeltaKind::MemberLeft => VoiceDeltaKind::MemberLeft,
-        };
-        self.coordinator.accept_ts3_delta(
-            VoiceDeltaEvent {
-                session_id: DecimalId::default(),
-                revision: 0,
-                sequence: 0,
-                kind,
-                member_id: format!("ts3:{connection}:{}", payload.client_id),
-                patch,
-                member: payload
+        let reason = payload.reason.clone();
+        if let Some(delta) = map_delta(connection, self_client, payload) {
+            self.coordinator.accept_ts3_delta(delta, reason)?;
+        }
+        Ok(())
+    }
+}
+
+fn map_delta(
+    connection: u64,
+    self_client: u64,
+    payload: wire::DeltaPayload,
+) -> Option<VoiceDeltaEvent> {
+    let mut patch = payload.properties.map(map_patch);
+    let kind = match payload.kind {
+        wire::DeltaKind::Talk => {
+            patch
+                .get_or_insert_with(VoiceMemberPatch::default)
+                .talk_status = payload.talk_status.map(map_talk);
+            VoiceDeltaKind::TalkChanged
+        }
+        wire::DeltaKind::MemberUpdate => VoiceDeltaKind::MemberUpdated,
+        wire::DeltaKind::MemberJoined => {
+            if payload.client_id == 0
+                || payload.client_id == self_client
+                || !payload
                     .member
-                    .map(|member| map_member(connection, self_client, member)),
-                timestamp_ms: payload.timestamp_ms,
-                view_epoch: None,
-                collection_revision: None,
-                connection_key: None,
-                source: None,
-                server_label: None,
-            },
-            payload.reason,
-        )
+                    .as_ref()
+                    .is_some_and(|member| member.client_id == payload.client_id)
+            {
+                return None;
+            }
+            VoiceDeltaKind::MemberJoined
+        }
+        wire::DeltaKind::MemberLeft => VoiceDeltaKind::MemberLeft,
+    };
+    Some(VoiceDeltaEvent {
+        session_id: DecimalId::default(),
+        revision: 0,
+        sequence: 0,
+        kind,
+        member_id: format!("ts3:{connection}:{}", payload.client_id),
+        patch,
+        member: payload
+            .member
+            .map(|member| map_member(connection, self_client, member)),
+        timestamp_ms: payload.timestamp_ms,
+        view_epoch: None,
+        collection_revision: None,
+        connection_key: None,
+        source: None,
+        server_label: None,
+    })
+}
+
+fn map_mic(evidence: wire::v2::MicEvidence) -> MicEvidence {
+    match evidence {
+        wire::v2::MicEvidence::High => MicEvidence::High,
+        wire::v2::MicEvidence::Medium | wire::v2::MicEvidence::None => MicEvidence::None,
     }
 }
 

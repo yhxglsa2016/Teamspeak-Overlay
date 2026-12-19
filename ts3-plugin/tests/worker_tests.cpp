@@ -425,6 +425,12 @@ protocol::Hello challenge(Peer& peer, const std::vector<std::uint8_t>& key, bool
     return hello;
 }
 
+struct SnapshotSample {
+    Clock::time_point firstFrame{};
+    Clock::time_point complete{};
+    std::size_t chunks = 0;
+};
+
 class DataReader {
 public:
     DataReader(Peer& peer, std::string session) : peer_(peer), session_(std::move(session)) {}
@@ -457,12 +463,15 @@ public:
     T expect() { return std::get<T>(next()); }
 
     protocol::SnapshotPayload snapshot(std::uint64_t id, std::optional<std::uint64_t> batch,
-                                       bool fragmented = false) {
+                                       bool fragmented = false, SnapshotSample* sample = nullptr) {
         protocol::ChunkAssembler assembler;
         std::optional<protocol::SnapshotPayload> completed;
         std::size_t chunks = 0;
         do {
             auto frame = expect<protocol::ConnectionFrame>();
+            if (sample && chunks == 0) {
+                sample->firstFrame = Clock::now();
+            }
             check(frame.header.connectionId == id && frame.header.batchId == batch,
                   "快照 Header 的连接或批次错误");
             if (auto* direct = std::get_if<protocol::SnapshotPayload>(&frame.data)) {
@@ -475,6 +484,10 @@ public:
                 ++chunks;
             }
         } while (!completed);
+        if (sample) {
+            sample->complete = Clock::now();
+            sample->chunks = chunks;
+        }
         check(!fragmented || chunks > 1, "大快照至少应有两片");
         for (int hint = 0; hint < 2; ++hint) {
             const auto frame = expect<protocol::ConnectionFrame>();
@@ -539,6 +552,10 @@ void testLifecycle() {
     ini.replace(listener.port(), kFirstKey);
     CachedQueue queue;
     auto large = snapshotWith(100, 160);
+    large.revision = 1;
+    const auto originalBytes = protocol::encodeSnapshotPayload(large).size();
+    check(originalBytes < protocol::kMaxSnapshotBytes, "测试快照底稿超限");
+    large.members.front().nickname.append(protocol::kMaxSnapshotBytes - originalBytes, 'x');
     queue.publishSnapshot(large);
     auto second = snapshotWith(95, 160);
     second.connectionId = 4;
@@ -555,11 +572,23 @@ void testLifecycle() {
     const auto begin = reader.expect<protocol::SyncBegin>();
     check(begin.header.batchId == 1 && begin.connectionIds == std::vector<std::uint64_t>({3, 4}),
           "首批必须声明两服且排序");
-    auto received = reader.snapshot(3, 1, true);
+    SnapshotSample firstSample;
+    SnapshotSample secondSample;
+    auto received = reader.snapshot(3, 1, true, &firstSample);
     large.revision = received.revision;
-    check(protocol::encodeSnapshotPayload(received) == protocol::encodeSnapshotPayload(large),
-          "含 UTF-8 和转义的分片内容不一致");
-    reader.snapshot(4, 1, true);
+    const auto receivedJson = protocol::encodeSnapshotPayload(received);
+    check(receivedJson == protocol::encodeSnapshotPayload(large) &&
+              receivedJson.size() == protocol::kMaxSnapshotBytes,
+          "应完整接收最大合法快照并保留 UTF-8 和转义");
+    reader.snapshot(4, 1, true, &secondSample);
+    const auto occupied = firstSample.complete - firstSample.firstFrame;
+    const auto otherService = secondSample.firstFrame - firstSample.firstFrame;
+    check(occupied < 5s && otherService < 5s, "大快照或后续 Handler 服务延迟超出测试期限");
+    std::cout << "Max snapshot: " << receivedJson.size() << " bytes / " << firstSample.chunks
+              << " chunks, reassembly window "
+              << std::chrono::duration<double, std::milli>(occupied).count()
+              << " ms, other Handler first-frame delay "
+              << std::chrono::duration<double, std::milli>(otherService).count() << " ms" << std::endl;
     check(reader.expect<protocol::SyncEnd>().header.batchId == 1, "首批未结束");
 
     peer.sendV2(protocol::ScopedResync{"first", protocol::ResyncConnection{3}});
@@ -953,6 +982,8 @@ void verifyDllMetadata(const wchar_t* dll, std::wstring_view version) {
     check(plugin.function<int (*)()>("ts3plugin_apiVersion")() == 26, "DLL SDK API 版本不匹配");
 }
 
+std::size_t largeChannelHandlerCount = 2;
+
 TS3Functions largeChannelSdk() {
     TS3Functions sdk{};
     sdk.freeMemory = [](void* pointer) -> unsigned int {
@@ -960,13 +991,15 @@ TS3Functions largeChannelSdk() {
         return ERROR_ok;
     };
     sdk.getServerConnectionHandlerList = [](uint64** result) -> unsigned int {
-        *result = static_cast<uint64*>(std::malloc(3 * sizeof(uint64)));
+        const auto count = largeChannelHandlerCount;
+        *result = static_cast<uint64*>(std::malloc((count + 1) * sizeof(uint64)));
         if (!*result) {
             return ERROR_parameter_invalid;
         }
-        (*result)[0] = 7;
-        (*result)[1] = 8;
-        (*result)[2] = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            (*result)[i] = static_cast<uint64>(7 + i);
+        }
+        (*result)[count] = 0;
         return ERROR_ok;
     };
     sdk.getCurrentServerConnectionHandlerID = []() -> uint64 { return 7; };
@@ -1005,6 +1038,27 @@ TS3Functions largeChannelSdk() {
         return ERROR_ok;
     };
     return sdk;
+}
+
+// Rust owns the real loopback listener in this cross-language gate.
+void runRustInterop(const wchar_t* dll, std::uint16_t port) {
+    TempIni ini;
+    ini.replace(port, kFirstKey);
+    check(SetEnvironmentVariableW(L"APPDATA", ini.root().c_str()) != FALSE, "无法隔离 APPDATA");
+    LoadedPlugin plugin(dll);
+    plugin.function<void (*)(TS3Functions)>("ts3plugin_setFunctionPointers")(largeChannelSdk());
+    check(plugin.function<int (*)()>("ts3plugin_init")() == 0, "互操作测试 DLL 初始化失败");
+    // EOF also shuts down the worker if the Rust assertion fails.
+    std::string command;
+    std::getline(std::cin, command);
+    const auto before = Clock::now();
+    plugin.function<void (*)()>("ts3plugin_shutdown")();
+    plugin.unload();
+    const auto elapsed = Clock::now() - before;
+    check(elapsed < 500ms, "互操作测试 DLL 未能有界退出");
+    std::cout << "DLL unload: " << std::chrono::duration<double, std::milli>(elapsed).count()
+              << " ms" << std::endl;
+    check(command == "stop", "互操作测试未收到正常退出信号");
 }
 
 void testDllShutdownDuringMultiHandlerSend(const wchar_t* dll) {
@@ -1056,6 +1110,16 @@ int wmain(int argc, wchar_t** argv) {
     try {
         if (argc == 4 && std::wstring_view(argv[1]) == L"--verify-metadata") {
             verifyDllMetadata(argv[2], argv[3]);
+            return 0;
+        }
+        if (argc == 5 && std::wstring_view(argv[1]) == L"--rust-interop") {
+            const auto port = std::stoul(argv[3]);
+            check(port >= 1024 && port <= 65535, "互操作测试端口超出范围");
+            const auto count = std::stoul(argv[4]);
+            check(count >= 1 && count <= 5, "互操作测试 Handler 数超出范围");
+            largeChannelHandlerCount = count;
+            const Winsock winsock;
+            runRustInterop(argv[2], static_cast<std::uint16_t>(port));
             return 0;
         }
         check(argc == 2, "CTest 须提供实际发布 DLL 路径");

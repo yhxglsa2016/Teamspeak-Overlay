@@ -23,7 +23,10 @@ use crate::sources::arbiter::{
     SourceResyncRequest,
 };
 use crate::sources::status::{PreferredSource, SourceDeltaInput, SourceSnapshotInput};
-use crate::voice::{CollectionClock, StoreError, VoiceStateStore};
+use crate::voice::{
+    ActivityDelivery, CollectionClock, ConnectionChange, StoreError, Ts3ConnectionUpdate,
+    VoiceStateStore,
+};
 
 const DEADLINE_TIMER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 const DEADLINE_TIMER_ABORT_JOIN_TIMEOUT: Duration = Duration::from_millis(50);
@@ -415,6 +418,45 @@ impl SourceCoordinator {
             .map_err(map_arbiter_error)?;
         self.after_arbiter_locked(&inner, &outcome);
         self.store.source_status()
+    }
+
+    pub(crate) fn apply_ts3_connections(
+        &self,
+        status: Ts3Status,
+        changes: Vec<(u64, Ts3ConnectionUpdate)>,
+        focus: Option<Option<u64>>,
+        disconnect: bool,
+    ) -> Result<(), StoreError> {
+        let mut inner = self.lock()?;
+        self.store
+            .apply_ts3_connections(status.clone(), changes, focus, disconnect)?;
+        inner.arbiter.set_ts3_collection_status(status);
+        Ok(())
+    }
+
+    pub(crate) fn apply_ts3_connection_delta(
+        &self,
+        id: u64,
+        change: impl FnOnce(u64, u64) -> Option<ConnectionChange>,
+        timestamp_ms: u64,
+    ) -> Result<(), StoreError> {
+        let _guard = self.lock()?;
+        if let Some(group) = self.store.ts3_connection_baseline(id)? {
+            if let Some(change) = group
+                .snapshot
+                .self_client_id
+                .and_then(|client| change(group.key.connection_id.0, client.0))
+            {
+                self.store.apply_connection_delta(
+                    &group.key,
+                    group.cursor(),
+                    change,
+                    timestamp_ms,
+                    ActivityDelivery::Immediate,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn accept_ts3_snapshot(

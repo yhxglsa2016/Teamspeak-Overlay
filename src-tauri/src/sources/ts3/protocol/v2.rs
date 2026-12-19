@@ -256,6 +256,7 @@ pub enum ReceivedFrame {
     InvalidConnectionData {
         header: ConnectionHeader,
         kind: ConnectionKind,
+        chunk_position: Option<(u32, u32)>,
         error: ProtocolError,
     },
 }
@@ -362,6 +363,9 @@ pub fn decode_received(
                     return Ok(ReceivedFrame::InvalidConnectionData {
                         header,
                         kind: ConnectionKind::parse(kind, "type")?,
+                        chunk_position: (kind == "snapshot_chunk")
+                            .then(|| decode_chunk_position(object).ok())
+                            .flatten(),
                         error,
                     })
                 }

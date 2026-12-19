@@ -24,7 +24,10 @@ use crate::{security::BridgeSecret, voice::perf::Receipt};
 
 use super::{
     auth::auth_err,
-    protocol::{encode_message, AuthErrorCode, FrameDecoder, Message, Ping},
+    protocol::{
+        v2::{self, BridgeFrame, BridgeFrameDecoder, ReceivedFrame, V2Message, Version},
+        AuthErrorCode, Message, Ping, ProtocolError,
+    },
     session::{BridgeEvent, BridgeSession, SessionOutcome},
 };
 
@@ -119,6 +122,7 @@ struct TaskConfig {
 pub struct BridgeServer {
     local_addr: SocketAddr,
     shutdown_tx: watch::Sender<bool>,
+    resync_tx: watch::Sender<()>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -142,6 +146,7 @@ impl BridgeServer {
             .local_addr()
             .map_err(BridgeServerError::LocalAddr)?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (resync_tx, resync_rx) = watch::channel(());
         let token = config.token;
         let task_config = TaskConfig {
             handshake_timeout: config.handshake_timeout,
@@ -158,10 +163,12 @@ impl BridgeServer {
             sink,
             active_slot,
             shutdown_rx,
+            resync_rx,
         ));
         Ok(Self {
             local_addr,
             shutdown_tx,
+            resync_tx,
             join: Mutex::new(Some(join)),
         })
     }
@@ -172,6 +179,11 @@ impl BridgeServer {
 
     pub fn port(&self) -> u16 {
         self.local_addr.port()
+    }
+
+    /// Ask the active v2 slot to reconcile its authoritative handler list.
+    pub fn request_full_sync(&self) {
+        self.resync_tx.send_replace(());
     }
 
     /// 在有限时间内停止监听、清理全部连接任务并释放端口。
@@ -260,6 +272,7 @@ async fn run_server(
     sink: EventSink,
     active_slot: Arc<AtomicBool>,
     mut shutdown_rx: watch::Receiver<bool>,
+    resync_rx: watch::Receiver<()>,
 ) {
     let mut connections = JoinSet::new();
     let port = listener.local_addr().ok().map(|address| address.port());
@@ -275,6 +288,8 @@ async fn run_server(
                     Ok((stream, _peer)) => {
                         let _ = stream.set_nodelay(true);
                         let mut connection_shutdown = shutdown_rx.clone();
+                        let mut resync = resync_rx.clone();
+                        resync.borrow_and_update();
                         let token = Arc::clone(&token);
                         let sink = Arc::clone(&sink);
                         let active_slot = Arc::clone(&active_slot);
@@ -285,7 +300,7 @@ async fn run_server(
                                 config,
                                 sink,
                                 active_slot,
-                                &mut connection_shutdown,
+                                (&mut connection_shutdown, &mut resync),
                             )
                             .await;
                         });
@@ -349,12 +364,12 @@ async fn handle_connection(
     config: TaskConfig,
     sink: EventSink,
     active_slot: Arc<AtomicBool>,
-    shutdown_rx: &mut watch::Receiver<bool>,
+    (shutdown_rx, resync_rx): (&mut watch::Receiver<bool>, &mut watch::Receiver<()>),
 ) {
     sink(BridgeEvent::HandshakeStarted);
     let mut pending = Some(PendingHandshake(Arc::clone(&sink)));
     let mut session = BridgeSession::new(token, active_slot, config.snapshot_chunk_timeout);
-    let mut decoder = FrameDecoder::default();
+    let mut decoder = BridgeFrameDecoder::default();
     let mut read_buffer = [0u8; 8192];
     let handshake_deadline = Instant::now() + config.handshake_timeout;
     let mut last_received = Instant::now();
@@ -376,45 +391,79 @@ async fn handle_connection(
 
         tokio::select! {
             _ = wait_for_shutdown(shutdown_rx) => break,
+            Ok(()) = resync_rx.changed() => {
+                if !deliver_outcome(&mut stream, &sink, session.version(), session.request_full_sync(), None).await {
+                    break;
+                }
+            }
             read_result = stream.read(&mut read_buffer) => {
                 match read_result {
                     Ok(0) => break,
                     Ok(bytes_read) => {
                         let receipt = Receipt::capture();
-                        let messages = match decoder.feed(&read_buffer[..bytes_read]) {
+                        // Decode one line at a time because hello fixes the version,
+                        // including when the peer coalesces frames into one TCP read.
+                        for bytes in read_buffer[..bytes_read].split_inclusive(|&byte| byte == b'\n') {
+                        let messages = match decoder.feed(bytes, session.version()) {
                             Ok(messages) => messages,
                             Err(error) => {
                                 tracing::warn!(
                                     code = error.code(),
                                     "TS3 Bridge 收到非法协议帧，安全断开连接"
                                 );
-                                break;
+                                if !session.is_authenticated() && error == ProtocolError::UnsupportedCapabilities {
+                                    let _ = write_frame(&mut stream, &BridgeFrame::V2(V2Message::UnsupportedCapabilities(None))).await;
+                                }
+                                break 'connection;
                             }
                         };
                         for message in messages {
-                            if !deliver_outcome(&mut stream, &sink, session.expire_chunks(), None).await {
+                            let now = Instant::now();
+                            if !session.is_authenticated() && now >= handshake_deadline {
+                                let error = auth_err(AuthErrorCode::Timeout, "握手超时");
+                                let _ = write_frame(&mut stream, &control(session.version(), error)).await;
+                                break 'connection;
+                            }
+                            if session.is_authenticated() && now >= last_received + config.idle_timeout {
+                                break 'connection;
+                            }
+                            if !deliver_outcome(&mut stream, &sink, session.version(), session.expire_chunks(), None).await {
                                 break 'connection;
                             }
                             let was_authenticated = session.is_authenticated();
                             let sample = receipt.and_then(|receipt| {
                                 let seq = match &message {
-                                    Message::Snapshot(frame) => frame.header.seq,
-                                    Message::SnapshotChunk(frame) => frame.header.seq,
-                                    Message::Delta(frame) => frame.header.seq,
+                                    ReceivedFrame::Frame(BridgeFrame::V1(Message::Snapshot(frame))) => frame.header.seq,
+                                    ReceivedFrame::Frame(BridgeFrame::V1(Message::SnapshotChunk(frame))) => frame.header.seq,
+                                    ReceivedFrame::Frame(BridgeFrame::V1(Message::Delta(frame))) => frame.header.seq,
+                                    ReceivedFrame::Frame(BridgeFrame::V2(V2Message::Connection(frame))) => frame.header.seq,
                                     _ => return None,
                                 };
                                 Some((receipt, seq))
                             });
-                            if !deliver_outcome(&mut stream, &sink, session.handle_message(message), sample).await {
+                            let refresh_idle = matches!(message, ReceivedFrame::Frame(_));
+                            let outcome = session.handle_frame(message);
+                            if !deliver_outcome(&mut stream, &sink, session.version(), outcome, sample).await {
                                 break 'connection;
                             }
                             if session.is_authenticated() {
-                                last_received = Instant::now();
+                                if refresh_idle {
+                                    last_received = Instant::now();
+                                }
+                                if Instant::now() >= next_ping {
+                                    let ping = Message::Ping(Ping { ts_ms: unix_ms() });
+                                    if write_frame(&mut stream, &control(session.version(), ping)).await.is_err() {
+                                        break 'connection;
+                                    }
+                                    next_ping = Instant::now() + config.heartbeat_interval;
+                                }
                                 if !was_authenticated {
+                                    session.start_initial_sync_clock();
                                     next_ping = last_received + config.heartbeat_interval;
                                     drop(pending.take());
                                 }
                             }
+                        }
                         }
                     }
                     Err(error) => {
@@ -428,9 +477,9 @@ async fn handle_connection(
                 if !session.is_authenticated() {
                     if now >= handshake_deadline {
                         tracing::warn!(code = "timeout", "TS3 Bridge 握手超时，断开连接");
-                        let _ = write_message(
+                        let _ = write_frame(
                             &mut stream,
-                            &auth_err(AuthErrorCode::Timeout, "握手超时"),
+                            &control(session.version(), auth_err(AuthErrorCode::Timeout, "握手超时")),
                         )
                         .await;
                         break;
@@ -441,12 +490,12 @@ async fn handle_connection(
                         tracing::info!("TS3 Bridge 插件长时间无数据帧，主动断开连接");
                         break;
                     }
-                    if !deliver_outcome(&mut stream, &sink, session.expire_chunks(), None).await {
+                    if !deliver_outcome(&mut stream, &sink, session.version(), session.expire_chunks(), None).await {
                         break;
                     }
                     if now >= next_ping {
                         let ping = Message::Ping(Ping { ts_ms: unix_ms() });
-                        if let Err(error) = write_message(&mut stream, &ping).await {
+                        if let Err(error) = write_frame(&mut stream, &control(session.version(), ping)).await {
                             tracing::debug!(error = %error, "向 TS3 Bridge 插件发送心跳失败");
                             break;
                         }
@@ -470,11 +519,17 @@ async fn handle_connection(
 async fn deliver_outcome(
     stream: &mut TcpStream,
     sink: &EventSink,
+    version: Option<Version>,
     outcome: SessionOutcome,
     sample: Option<(Receipt, u64)>,
 ) -> bool {
-    for response in outcome.responses {
-        if let Err(error) = write_message(stream, &response).await {
+    let responses = outcome
+        .responses
+        .into_iter()
+        .map(|message| control(version, message))
+        .chain(outcome.scoped_responses.into_iter().map(BridgeFrame::V2));
+    for response in responses {
+        if let Err(error) = write_frame(stream, &response).await {
             tracing::debug!(error = %error, "向 TS3 Bridge 插件发送响应失败");
             return false;
         }
@@ -489,9 +544,16 @@ async fn deliver_outcome(
     !outcome.close
 }
 
-async fn write_message(stream: &mut TcpStream, message: &Message) -> io::Result<()> {
-    let mut line = encode_message(message);
-    line.push('\n');
+fn control(version: Option<Version>, message: Message) -> BridgeFrame {
+    match version {
+        Some(Version::V2) => BridgeFrame::V2(V2Message::Control(message)),
+        _ => BridgeFrame::V1(message),
+    }
+}
+
+async fn write_frame(stream: &mut TcpStream, frame: &BridgeFrame) -> io::Result<()> {
+    let line = v2::encode_line(frame)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.code()))?;
     let write = async {
         stream.write_all(line.as_bytes()).await?;
         stream.flush().await
@@ -518,10 +580,10 @@ mod tests {
     use crate::sources::ts3::{
         auth::verify_server_proof,
         protocol::{
-            client_proof, decode_frame, encode_snapshot_payload, Auth, AuthErrorCode, AuthOk,
-            Challenge, DataFrameHeader, DeltaFrame, DeltaKind, DeltaPayload, Hello, MemberPatch,
-            Message, Ping, Pong, ResyncReason, SnapshotChunk, SnapshotFrame, SnapshotMember,
-            SnapshotPayload, SyncState, TalkStatus, MAX_FRAME_BYTES,
+            client_proof, decode_frame, encode_message, encode_snapshot_payload, Auth,
+            AuthErrorCode, AuthOk, Challenge, DataFrameHeader, DeltaFrame, DeltaKind, DeltaPayload,
+            Hello, MemberPatch, Message, Ping, Pong, ResyncReason, SnapshotChunk, SnapshotFrame,
+            SnapshotMember, SnapshotPayload, SyncState, TalkStatus, MAX_FRAME_BYTES,
         },
         session::BridgeEvent,
     };

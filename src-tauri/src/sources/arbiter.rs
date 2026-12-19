@@ -376,6 +376,12 @@ impl SourceArbiter {
         self.apply_status_update(SourceStatusUpdate::Ts6(status), now_ms)
     }
 
+    // Bridge v2 readiness is driven by the collection arbiter. Its lifecycle
+    // must not switch or request resync on the legacy single-source path.
+    pub(crate) fn set_ts3_collection_status(&mut self, status: Ts3Status) {
+        self.ts3 = status;
+    }
+
     pub fn update_ts3_status(
         &mut self,
         status: Ts3Status,

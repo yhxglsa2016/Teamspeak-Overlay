@@ -14,7 +14,7 @@ use super::protocol::{
     client_proof, server_proof, to_hex_lower, AuthErr, AuthErrorCode, Challenge, Message,
 };
 
-/// v1 Bridge 协议支持的 TS3 Plugin SDK API 版本。
+/// Bridge 协议支持的 TS3 Plugin SDK API 版本。
 pub const TS3_API_VERSION: u32 = 26;
 
 const NONCE_BYTES: usize = 16;
@@ -55,7 +55,28 @@ impl ServerHandshake {
         }
     }
 
-    pub(crate) fn process(&mut self, message: Message) -> HandshakeStep {
+    // BridgeFrame decoding has already validated the selected version and its
+    // capabilities. Both versions deliberately use the same proof transcript.
+    pub(crate) fn process_frame(
+        &mut self,
+        frame: super::protocol::v2::BridgeFrame,
+    ) -> HandshakeStep {
+        use super::protocol::v2::{BridgeFrame, V2Message};
+        match frame {
+            BridgeFrame::V1(message) | BridgeFrame::V2(V2Message::Control(message)) => {
+                self.process(message)
+            }
+            _ => {
+                self.state = HandshakeState::Failed;
+                HandshakeStep::Reject(auth_error(
+                    AuthErrorCode::Unauthenticated,
+                    "未认证连接禁止发送数据帧",
+                ))
+            }
+        }
+    }
+
+    fn process(&mut self, message: Message) -> HandshakeStep {
         let state = std::mem::replace(&mut self.state, HandshakeState::Failed);
         match state {
             HandshakeState::AwaitHello => self.process_hello(message),

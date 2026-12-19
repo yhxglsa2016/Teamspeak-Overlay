@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use crate::domain::{
     ActivityKind, ChannelMember, ConnectionKey, ConnectionSource, DataSourceMode, DecimalId,
-    DecimalU64, MicEvidence, SourceStatus, SyncState, VoiceCollectionDeltaEvent,
+    DecimalU64, MicEvidence, SourceStatus, SyncState, Ts3Status, VoiceCollectionDeltaEvent,
     VoiceCollectionDeltaKind, VoiceCollectionEvent, VoiceCollectionGroup,
     VoiceCollectionGroupSnapshot, VoiceCollectionLayout, VoiceCollectionRemovalBarrier,
     VoiceCollectionSnapshot, VoiceCollectionVersion, VoiceConnectionStatus,
@@ -44,6 +44,14 @@ pub struct ConnectionSnapshotInput {
     pub members: Vec<ChannelMember>,
     pub mic_evidence: MicEvidence,
     pub timestamp_ms: u64,
+}
+
+pub(crate) enum Ts3ConnectionUpdate {
+    Snapshot {
+        voice_session: Option<u64>,
+        input: ConnectionSnapshotInput,
+    },
+    Remove,
 }
 
 #[derive(Debug)]
@@ -183,6 +191,37 @@ impl Connection {
     }
 }
 
+fn replacement(
+    entry: &Connection,
+    last_session: DecimalU64,
+    input: ConnectionSnapshotInput,
+    force_session: bool,
+) -> Result<Connection, StoreError> {
+    let current = &entry.group.snapshot;
+    let new_session = force_session
+        || current.channel_id != input.channel_id
+        || entry.in_server != input.in_server
+        || (current.sync_state != SyncState::Invalidated
+            && input.sync_state == SyncState::Invalidated);
+    let (session, revision) = if new_session {
+        (increment(last_session)?, DecimalU64(1))
+    } else {
+        (current.session_id, increment(current.revision)?)
+    };
+    let next_timestamp = input.timestamp_ms;
+    let mut next = Connection::from_input(entry.group.key.clone(), session, revision, input);
+    next.hidden = entry.hidden;
+    if !new_session && next.is_ready() {
+        next.last_self_talk_ms = entry.last_self_talk_ms;
+        record_self_talk(
+            &mut next,
+            self_talking(&entry.group.snapshot.members).map(|member| member.talk_started_at_ms),
+            next_timestamp,
+        );
+    }
+    Ok(next)
+}
+
 fn self_talking(members: &[ChannelMember]) -> Option<&ChannelMember> {
     members
         .iter()
@@ -228,6 +267,8 @@ pub(super) struct Connections {
     recovery_floor: DecimalU64,
     published_connections: VoiceConnectionsSnapshot,
     managed: Option<ManagedProjection>,
+    ts3_keys: BTreeMap<u64, (ConnectionKey, Option<u64>)>,
+    ts3_batch_syncing: bool,
     legacy_keys: BTreeMap<ConnectionSource, (Option<DecimalId>, ConnectionKey)>,
 }
 
@@ -247,6 +288,8 @@ impl Default for Connections {
             recovery_floor: DecimalU64(0),
             published_connections: VoiceConnectionsSnapshot::default(),
             managed: None,
+            ts3_keys: BTreeMap::new(),
+            ts3_batch_syncing: false,
             legacy_keys: BTreeMap::new(),
         }
     }
@@ -301,7 +344,7 @@ impl Connections {
         ] {
             *in_server = false;
             *ready_count = 0;
-            *syncing = false;
+            *syncing = source == ConnectionSource::Ts3 && self.ts3_batch_syncing;
             for entry in self
                 .entries
                 .values()
@@ -403,7 +446,7 @@ impl Connections {
         &mut self,
         next: CollectionProjection,
         version: VoiceCollectionVersion,
-        updated: Option<&ConnectionKey>,
+        updated: &[ConnectionKey],
     ) -> VoiceCollectionEvent {
         let epoch_changed = version.view_epoch != self.version.view_epoch;
         if epoch_changed {
@@ -445,12 +488,13 @@ impl Connections {
                 self.admissions
                     .insert(key.clone(), version.collection_revision);
             }
-            if added || updated == Some(key) || feed_changed {
+            let replaced = updated.contains(key);
+            if added || replaced || feed_changed {
                 let entry = self.entries.get_mut(key).expect("validated projection");
                 entry.anchor_activity();
                 if added {
                     added_groups.push(entry.group.clone());
-                } else if updated == Some(key) {
+                } else if replaced {
                     updated_groups.push(entry.group.clone());
                 }
             }
@@ -781,6 +825,21 @@ impl VoiceStateStore {
         updated: Option<&ConnectionKey>,
         now: Option<u64>,
     ) -> Result<(), StoreError> {
+        self.reproject_many(
+            state,
+            change,
+            updated.map_or(&[], std::slice::from_ref),
+            now,
+        )
+    }
+
+    fn reproject_many(
+        &self,
+        state: &mut State,
+        change: ProjectionChange,
+        updated: &[ConnectionKey],
+        now: Option<u64>,
+    ) -> Result<(), StoreError> {
         let book = &mut state.connections;
         let Some(policy) = &mut book.managed else {
             return Ok(());
@@ -818,9 +877,9 @@ impl VoiceStateStore {
             change,
         );
         let deadline = policy.arbiter.deadline();
-        let updated = updated.filter(|key| projection.keys.contains(key));
-        if let Some(version) = book.projection_version(&projection, updated.is_some())? {
-            self.publish_projection(state, projection, version, updated);
+        let selected_update = updated.iter().any(|key| projection.keys.contains(key));
+        if let Some(version) = book.projection_version(&projection, selected_update)? {
+            self.publish_projection_many(state, projection, version, updated);
         }
         self.collection_deadline.send_if_modified(|old| {
             let changed = *old != deadline;
@@ -930,6 +989,152 @@ impl VoiceStateStore {
         Ok(group)
     }
 
+    /// Prepare all replacement entries before publishing a single TS3 projection.
+    pub(crate) fn apply_ts3_connections(
+        &self,
+        status: Ts3Status,
+        changes: Vec<(u64, Ts3ConnectionUpdate)>,
+        focus: Option<Option<u64>>,
+        disconnect: bool,
+    ) -> Result<(), StoreError> {
+        let mut state = self.lock()?;
+        let book = &mut state.connections;
+        let now = book
+            .managed
+            .as_ref()
+            .map_or(0, |policy| (policy.clock)().max(policy.last_evaluated_ms));
+        let mut keys = book.ts3_keys.clone();
+        let mut next_id = book.next_connection_id;
+        let mut last_session = book.last_session;
+        let mut plan = Vec::with_capacity(changes.len().max(keys.len()));
+        let mut updated = Vec::new();
+        if disconnect {
+            for (_, (key, _)) in std::mem::take(&mut keys) {
+                let placeholder = match book.entries.get(&key) {
+                    Some(entry)
+                        if book
+                            .managed
+                            .as_ref()
+                            .is_some_and(|policy| policy.layout.multi_server.enabled)
+                            && entry.is_ready()
+                            && book.admissions.contains_key(&key) =>
+                    {
+                        last_session = increment(last_session)?;
+                        updated.push(key.clone());
+                        Some(make_placeholder(entry, last_session, now, now)?)
+                    }
+                    _ => None,
+                };
+                plan.push((key, placeholder));
+            }
+        }
+        for (id, change) in changes {
+            match change {
+                Ts3ConnectionUpdate::Remove => {
+                    if let Some((key, _)) = keys.remove(&id) {
+                        plan.push((key, None));
+                    }
+                }
+                Ts3ConnectionUpdate::Snapshot {
+                    voice_session,
+                    mut input,
+                } => {
+                    let (key, previous_voice) = match keys.get(&id) {
+                        Some((key, voice)) => (key.clone(), *voice),
+                        None => {
+                            let key = ConnectionKey {
+                                source: ConnectionSource::Ts3,
+                                connection_id: next_id,
+                            };
+                            next_id = increment(next_id)?;
+                            (key, None)
+                        }
+                    };
+                    for member in &mut input.members {
+                        rekey_legacy_member(&mut member.id, DecimalId(id), &key);
+                    }
+                    validate_members(&input.members)?;
+                    let next = if let Some(entry) = book.entries.get(&key) {
+                        replacement(
+                            entry,
+                            last_session,
+                            input,
+                            voice_session.is_some() && previous_voice != voice_session,
+                        )?
+                    } else {
+                        Connection::from_input(
+                            key.clone(),
+                            increment(last_session)?,
+                            DecimalU64(1),
+                            input,
+                        )
+                    };
+                    last_session = last_session.max(next.group.snapshot.session_id);
+                    updated.push(key.clone());
+                    keys.insert(id, (key.clone(), voice_session.or(previous_voice)));
+                    plan.push((key, Some(next)));
+                }
+            }
+        }
+
+        for (key, entry) in plan {
+            if let Some(entry) = entry {
+                book.entries.insert(key, entry);
+            } else {
+                book.entries.remove(&key);
+            }
+        }
+        book.ts3_keys = keys;
+        book.next_connection_id = next_id;
+        book.last_session = last_session;
+        book.ts3_batch_syncing = status.syncing;
+        if let Some((focus, policy)) = focus.zip(book.managed.as_mut()) {
+            if let Some((key, _)) = focus.and_then(|id| book.ts3_keys.get(&id)) {
+                policy.arbiter.set_current(key.clone());
+            } else {
+                policy.arbiter.clear_current(ConnectionSource::Ts3);
+            }
+        }
+        let change = if disconnect && !updated.is_empty() {
+            ProjectionChange::Placeholder
+        } else {
+            ProjectionChange::Passive
+        };
+        if disconnect {
+            self.reproject_many(&mut state, change, &updated, Some(now))?;
+        } else {
+            let previous_admissions: Vec<_> = updated
+                .iter()
+                .map(|key| state.connections.admissions.get(key).copied())
+                .collect();
+            self.reproject(&mut state, change, None, Some(now))?;
+            // The collection contract reserves updatedGroups for placeholders.
+            // Ready replacements are installed together above, then announced
+            // through the existing per-group snapshot events.
+            for (key, previous) in updated.iter().zip(previous_admissions) {
+                self.publish_replaced_group(&state, key, previous);
+            }
+        }
+        let mut next_status = state.source_status.clone();
+        next_status.ts3 = status;
+        self.commit_source_status(&mut state, next_status);
+        self.publish_connection_status(&mut state);
+        Ok(())
+    }
+
+    pub(crate) fn ts3_connection_baseline(
+        &self,
+        id: u64,
+    ) -> Result<Option<VoiceCollectionGroup>, StoreError> {
+        let state = self.lock()?;
+        let book = &state.connections;
+        Ok(book
+            .ts3_keys
+            .get(&id)
+            .and_then(|(key, _)| book.entries.get(key))
+            .map(|entry| entry.group.clone()))
+    }
+
     /// Returns adapter state even while the connection is outside the view.
     pub fn connection_baseline(
         &self,
@@ -961,33 +1166,12 @@ impl VoiceStateStore {
             return Ok(None);
         };
         validate_members(&input.members)?;
-        let current = &entry.group.snapshot;
-        let new_session = current.channel_id != input.channel_id
-            || entry.in_server != input.in_server
-            || (current.sync_state != SyncState::Invalidated
-                && input.sync_state == SyncState::Invalidated);
-        let (session, revision) = if new_session {
-            (increment(book.last_session)?, DecimalU64(1))
-        } else {
-            (expected.session_id, increment(expected.revision)?)
-        };
-        let next_timestamp = input.timestamp_ms;
-        let mut next = Connection::from_input(key.clone(), session, revision, input);
-        next.hidden = entry.hidden;
-        if !new_session && next.is_ready() {
-            next.last_self_talk_ms = entry.last_self_talk_ms;
-            record_self_talk(
-                &mut next,
-                self_talking(&entry.group.snapshot.members).map(|member| member.talk_started_at_ms),
-                next_timestamp,
-            );
-        }
+        let next = replacement(entry, book.last_session, input, false)?;
+        let session = next.group.snapshot.session_id;
         let previous_admission = book.admissions.get(key).copied();
         let cursor = next.group.cursor();
         book.entries.insert(key.clone(), next);
-        if new_session {
-            book.last_session = session;
-        }
+        book.last_session = book.last_session.max(session);
         self.reproject(&mut state, ProjectionChange::Passive, None, None)?;
         self.publish_replaced_group(&state, key, previous_admission);
         self.publish_connection_status(&mut state);
@@ -1274,6 +1458,21 @@ impl VoiceStateStore {
         next: CollectionProjection,
         version: VoiceCollectionVersion,
         updated: Option<&ConnectionKey>,
+    ) {
+        self.publish_projection_many(
+            state,
+            next,
+            version,
+            updated.map_or(&[], std::slice::from_ref),
+        );
+    }
+
+    fn publish_projection_many(
+        &self,
+        state: &mut State,
+        next: CollectionProjection,
+        version: VoiceCollectionVersion,
+        updated: &[ConnectionKey],
     ) {
         let event = state.connections.apply_projection(next, version, updated);
         (self.publish_collection)(CollectionVoiceEvent::Collection {

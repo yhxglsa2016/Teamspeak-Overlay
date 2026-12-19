@@ -823,6 +823,14 @@ pub(super) fn decode_message_object(
 pub(super) fn decode_chunk_fields(
     object: &Map<String, Value>,
 ) -> Result<(u32, u32, String), ProtocolError> {
+    let (chunk_index, total_chunks) = decode_chunk_position(object)?;
+    let data = string_field(object, "data")?.to_owned();
+    Ok((chunk_index, total_chunks, data))
+}
+
+pub(super) fn decode_chunk_position(
+    object: &Map<String, Value>,
+) -> Result<(u32, u32), ProtocolError> {
     let chunk_index = u32_field(object, "chunkIndex")?;
     let total_chunks = u32_field(object, "totalChunks")?;
     if total_chunks == 0 || total_chunks > MAX_SNAPSHOT_CHUNKS {
@@ -831,8 +839,7 @@ pub(super) fn decode_chunk_fields(
     if chunk_index >= total_chunks {
         return Err(ProtocolError::InvalidField("chunkIndex"));
     }
-    let data = string_field(object, "data")?.to_owned();
-    Ok((chunk_index, total_chunks, data))
+    Ok((chunk_index, total_chunks))
 }
 
 pub fn decode_frame(line: &[u8]) -> Result<Message, ProtocolError> {
