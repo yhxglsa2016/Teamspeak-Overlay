@@ -626,7 +626,7 @@ pub(super) fn decode_snapshot_json(text: &str) -> Result<Value, ProtocolError> {
 fn avatar_hint(value: &Value) -> Option<String> {
     value
         .as_str()
-        .filter(|path| path.len() == 96)
+        .filter(|path| matches!(path.len(), 56 | 96))
         .map(str::to_owned)
 }
 

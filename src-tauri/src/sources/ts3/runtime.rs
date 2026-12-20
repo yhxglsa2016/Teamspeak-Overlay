@@ -326,7 +326,10 @@ impl Ts3Runtime {
         };
         let scope = avatar_scope(&group, client);
         if hint.is_some() {
-            self.avatars.invalidate(&scope);
+            // A replacement reserves its slot below and compares against the old bytes.
+            if hint == Some(None) {
+                self.avatars.invalidate(&scope);
+            }
             if let Some(patch) = &mut delta.patch {
                 patch.avatar_hash = PatchField::Null;
             }
@@ -350,6 +353,7 @@ impl Ts3Runtime {
             .avatars
             .refresh(Arc::clone(&store), scope.clone(), hint)
         else {
+            self.avatars.invalidate(&scope);
             return;
         };
         let avatars = Arc::clone(&self.avatars);

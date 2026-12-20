@@ -2884,3 +2884,54 @@ fn same_client_id_across_ready_connections_keeps_whisper_isolated() {
     );
     assert_ne!(session.mic_evidence(2), MicEvidence::High);
 }
+
+#[test]
+fn server_avatar_updates_distinguish_missing_clear_and_new_checksum() {
+    let raw = "A1".repeat(16);
+    let check = crate::avatar::Checksum::parse(&raw).unwrap();
+    for (properties, expected) in [
+        (json!({}), None),
+        (json!({"flagAvatar":""}), Some(None)),
+        (json!({"flagAvatar":raw}), Some(Some(check))),
+    ] {
+        let ProtocolEvent::ClientPropertiesUpdated(event) = parsed_event(
+            json!({"type":"clientPropertiesUpdated","payload":{"connectionId":3,"clientId":1,"properties":properties}}),
+        ) else {
+            panic!()
+        };
+        assert_eq!(event.properties.avatar, expected);
+    }
+    for (flag, expected) in [(raw, Some(check)), (String::new(), None)] {
+        let ProtocolEvent::ClientSelfPropertyUpdated(event) = parsed_event(
+            json!({"type":"clientSelfPropertyUpdated","payload":{"connectionId":3,"flag":"flagAvatar","properties":{"flagAvatar":flag}}}),
+        ) else {
+            panic!()
+        };
+        assert_eq!(event.flag, SelfPropertyFlag::Avatar(expected));
+    }
+}
+
+#[test]
+fn avatar_survives_unrelated_events_and_is_cleared_by_self_update() {
+    let (mut session, store, _) = replay_fixture("smoke/already-joined.json");
+    let raw = "ab".repeat(16);
+    let update = |properties: Value| json!({"type":"clientPropertiesUpdated","payload":{"connectionId":1,"clientId":2,"properties":properties}});
+    apply_frame(&mut session, &store, update(json!({"flagAvatar":raw})), 100);
+    let version = snapshot(&store).members[0].avatar_hash.clone().unwrap();
+    assert!(version.starts_with("av-"));
+    assert!(!serde_json::to_string(&snapshot(&store))
+        .unwrap()
+        .contains(&raw));
+    apply_frame(&mut session, &store, update(json!({"away":true})), 101);
+    assert_eq!(
+        snapshot(&store).members[0].avatar_hash.as_ref(),
+        Some(&version)
+    );
+    apply_frame(
+        &mut session,
+        &store,
+        json!({"type":"clientSelfPropertyUpdated","payload":{"connectionId":1,"flag":"flagAvatar","properties":{"flagAvatar":""}}}),
+        102,
+    );
+    assert!(snapshot(&store).members[0].avatar_hash.is_none());
+}
