@@ -862,16 +862,17 @@ async fn v2_local_avatar_changes_clear_leave_and_do_not_survive_id_or_session_re
     let hint = format!(r"{server}\clients\{file}");
     let clients = root.path().join(&server).join("clients");
     std::fs::create_dir_all(&clients).unwrap();
-    let write_avatar = |color| {
-        let file = std::fs::File::create(clients.join(&file)).unwrap();
+    let write_avatar = |name, color| {
+        let file = std::fs::File::create(clients.join(name)).unwrap();
         image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb(color)))
             .write_to(&mut std::io::BufWriter::new(file), image::ImageFormat::Png)
             .unwrap();
     };
-    write_avatar([20, 25, 50]);
-    let h = Harness::with_avatars(Arc::new(crate::avatar::AvatarService::with_test_root(
+    write_avatar(file.as_str(), [20, 25, 50]);
+    let avatars = Arc::new(crate::avatar::AvatarService::with_test_root(
         root.path().to_owned(),
-    )));
+    ));
+    let h = Harness::with_avatars(Arc::clone(&avatars));
     let mut plugin = Peer::connect(&h.server, Version::V2).await;
     let session_id = plugin.auth().await;
     let mut frames = Frames::new(&session_id);
@@ -900,7 +901,7 @@ async fn v2_local_avatar_changes_clear_leave_and_do_not_survive_id_or_session_re
     h.wait(|| avatar().is_some()).await;
     let first = avatar().unwrap();
     assert!(first.starts_with("av-"));
-    write_avatar([10, 100, 5]);
+    write_avatar(file.as_str(), [10, 100, 5]);
     let update = |hint| {
         ConnectionData::Delta(DeltaPayload {
             kind: DeltaKind::MemberUpdate,
@@ -919,6 +920,40 @@ async fn v2_local_avatar_changes_clear_leave_and_do_not_survive_id_or_session_re
         .send_v2(frames.frame(11, 1, update(Some(hint.clone()))))
         .await;
     h.wait(|| avatar().is_some_and(|version| version != first))
+        .await;
+    let second = avatar().unwrap();
+    let zero_suffix = "avatar_";
+    write_avatar(zero_suffix, [0, 0, 255]);
+    let zero_suffix_hint = format!(r"{server}\clients\{zero_suffix}");
+    let snapshot = group().unwrap();
+    let scope = crate::avatar::AvatarScope {
+        connection: snapshot.key,
+        session: snapshot.snapshot.session_id.0,
+        member: snapshot
+            .snapshot
+            .members
+            .into_iter()
+            .find(|member| !member.is_self)
+            .unwrap()
+            .id,
+    };
+    assert!(avatars.has_version(&scope, &second));
+    assert!(avatars
+        .refresh(
+            Arc::clone(&h.store),
+            scope.clone(),
+            zero_suffix_hint.clone()
+        )
+        .is_none());
+    plugin
+        .send_v2(frames.frame(11, 1, update(Some(zero_suffix_hint))))
+        .await;
+    h.wait(|| avatar().is_none()).await;
+    assert!(!avatars.has_version(&scope, &second));
+    plugin
+        .send_v2(frames.frame(11, 1, update(Some(hint.clone()))))
+        .await;
+    h.wait(|| avatar().is_some_and(|version| version != second))
         .await;
     plugin.send_v2(frames.frame(11, 1, update(None))).await;
     h.wait(|| avatar().is_none()).await;

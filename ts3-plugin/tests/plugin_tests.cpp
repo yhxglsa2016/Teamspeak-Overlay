@@ -1157,6 +1157,17 @@ void testPassiveAvatarLifecycle() {
     event = harness.state.tryNextEvent();
     check(event && event->delta && event->delta->properties->avatarCacheHint == hint,
           "same-name replacement triggers another refresh");
+    const std::string zeroSuffix = path.substr(0, path.size() - 40);
+    report(zeroSuffix.c_str());
+    event = harness.state.tryNextEvent();
+    check(event && event->delta && event->delta->properties->avatarCacheHint &&
+              !*event->delta->properties->avatarCacheHint &&
+              !memberById(harness.state.snapshot(), 2).avatarCacheHint,
+          "a zero-suffix callback clears the old hint and never forwards the path");
+    report(path.c_str());
+    event = harness.state.tryNextEvent();
+    check(event && event->delta && event->delta->properties->avatarCacheHint == hint,
+          "a later recognized callback restores the hint");
     report(nullptr);
     event = harness.state.tryNextEvent();
     check(event && event->delta && event->delta->properties->avatarCacheHint &&
