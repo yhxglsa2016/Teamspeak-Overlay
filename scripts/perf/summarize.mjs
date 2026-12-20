@@ -188,17 +188,23 @@ export function summarizeWorkload(workload, timingWindow = null) {
 
 export function summarizePipeline(rows, startUs = 0, endUs = Infinity) {
   const store = rows.filter((row) => row.point === "store");
-  const starts = new Map(store.filter((row) => row.kind === "talk_start").map((row) => [row.seq, row]));
+  const talkStarts = store.filter((row) => row.kind === "talk_start");
+  const starts = new Map();
+  const ambiguous = new Set();
+  for (const row of talkStarts) {
+    if (starts.has(row.seq)) ambiguous.add(row.seq);
+    else starts.set(row.seq, row);
+  }
   const inWindow = (row) => {
     const receivedUs = Number(row.received_us ?? 0);
     return receivedUs >= startUs && receivedUs < endUs;
   };
-  const startsInWindow = [...starts.values()].filter(inWindow).length;
+  const startsInWindow = talkStarts.filter(inWindow).length;
   const frames = new Map();
   const seen = new Set();
   let invalidFrames = 0;
   for (const row of rows.filter((row) => row.point === "frame")) {
-    if (!starts.has(row.seq) || seen.has(row.seq)) {
+    if (!starts.has(row.seq) || ambiguous.has(row.seq) || seen.has(row.seq)) {
       invalidFrames++;
       continue;
     }
@@ -213,15 +219,16 @@ export function summarizePipeline(rows, startUs = 0, endUs = Infinity) {
     })),
     deltaToStoreMs: percentiles(store.filter((row) => row.kind !== "snapshot" && inWindow(row))
       .map((row) => Number(row.elapsed_us) / 1000)),
-    totalTalkStartsPublished: starts.size,
+    totalTalkStartsPublished: talkStarts.length,
     talkStartsPublished: startsInWindow,
     startsWithoutFrame: startsInWindow - frameTiming.count,
     timingWindowUs: Number.isFinite(endUs) ? { start: startUs, end: endUs } : null,
     invalidFrames,
+    ambiguousStartSequences: ambiguous.size,
     frameMs: {
       ...frameTiming,
       limit: 50,
-      result: frameTiming.count === 0 || invalidFrames > 0 ? "incomplete" :
+      result: frameTiming.count === 0 || invalidFrames > 0 || ambiguous.size > 0 ? "incomplete" :
         frameTiming.p95 < 50 ? "within-limit-for-observed-frames" : "over-limit",
     },
   };
@@ -256,13 +263,16 @@ async function summarize(directory) {
     };
   }
   const summarizedWorkload = summarizeWorkload(workload, timingWindow);
-  if (pipeline?.frameMs.count === 0 && run.scenario === "Active20") {
+  if (pipeline?.frameMs.count === 0 && pipeline.ambiguousStartSequences === 0 && run.scenario === "Active20") {
     throw new Error("No committed start-of-talk frame was sampled");
   }
   await writeFile(
     join(directory, "summary.json"),
     JSON.stringify({ run, process, workload: summarizedWorkload, pipeline }, null, 2) + "\n",
   );
+  if (pipeline?.ambiguousStartSequences > 0) {
+    throw new Error("Ambiguous start-of-talk sequences; repeat the sample");
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

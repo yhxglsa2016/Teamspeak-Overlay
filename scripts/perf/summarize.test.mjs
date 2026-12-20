@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -54,6 +54,25 @@ test("warmup events are retained in the Store count and excluded from window tim
   equal(result.deltaToStoreMs.count, 1);
   equal(result.frameMs.count, 1);
   equal(result.frameMs.p95, 5);
+});
+
+test("a reused Bridge sequence cannot pair frames across a reconnect", () => {
+  const result = summarizePipeline([
+    { point: "store", kind: "talk_start", seq: "7", received_us: "95", elapsed_us: "20" },
+    { point: "store", kind: "talk_start", seq: "7", received_us: "105", elapsed_us: "20" },
+    { point: "frame", seq: "7", elapsed_us: "1000" },
+    { point: "frame", seq: "7", elapsed_us: "2000" },
+    { point: "store", kind: "talk_start", seq: "8", received_us: "110", elapsed_us: "20" },
+    { point: "frame", seq: "8", elapsed_us: "6000" },
+  ], 100, 200);
+  equal(result.ambiguousStartSequences, 1);
+  equal(result.totalTalkStartsPublished, 3);
+  equal(result.talkStartsPublished, 2);
+  equal(result.startsWithoutFrame, 1);
+  equal(result.invalidFrames, 2);
+  equal(result.frameMs.count, 1);
+  equal(result.frameMs.p95, 6);
+  equal(result.frameMs.result, "incomplete");
 });
 
 function processRow(elapsed, interval, overrides = {}) {
@@ -206,7 +225,7 @@ test("legacy capped workloads can report fewer timings than total rounds or only
   equal(explicitShortCount.burstRounds.complete, false);
 });
 
-test("Active20 summary rejects zero valid committed samples", () => {
+test("Active20 CLI rejects missing and ambiguous samples", () => {
   const directory = mkdtempSync(join(tmpdir(), "overlay-perf-"));
   try {
     const run = {
@@ -236,6 +255,18 @@ test("Active20 summary rejects zero valid committed samples", () => {
     writeFileSync(path, [...pipeline.slice(0, -1), "frame,1,talk_start,100,0,"].join("\n"));
     const success = spawnSync(process.execPath, [script, directory], { encoding: "utf8" });
     equal(success.status, 0, success.stderr);
+
+    writeFileSync(path, [
+      ...pipeline.slice(0, -1),
+      'store,1,talk_start,10,0,' + (start * 1000 + 1100),
+      "frame,1,talk_start,100,0,",
+    ].join("\n"));
+    const ambiguous = spawnSync(process.execPath, [script, directory], { encoding: "utf8" });
+    equal(ambiguous.status, 1);
+    equal(ambiguous.stderr.includes("Ambiguous start-of-talk sequences"), true);
+    const summary = JSON.parse(readFileSync(join(directory, "summary.json"), "utf8"));
+    equal(summary.pipeline.frameMs.result, "incomplete");
+    equal(summary.pipeline.ambiguousStartSequences, 1);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
