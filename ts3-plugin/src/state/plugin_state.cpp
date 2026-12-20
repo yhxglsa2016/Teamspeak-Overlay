@@ -818,10 +818,12 @@ void PluginState::onTalkStatusChange(std::uint64_t handler, int status, int rece
                 ? protocol::MicEvidence::High : protocol::MicEvidence::None;
         }
         // An ordinary stop can arrive while the same remote client is still
-        // whispering to us. Preserve the prior state only with current SDK evidence.
+        // whispering to us. The aggregate talking flag can still be set when
+        // the per-whisper getter is false. Neither signal establishes a new whisper.
         if (!member->isSelf && status == STATUS_NOT_TALKING && received == 0 &&
             member->talkStatus == protocol::TalkStatus::Whispering &&
-            sdk_.receivingWhisper(handler, clientId).value_or(false)) {
+            (sdk_.receivingWhisper(handler, clientId).value_or(false) ||
+             sdk_.clientInt(handler, clientId, CLIENT_FLAG_TALKING) == 1)) {
             return {};
         }
         const bool whispering = received != 0 || (member->isSelf &&

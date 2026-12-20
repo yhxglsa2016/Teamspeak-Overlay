@@ -614,7 +614,7 @@ void testInitWithoutConnection() {
     noHandler.checkMemory("无 Handler 初始化");
 }
 
-void testReceivedWhisperSurvivesOrdinaryStop() {
+void checkReceivedWhisperSurvivesOrdinaryStop(bool sdkReportsReceiving) {
     Harness harness;
     configureStandardHandler(harness.fake);
     harness.state.initialize();
@@ -623,7 +623,7 @@ void testReceivedWhisperSurvivesOrdinaryStop() {
     harness.now = 1300;
     harness.state.onTalkStatusChange(7, STATUS_TALKING, 0, 9);
     harness.now = 1400;
-    sender.receivingWhisper = 1;
+    sender.receivingWhisper = sdkReportsReceiving ? 1 : 0;
     sender.talking = 1;
     harness.state.onTalkStatusChange(7, STATUS_TALKING, 1, 9);
     harness.clearEvents();
@@ -648,6 +648,11 @@ void testReceivedWhisperSurvivesOrdinaryStop() {
     harness.state.onTalkStatusChange(7, STATUS_TALKING, 0, 9);
     check(memberById(harness.state.snapshot(), 9).talkStatus == protocol::TalkStatus::Talking,
           "耳语结束后普通发言应恢复绿色");
+}
+
+void testReceivedWhisperSurvivesOrdinaryStop() {
+    checkReceivedWhisperSurvivesOrdinaryStop(true);
+    checkReceivedWhisperSurvivesOrdinaryStop(false);
 }
 
 void testTalkStatusEnumAndTimestamps() {
