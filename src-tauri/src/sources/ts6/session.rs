@@ -103,6 +103,7 @@ enum Phase {
 struct ChannelState {
     name: Option<String>,
     subscribed: Option<bool>,
+    listed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -114,6 +115,9 @@ struct ClientState {
     // Evidence is cleared on channel changes while row properties stay compatible.
     mic_input_muted: Option<bool>,
     confirmed_talk: bool,
+    // Only an explicit `isWhisper: true` start sets this latch; an ordinary
+    // talking update or missing/false `isWhisper` never infers whisper.
+    confirmed_whisper: bool,
     hardware_evidence: Option<bool>,
     deactivated_evidence: Option<bool>,
     disabled_evidence: Option<bool>,
@@ -137,6 +141,7 @@ impl ClientState {
             input_muted: false,
             mic_input_muted: None,
             confirmed_talk: false,
+            confirmed_whisper: false,
             hardware_evidence: None,
             deactivated_evidence: None,
             disabled_evidence: None,
@@ -169,6 +174,7 @@ impl ClientState {
         self.disabled_evidence = None;
         self.mic_input_muted = None;
         self.confirmed_talk = false;
+        self.confirmed_whisper = false;
     }
 
     fn revoke_conflicting_talk(&mut self) {
@@ -231,6 +237,7 @@ impl ClientState {
 
     fn apply_snapshot_properties(&mut self, patch: &PropertyUpdate) {
         self.apply_common_properties(patch);
+        self.confirmed_whisper = false;
         if let Some(talking) = patch.flag_talking {
             if !talking {
                 self.confirmed_talk = false;
@@ -257,14 +264,15 @@ impl ClientState {
 
     fn set_talking(&mut self, talking: bool, now_ms: u64) {
         if talking {
-            if self.talk_status == TalkStatus::Silent {
-                self.talk_status = TalkStatus::Talking;
-                self.talk_started_at_ms = Some(now_ms);
-            }
-        } else if self.talk_status != TalkStatus::Silent {
-            self.talk_status = TalkStatus::Silent;
-            self.talk_started_at_ms = None;
-            self.last_talk_ended_at_ms = Some(now_ms);
+            let target = if self.confirmed_whisper {
+                TalkStatus::Whispering
+            } else {
+                TalkStatus::Talking
+            };
+            self.set_talk_status(target, now_ms);
+        } else {
+            self.confirmed_whisper = false;
+            self.set_talk_status(TalkStatus::Silent, now_ms);
         }
     }
 
@@ -284,6 +292,7 @@ impl ClientState {
 
     fn reset_talk_state(&mut self) {
         self.confirmed_talk = false;
+        self.confirmed_whisper = false;
         self.talk_status = TalkStatus::Silent;
         self.talk_started_at_ms = None;
         self.last_talk_ended_at_ms = None;
@@ -295,6 +304,7 @@ struct ConnectionState {
     id: u64,
     status: Option<ConnectionStatus>,
     server_ready: bool,
+    ready_status_with_self: bool,
     self_client_id: Option<u64>,
     server_name: Option<String>,
     channels: BTreeMap<u64, ChannelState>,
@@ -310,6 +320,7 @@ impl ConnectionState {
             id,
             status: Some(ConnectionStatus::Connecting),
             server_ready: false,
+            ready_status_with_self: false,
             self_client_id: None,
             server_name: None,
             channels: BTreeMap::new(),
@@ -344,6 +355,7 @@ impl ConnectionState {
             id,
             status: status.known(),
             server_ready: active_snapshot,
+            ready_status_with_self: false,
             self_client_id: client_id,
             server_name,
             channels: channels
@@ -354,6 +366,7 @@ impl ConnectionState {
                         ChannelState {
                             name: channel.name,
                             subscribed: channel.subscribed,
+                            listed: true,
                         },
                     )
                 })
@@ -373,16 +386,19 @@ impl ConnectionState {
     }
 
     fn compute_phase(&self) -> Phase {
-        if !self.server_ready || !self.channels_received || !self.channels_subscribed {
+        if !self.server_ready || !self.channels_received {
             return Phase::Synchronizing;
         }
-        let Some(self_client_id) = self.self_client_id else {
+        let Some(channel_id) = self.self_channel_id() else {
             return Phase::Synchronizing;
         };
-        let Some(client) = self.clients.get(&self_client_id) else {
-            return Phase::Synchronizing;
-        };
-        if client.channel_id.is_some() {
+        if self.channels_subscribed
+            || (self.ready_status_with_self
+                && self
+                    .channels
+                    .get(&channel_id)
+                    .is_some_and(|channel| channel.listed))
+        {
             Phase::Ready
         } else {
             Phase::Synchronizing
@@ -808,6 +824,12 @@ impl Ts6Session {
             .is_some_and(ConnectionState::in_server)
     }
 
+    pub(crate) fn has_subscription_baseline(&self, id: u64) -> bool {
+        self.connections
+            .get(&id)
+            .is_some_and(|connection| connection.channels_subscribed)
+    }
+
     pub(crate) fn ready_count(&self) -> u64 {
         self.connections
             .values()
@@ -913,6 +935,11 @@ impl Ts6Session {
         if let Some(connection) = self.connections.get_mut(&id) {
             connection.status = Some(event.status);
             connection.server_ready = event.status == ConnectionStatus::Ready;
+            if !connection.server_ready {
+                connection.ready_status_with_self = false;
+            } else if let Some(self_client_id) = event.self_client_id {
+                connection.ready_status_with_self = self_client_id != 0;
+            }
             if let Some(self_client_id) = event.self_client_id {
                 connection.self_client_id = Some(self_client_id);
             }
@@ -995,6 +1022,12 @@ impl Ts6Session {
                 return;
             }
             if new_phase != Phase::Ready {
+                // Leaving Ready tears down the old voice session: stop state,
+                // confirmed whisper latches and microphone evidence must not
+                // survive into a later rebuild.
+                for client in connection.clients.values_mut() {
+                    client.reset_talk_state();
+                }
                 if let Some(client) = connection
                     .self_client_id
                     .and_then(|id| connection.clients.get_mut(&id))
@@ -1067,6 +1100,7 @@ impl Ts6Session {
                         ChannelState {
                             name: channel.name,
                             subscribed: channel.subscribed,
+                            listed: true,
                         },
                     )
                 })
@@ -1120,6 +1154,7 @@ impl Ts6Session {
             .or_insert(ChannelState {
                 name: None,
                 subscribed: None,
+                listed: false,
             });
         if let Some(name) = name {
             channel.name = Some(name);
@@ -1303,6 +1338,11 @@ impl Ts6Session {
                 None
             };
             if is_current && ready {
+                if was_in != now_in && !connection.channels_subscribed {
+                    // The legacy projection has no silent roster delta. The
+                    // connection projection still publishes the change as a delta.
+                    return vec![SessionOutput::Snapshot(self.build_view(now_ms))];
+                }
                 match (was_in, now_in) {
                     (false, true) => {
                         if let Some(member) = after_member {
@@ -1561,7 +1601,7 @@ impl Ts6Session {
                 .clients
                 .get(&event.client_id)
                 .map(|client| connection.member_from_client(client));
-            let target = if event.status == 0 {
+            let mut target = if event.status == 0 {
                 TalkStatus::Silent
             } else if event.is_whisper {
                 TalkStatus::Whispering
@@ -1569,6 +1609,16 @@ impl Ts6Session {
                 TalkStatus::Talking
             };
             if let Some(client) = connection.clients.get_mut(&event.client_id) {
+                if event.status == 0 {
+                    client.confirmed_whisper = false;
+                } else if event.is_whisper {
+                    client.confirmed_whisper = true;
+                } else if client.confirmed_whisper {
+                    // A same-member ordinary talking update belongs to the
+                    // same speech while no stop arrived; keep the confirmed
+                    // whisper instead of downgrading it to plain talking.
+                    target = TalkStatus::Whispering;
+                }
                 client.set_talk_status(target, now_ms);
                 client.confirmed_talk =
                     ready && target != TalkStatus::Silent && !client.input_blocked();

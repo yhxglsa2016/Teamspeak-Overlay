@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use crate::domain::{
-    ChannelActivityEvent, ChannelMember, DataSourceKind, DecimalId, SyncState, TalkStatus,
-    VoiceDeltaEvent, VoiceSnapshot,
+    ChannelActivityEvent, ChannelMember, DataSourceKind, DecimalId, MicEvidence, SyncState,
+    TalkStatus, VoiceDeltaEvent, VoiceSnapshot,
 };
 use crate::sources::ts6::session::{SessionOutput, Ts6Session};
 use crate::voice::{MemberChange, SessionReset, StoreError, VoiceEvent, VoiceStateStore};
@@ -845,7 +845,7 @@ fn replays_t601_t604_join_later_dual_server_and_isolates_tabs() {
                     assert_eq!(session.current_channel_id(), Some(2));
                     assert!(session.view(0).members.is_empty());
                 }
-                42 => {
+                41 | 42 => {
                     assert!(session.is_ready());
                     assert_eq!(session.current_connection_id(), Some(1));
                     assert_eq!(current.channel_id, Some(DecimalId(2)));
@@ -857,12 +857,7 @@ fn replays_t601_t604_join_later_dual_server_and_isolates_tabs() {
                     assert!(session.is_ready());
                     assert_eq!(member_ids(&current), vec!["ts6:1:2", "ts6:1:3", "ts6:1:4"]);
                 }
-                111 => {
-                    assert_eq!(session.current_connection_id(), Some(1));
-                    assert!(session.is_ready());
-                    assert!(recorded_activities(recorded).is_empty());
-                }
-                128 => {
+                111 | 128 => {
                     assert_eq!(session.current_connection_id(), Some(8));
                     assert!(session.is_ready());
                     assert_eq!(current.connection_id, Some(DecimalId(8)));
@@ -1304,7 +1299,9 @@ fn syncing_member_changes_are_silent_and_property_updates_preserve_missing_field
         ),
         (
             8,
-            json!({"type": "connectStatusChanged", "payload": {"connectionId": 1, "status": 4, "info": {"clientId": 1}}}),
+            // An earlier status supplied the identity. Without confirmation in
+            // status 4, the staged data still waits for explicit subscription.
+            json!({"type": "connectStatusChanged", "payload": {"connectionId": 1, "status": 4}}),
         ),
     ] {
         let outputs = apply_frame(&mut session, &store, frame, now_ms);
@@ -2288,4 +2285,602 @@ fn dual_ready_servers_switch_on_self_channel_move_mic_activation_or_self_talk_on
         TalkStatus::Talking
     );
     assert!(recorded_activities(&recorded).is_empty());
+}
+
+fn single_server_whisper_auth(peer_talking: bool) -> Value {
+    json!({
+        "type": "auth",
+        "status": {"code": 0, "message": "ok"},
+        "payload": {
+            "currentConnectionId": 1,
+            "connections": [{
+                "id": 1,
+                "clientId": 1,
+                "status": 4,
+                "properties": {"name": "Srv"},
+                "channelInfos": {
+                    "rootChannels": [
+                        {"id": "10", "parentId": "0", "properties": {"name": "RoomA"}},
+                        {"id": "20", "parentId": "0", "properties": {"name": "RoomB"}}
+                    ]
+                },
+                "clientInfos": [
+                    {
+                        "id": 1,
+                        "channelId": "10",
+                        "properties": {
+                            "nickname": "Self",
+                            "inputHardware": true,
+                            "inputDeactivated": false,
+                            "inputMuted": false
+                        }
+                    },
+                    {
+                        "id": 2,
+                        "channelId": "10",
+                        "properties": {
+                            "nickname": "Alice",
+                            "flagTalking": peer_talking,
+                            "inputHardware": true,
+                            "inputDeactivated": false
+                        }
+                    }
+                ]
+            }]
+        }
+    })
+}
+
+fn talk_frame(connection_id: u64, client_id: u64, status: u8, is_whisper: Value) -> Value {
+    json!({
+        "type": "talkStatusChanged",
+        "payload": {
+            "connectionId": connection_id,
+            "clientId": client_id,
+            "status": status,
+            "isWhisper": is_whisper
+        }
+    })
+}
+
+#[test]
+fn confirmed_whisper_survives_same_member_ordinary_updates_until_stop() {
+    let (store, _recorded) = new_store();
+    let mut session = Ts6Session::new();
+    apply_frame(&mut session, &store, single_server_whisper_auth(false), 1);
+
+    // Probe sequence: confirmed whisper start, ~70ms later ordinary start, ~28ms later stop.
+    apply_frame(&mut session, &store, talk_frame(1, 2, 1, json!(true)), 10);
+    let whisper = member_by_id(&snapshot(&store), "ts6:1:2").clone();
+    assert_eq!(whisper.talk_status, TalkStatus::Whispering);
+    assert_eq!(whisper.talk_started_at_ms, Some(10));
+    assert_eq!(whisper.last_talk_ended_at_ms, None);
+
+    let outputs = apply_frame(&mut session, &store, talk_frame(1, 2, 1, json!(false)), 80);
+    assert!(outputs.is_empty(), "普通事件不得覆盖已确认耳语");
+    let kept = member_by_id(&snapshot(&store), "ts6:1:2").clone();
+    assert_eq!(kept.talk_status, TalkStatus::Whispering);
+    assert_eq!(kept.talk_started_at_ms, Some(10));
+    assert_eq!(kept.last_talk_ended_at_ms, None);
+
+    // Ordinary property updates for the same member also keep the confirmed whisper.
+    let outputs = apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "clientPropertiesUpdated",
+            "payload": {"connectionId": 1, "clientId": 2, "properties": {"flagTalking": true}}
+        }),
+        85,
+    );
+    assert!(outputs.is_empty());
+    assert_eq!(
+        member_by_id(&snapshot(&store), "ts6:1:2").talk_status,
+        TalkStatus::Whispering
+    );
+
+    let outputs = apply_frame(&mut session, &store, talk_frame(1, 2, 0, json!(false)), 100);
+    assert_eq!(outputs.len(), 1);
+    let stopped = member_by_id(&snapshot(&store), "ts6:1:2").clone();
+    assert_eq!(stopped.talk_status, TalkStatus::Silent);
+    assert_eq!(stopped.talk_started_at_ms, None);
+    assert_eq!(stopped.last_talk_ended_at_ms, Some(100));
+
+    // A stopped whisper never leaks into the next ordinary speech.
+    apply_frame(&mut session, &store, talk_frame(1, 2, 1, json!(false)), 110);
+    let talking = member_by_id(&snapshot(&store), "ts6:1:2").clone();
+    assert_eq!(talking.talk_status, TalkStatus::Talking);
+    assert_eq!(talking.talk_started_at_ms, Some(110));
+    apply_frame(&mut session, &store, talk_frame(1, 2, 0, json!(false)), 120);
+
+    // Missing isWhisper defaults to ordinary talking, never whisper.
+    apply_frame(&mut session, &store, talk_frame(1, 2, 1, Value::Null), 130);
+    assert_eq!(
+        member_by_id(&snapshot(&store), "ts6:1:2").talk_status,
+        TalkStatus::Talking
+    );
+    let outputs = apply_frame(&mut session, &store, talk_frame(1, 2, 1, Value::Null), 140);
+    assert!(outputs.is_empty());
+    assert_eq!(
+        member_by_id(&snapshot(&store), "ts6:1:2").talk_status,
+        TalkStatus::Talking
+    );
+    apply_frame(&mut session, &store, talk_frame(1, 2, 0, json!(false)), 150);
+
+    // A stop frame always ends speech even if its isWhisper field is true.
+    apply_frame(&mut session, &store, talk_frame(1, 2, 1, json!(true)), 160);
+    assert_eq!(
+        member_by_id(&snapshot(&store), "ts6:1:2").talk_status,
+        TalkStatus::Whispering
+    );
+    apply_frame(&mut session, &store, talk_frame(1, 2, 0, json!(true)), 170);
+    assert_eq!(
+        member_by_id(&snapshot(&store), "ts6:1:2").talk_status,
+        TalkStatus::Silent
+    );
+
+    // Self outgoing whisper keeps high-confidence evidence across ordinary updates.
+    apply_frame(&mut session, &store, talk_frame(1, 1, 1, json!(true)), 200);
+    assert_eq!(
+        member_by_id(&snapshot(&store), "ts6:1:1").talk_status,
+        TalkStatus::Whispering
+    );
+    assert_eq!(session.mic_evidence(1), MicEvidence::High);
+    let outputs = apply_frame(&mut session, &store, talk_frame(1, 1, 1, json!(false)), 260);
+    assert!(outputs.is_empty());
+    assert_eq!(
+        member_by_id(&snapshot(&store), "ts6:1:1").talk_status,
+        TalkStatus::Whispering
+    );
+    assert_eq!(session.mic_evidence(1), MicEvidence::High);
+    apply_frame(&mut session, &store, talk_frame(1, 1, 0, json!(false)), 300);
+    assert_eq!(
+        member_by_id(&snapshot(&store), "ts6:1:1").talk_status,
+        TalkStatus::Silent
+    );
+    assert_ne!(session.mic_evidence(1), MicEvidence::High);
+    apply_frame(&mut session, &store, talk_frame(1, 1, 1, json!(false)), 310);
+    assert_eq!(
+        member_by_id(&snapshot(&store), "ts6:1:1").talk_status,
+        TalkStatus::Talking
+    );
+}
+
+#[test]
+fn ordinary_continuous_talk_and_restart_after_stop_never_inherit_whisper() {
+    let (store, _recorded) = new_store();
+    let mut session = Ts6Session::new();
+    apply_frame(&mut session, &store, single_server_whisper_auth(false), 1);
+
+    // Continuous ordinary talking, including frames with missing/absent/false isWhisper.
+    let first = apply_frame(&mut session, &store, talk_frame(1, 2, 1, json!(false)), 10);
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        member_by_id(&snapshot(&store), "ts6:1:2").talk_status,
+        TalkStatus::Talking
+    );
+    for (now_ms, frame) in [
+        (40, talk_frame(1, 2, 1, json!(false))),
+        (70, talk_frame(1, 2, 1, Value::Null)),
+        (
+            100,
+            json!({
+                "type": "talkStatusChanged",
+                "payload": {"connectionId": 1, "clientId": 2, "status": 1}
+            }),
+        ),
+        (
+            110,
+            json!({
+                "type": "talkStatusChanged",
+                "payload": {"connectionId": 1, "clientId": 2, "status": 1, "isWhisper": false}
+            }),
+        ),
+    ] {
+        let outputs = apply_frame(&mut session, &store, frame, now_ms);
+        assert!(outputs.is_empty(), "连续普通发言不得产生耳语或重复变更");
+        let member = member_by_id(&snapshot(&store), "ts6:1:2").clone();
+        assert_eq!(member.talk_status, TalkStatus::Talking);
+        assert_eq!(member.talk_started_at_ms, Some(10));
+        assert_eq!(member.last_talk_ended_at_ms, None);
+    }
+    let outputs = apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "clientPropertiesUpdated",
+            "payload": {"connectionId": 1, "clientId": 2, "properties": {"flagTalking": true}}
+        }),
+        115,
+    );
+    assert!(outputs.is_empty());
+    assert_eq!(
+        member_by_id(&snapshot(&store), "ts6:1:2").talk_status,
+        TalkStatus::Talking
+    );
+    apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "clientPropertiesUpdated",
+            "payload": {"connectionId": 1, "clientId": 2, "properties": {"flagTalking": false}}
+        }),
+        120,
+    );
+    let stopped = member_by_id(&snapshot(&store), "ts6:1:2").clone();
+    assert_eq!(stopped.talk_status, TalkStatus::Silent);
+    assert_eq!(stopped.last_talk_ended_at_ms, Some(120));
+
+    // Explicit stop ends a confirmed whisper; a restart is ordinary talking again.
+    apply_frame(&mut session, &store, talk_frame(1, 2, 1, json!(true)), 130);
+    assert_eq!(
+        member_by_id(&snapshot(&store), "ts6:1:2").talk_status,
+        TalkStatus::Whispering
+    );
+    apply_frame(&mut session, &store, talk_frame(1, 2, 0, json!(false)), 140);
+    assert_eq!(
+        member_by_id(&snapshot(&store), "ts6:1:2").talk_status,
+        TalkStatus::Silent
+    );
+    let restart = apply_frame(&mut session, &store, talk_frame(1, 2, 1, json!(false)), 150);
+    assert_eq!(restart.len(), 1);
+    for (now_ms, frame) in [
+        (180, talk_frame(1, 2, 1, json!(false))),
+        (190, talk_frame(1, 2, 1, Value::Null)),
+        (
+            200,
+            json!({
+                "type": "talkStatusChanged",
+                "payload": {"connectionId": 1, "clientId": 2, "status": 1}
+            }),
+        ),
+    ] {
+        let outputs = apply_frame(&mut session, &store, frame, now_ms);
+        assert!(outputs.is_empty());
+        let member = member_by_id(&snapshot(&store), "ts6:1:2").clone();
+        assert_eq!(member.talk_status, TalkStatus::Talking);
+        assert_eq!(member.talk_started_at_ms, Some(150));
+        assert_eq!(member.last_talk_ended_at_ms, Some(140));
+    }
+    apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "clientPropertiesUpdated",
+            "payload": {"connectionId": 1, "clientId": 2, "properties": {"flagTalking": true}}
+        }),
+        210,
+    );
+    assert_eq!(
+        member_by_id(&snapshot(&store), "ts6:1:2").talk_status,
+        TalkStatus::Talking
+    );
+}
+
+#[test]
+fn missed_stop_keeps_confirmed_whisper_until_next_stop_or_boundary() {
+    let (store, _recorded) = new_store();
+    let mut session = Ts6Session::new();
+    apply_frame(&mut session, &store, single_server_whisper_auth(false), 1);
+
+    // Residual limitation: if the protocol never delivers status === 0,
+    // the confirmed whisper latch must not invent a stop from elapsed time or
+    // from later ordinary/missing updates; it stays Whispering until a real
+    // stop frame or channel/session boundary clears it.
+    apply_frame(&mut session, &store, talk_frame(1, 2, 1, json!(true)), 10);
+    assert_eq!(
+        member_by_id(&snapshot(&store), "ts6:1:2").talk_status,
+        TalkStatus::Whispering
+    );
+    for (now_ms, frame) in [
+        (80, talk_frame(1, 2, 1, json!(false))),
+        (200, talk_frame(1, 2, 1, json!(false))),
+        (400, talk_frame(1, 2, 1, Value::Null)),
+        (
+            500,
+            json!({
+                "type": "talkStatusChanged",
+                "payload": {"connectionId": 1, "clientId": 2, "status": 1}
+            }),
+        ),
+    ] {
+        let outputs = apply_frame(&mut session, &store, frame, now_ms);
+        assert!(outputs.is_empty());
+        let member = member_by_id(&snapshot(&store), "ts6:1:2").clone();
+        assert_eq!(member.talk_status, TalkStatus::Whispering);
+        assert_eq!(member.talk_started_at_ms, Some(10));
+        assert_eq!(member.last_talk_ended_at_ms, None);
+    }
+    let outputs = apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "clientPropertiesUpdated",
+            "payload": {"connectionId": 1, "clientId": 2, "properties": {"flagTalking": true}}
+        }),
+        520,
+    );
+    assert!(outputs.is_empty());
+    assert_eq!(
+        member_by_id(&snapshot(&store), "ts6:1:2").talk_status,
+        TalkStatus::Whispering
+    );
+
+    // The next explicit stop (or channel/session rebuild) clears the latch.
+    apply_frame(&mut session, &store, talk_frame(1, 2, 0, json!(false)), 600);
+    let stopped = member_by_id(&snapshot(&store), "ts6:1:2").clone();
+    assert_eq!(stopped.talk_status, TalkStatus::Silent);
+    assert_eq!(stopped.last_talk_ended_at_ms, Some(600));
+}
+
+#[test]
+fn whisper_state_clears_on_channel_switch_and_connection_rebuild() {
+    let (store, _recorded) = new_store();
+    let mut session = Ts6Session::new();
+    apply_frame(&mut session, &store, single_server_whisper_auth(false), 1);
+
+    // Self channel switch clears every member's stale talk/whisper state silently.
+    apply_frame(&mut session, &store, talk_frame(1, 2, 1, json!(true)), 10);
+    assert_eq!(
+        member_by_id(&snapshot(&store), "ts6:1:2").talk_status,
+        TalkStatus::Whispering
+    );
+    apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "clientMoved",
+            "payload": {"connectionId": 1, "clientId": 1, "newChannelId": "20", "oldChannelId": "10"}
+        }),
+        20,
+    );
+    apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "clientMoved",
+            "payload": {"connectionId": 1, "clientId": 1, "newChannelId": "10", "oldChannelId": "20"}
+        }),
+        30,
+    );
+    let after_self_switch = member_by_id(&snapshot(&store), "ts6:1:2").clone();
+    assert_eq!(after_self_switch.talk_status, TalkStatus::Silent);
+    assert_eq!(after_self_switch.talk_started_at_ms, None);
+    assert_eq!(after_self_switch.last_talk_ended_at_ms, None);
+
+    // Another member moving channels drops its confirmed whisper latch.
+    apply_frame(&mut session, &store, talk_frame(1, 2, 1, json!(true)), 40);
+    apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "clientMoved",
+            "payload": {"connectionId": 1, "clientId": 2, "newChannelId": "20", "oldChannelId": "10"}
+        }),
+        50,
+    );
+    apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "clientMoved",
+            "payload": {"connectionId": 1, "clientId": 2, "newChannelId": "10", "oldChannelId": "20"}
+        }),
+        60,
+    );
+    let rejoined = member_by_id(&snapshot(&store), "ts6:1:2").clone();
+    assert_eq!(rejoined.talk_status, TalkStatus::Silent);
+    assert_eq!(rejoined.talk_started_at_ms, None);
+    assert_eq!(rejoined.last_talk_ended_at_ms, None);
+    // A subsequent ordinary start is talking, not stale whisper.
+    apply_frame(&mut session, &store, talk_frame(1, 2, 1, json!(false)), 70);
+    assert_eq!(
+        member_by_id(&snapshot(&store), "ts6:1:2").talk_status,
+        TalkStatus::Talking
+    );
+
+    // Connection leaving Ready and returning rebuilds a clean voice session.
+    apply_frame(&mut session, &store, talk_frame(1, 2, 1, json!(true)), 80);
+    assert_eq!(
+        member_by_id(&snapshot(&store), "ts6:1:2").talk_status,
+        TalkStatus::Whispering
+    );
+    let leaving = apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "connectStatusChanged",
+            "payload": {"connectionId": 1, "status": 2, "info": {"clientId": 1}}
+        }),
+        90,
+    );
+    assert!(matches!(leaving.as_slice(), [SessionOutput::Reset(_)]));
+    let rebuilt = apply_frame(
+        &mut session,
+        &store,
+        json!({
+            "type": "connectStatusChanged",
+            "payload": {"connectionId": 1, "status": 4, "info": {"clientId": 1}}
+        }),
+        100,
+    );
+    assert!(matches!(rebuilt.as_slice(), [SessionOutput::Snapshot(_)]));
+    let after_rebuild = member_by_id(&snapshot(&store), "ts6:1:2").clone();
+    assert_eq!(after_rebuild.talk_status, TalkStatus::Silent);
+    assert_eq!(after_rebuild.talk_started_at_ms, None);
+    assert_eq!(after_rebuild.last_talk_ended_at_ms, None);
+
+    // An auth snapshot rebuild never infers whisper from an ordinary flagTalking value.
+    apply_frame(&mut session, &store, talk_frame(1, 2, 1, json!(true)), 110);
+    apply_frame(&mut session, &store, single_server_whisper_auth(true), 120);
+    let after_auth = member_by_id(&snapshot(&store), "ts6:1:2").clone();
+    assert_eq!(after_auth.talk_status, TalkStatus::Talking);
+    assert_eq!(after_auth.talk_started_at_ms, None);
+    assert_eq!(after_auth.last_talk_ended_at_ms, None);
+}
+
+#[test]
+fn same_client_id_across_ready_connections_keeps_whisper_isolated() {
+    let mut session = Ts6Session::new();
+    let auth = json!({
+        "type": "auth",
+        "status": {"code": 0, "message": "ok"},
+        "payload": {
+            "currentConnectionId": 1,
+            "connections": [
+                {
+                    "id": 1,
+                    "clientId": 1,
+                    "status": 4,
+                    "properties": {"name": "ServerA"},
+                    "channelInfos": {
+                        "rootChannels": [{"id": "10", "parentId": "0", "properties": {"name": "RoomA"}}]
+                    },
+                    "clientInfos": [
+                        {
+                            "id": 1,
+                            "channelId": "10",
+                            "properties": {"nickname": "SelfA", "inputHardware": true, "inputDeactivated": false, "inputMuted": false}
+                        },
+                        {
+                            "id": 2,
+                            "channelId": "10",
+                            "properties": {"nickname": "PeerA", "inputHardware": true, "inputDeactivated": false}
+                        }
+                    ]
+                },
+                {
+                    "id": 2,
+                    "clientId": 1,
+                    "status": 4,
+                    "properties": {"name": "ServerB"},
+                    "channelInfos": {
+                        "rootChannels": [{"id": "20", "parentId": "0", "properties": {"name": "RoomB"}}]
+                    },
+                    "clientInfos": [
+                        {
+                            "id": 1,
+                            "channelId": "20",
+                            "properties": {"nickname": "SelfB", "inputHardware": true, "inputDeactivated": false, "inputMuted": false}
+                        },
+                        {
+                            "id": 2,
+                            "channelId": "20",
+                            "properties": {"nickname": "PeerB", "inputHardware": true, "inputDeactivated": false}
+                        }
+                    ]
+                }
+            ]
+        }
+    });
+    let _ = session
+        .handle_frame(1, &auth)
+        .expect("合成双服 auth 应当可解析");
+    assert_eq!(session.current_connection_id(), Some(1));
+
+    let member = |session: &Ts6Session, connection_id: u64, member_id: &str| -> ChannelMember {
+        session
+            .connection_view(Some(connection_id), 0)
+            .members
+            .into_iter()
+            .find(|member| member.id == member_id)
+            .unwrap_or_else(|| panic!("缺少成员 {member_id}"))
+    };
+
+    // Background server B inbound whisper: confirmed true updates B only.
+    let outputs = session
+        .handle_frame(10, &talk_frame(2, 2, 1, json!(true)))
+        .expect("耳语帧应当可解析");
+    assert!(outputs.is_empty());
+    assert_eq!(session.current_connection_id(), Some(1));
+    assert_eq!(
+        member(&session, 2, "ts6:2:2").talk_status,
+        TalkStatus::Whispering
+    );
+    assert_eq!(
+        member(&session, 1, "ts6:1:2").talk_status,
+        TalkStatus::Silent
+    );
+
+    // Same clientId ordinary event on B keeps B's confirmed whisper and leaves A untouched.
+    let outputs = session
+        .handle_frame(80, &talk_frame(2, 2, 1, json!(false)))
+        .expect("普通帧应当可解析");
+    assert!(outputs.is_empty());
+    assert_eq!(
+        member(&session, 2, "ts6:2:2").talk_status,
+        TalkStatus::Whispering
+    );
+    assert_eq!(
+        member(&session, 1, "ts6:1:2").talk_status,
+        TalkStatus::Silent
+    );
+
+    // Stop on B ends B only; A's same-numbered member remains silent.
+    let outputs = session
+        .handle_frame(100, &talk_frame(2, 2, 0, json!(false)))
+        .expect("停止帧应当可解析");
+    assert!(outputs.is_empty());
+    assert_eq!(
+        member(&session, 2, "ts6:2:2").talk_status,
+        TalkStatus::Silent
+    );
+    assert_eq!(
+        member(&session, 2, "ts6:2:2").last_talk_ended_at_ms,
+        Some(100)
+    );
+    assert_eq!(
+        member(&session, 1, "ts6:1:2").talk_status,
+        TalkStatus::Silent
+    );
+    assert_eq!(member(&session, 1, "ts6:1:2").last_talk_ended_at_ms, None);
+
+    // Background outbound whisper on B is confirmed true and preserves itself across ordinary start.
+    let outputs = session
+        .handle_frame(110, &talk_frame(2, 1, 1, json!(true)))
+        .expect("后台自身耳语帧应当可解析");
+    assert!(matches!(outputs.as_slice(), [SessionOutput::Reset(_)]));
+    assert_eq!(session.current_connection_id(), Some(2));
+    assert_eq!(
+        member(&session, 2, "ts6:2:1").talk_status,
+        TalkStatus::Whispering
+    );
+    assert_eq!(
+        member(&session, 1, "ts6:1:1").talk_status,
+        TalkStatus::Silent
+    );
+    assert_eq!(session.mic_evidence(2), MicEvidence::High);
+    assert_ne!(session.mic_evidence(1), MicEvidence::High);
+
+    let outputs = session
+        .handle_frame(170, &talk_frame(2, 1, 1, json!(false)))
+        .expect("后台自身普通帧应当可解析");
+    assert!(outputs.is_empty());
+    assert_eq!(
+        member(&session, 2, "ts6:2:1").talk_status,
+        TalkStatus::Whispering
+    );
+    assert_eq!(session.mic_evidence(2), MicEvidence::High);
+
+    // Missing isWhisper on A is ordinary talking for A's member, never whisper.
+    let _ = session
+        .handle_frame(180, &talk_frame(1, 2, 1, Value::Null))
+        .expect("缺失 isWhisper 帧应当可解析");
+    assert_eq!(
+        member(&session, 1, "ts6:1:2").talk_status,
+        TalkStatus::Talking
+    );
+    assert_eq!(
+        member(&session, 2, "ts6:2:2").talk_status,
+        TalkStatus::Silent
+    );
+
+    let _ = session
+        .handle_frame(200, &talk_frame(2, 1, 0, json!(false)))
+        .expect("后台自身停止帧应当可解析");
+    assert_eq!(
+        member(&session, 2, "ts6:2:1").talk_status,
+        TalkStatus::Silent
+    );
+    assert_ne!(session.mic_evidence(2), MicEvidence::High);
 }

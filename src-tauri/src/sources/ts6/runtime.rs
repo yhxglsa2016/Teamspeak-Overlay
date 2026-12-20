@@ -830,7 +830,12 @@ impl Driver {
             connection.cursor,
             ConnectionChange::Member(change),
             now,
-            ActivityDelivery::Immediate,
+            if self.session.has_subscription_baseline(id) {
+                ActivityDelivery::Immediate
+            } else {
+                // Late initial members and live joins use the same wire event.
+                ActivityDelivery::Silent
+            },
         )? {
             connection.cursor = commit.cursor;
         }
@@ -1400,6 +1405,25 @@ mod tests {
         assert_eq!(peer(&b).talk_status, TalkStatus::Whispering);
         assert_eq!(group(&b).mic_evidence, MicEvidence::None);
 
+        // Same clientId ordinary start/stop on B must not downgrade the confirmed
+        // whisper to plain talking nor touch A's identically numbered member.
+        send(
+            &mut driver,
+            json!({"type":"talkStatusChanged","payload":{
+                "connectionId":17,"clientId":2,"status":1,"isWhisper":false
+            }}),
+        );
+        assert_eq!(peer(&a).talk_status, TalkStatus::Silent);
+        assert_eq!(peer(&b).talk_status, TalkStatus::Whispering);
+        send(
+            &mut driver,
+            json!({"type":"talkStatusChanged","payload":{
+                "connectionId":17,"clientId":2,"status":0,"isWhisper":false
+            }}),
+        );
+        assert_eq!(peer(&a).talk_status, TalkStatus::Silent);
+        assert_eq!(peer(&b).talk_status, TalkStatus::Silent);
+
         let self_flag = |driver: &mut Driver, flag: &str, value: Value| {
             send(
                 driver,
@@ -1484,6 +1508,196 @@ mod tests {
         assert!(status.ready && status.syncing);
         assert_eq!(status.ready_connection_count, 1);
         assert_eq!(group(&a).mic_evidence, MicEvidence::None);
+    }
+
+    #[test]
+    fn def004_late_join_without_subscription_builds_a_silent_connection_baseline() {
+        use crate::domain::{MultiServerLayout, VoiceCollectionLayout};
+        use crate::voice::CollectionVoiceEvent;
+
+        let activity = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&activity);
+        let store = Arc::new(VoiceStateStore::with_collection_publisher(
+            |_| {},
+            move |event| {
+                if let CollectionVoiceEvent::Activity(event) = event {
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::to_value(event).unwrap());
+                }
+            },
+        ));
+        let coordinator = Arc::new(SourceCoordinator::new(Arc::clone(&store)));
+        coordinator.initialize().unwrap();
+        coordinator
+            .apply_voice_config(
+                DataSourceMode::Auto,
+                PreferredSource::Ts6,
+                VoiceCollectionLayout {
+                    multi_server: MultiServerLayout {
+                        enabled: true,
+                        ..MultiServerLayout::default()
+                    },
+                    ..VoiceCollectionLayout::default()
+                },
+            )
+            .unwrap();
+        let directory = TestDirectory::new().unwrap();
+        let mut driver = Driver::new(
+            coordinator,
+            test_auth_config(5899),
+            Ts6ApiKeyStore::in_directory(directory.path()),
+            Arc::new(AtomicU16::new(5899)),
+        );
+        driver.apply_auth_status(AuthStatus {
+            connection_gen: 1,
+            state: Ts6AuthState::Authenticated,
+            last_error: None,
+        });
+        let send = |driver: &mut Driver, generation, frame: Value| {
+            driver.handle_frame(Ts6Frame {
+                connection_gen: generation,
+                payload: frame.to_string(),
+            });
+        };
+        let status = |code, info| {
+            json!({"type":"connectStatusChanged","payload":{
+                "connectionId":17,"status":code,"info":info
+            }})
+        };
+        let channels = |id: &str| {
+            json!({"type":"channels","payload":{"connectionId":17,"info":{
+                "rootChannels":[{"id":id,"properties":{"name":"B"}}]
+            }}})
+        };
+        let moved = |id, channel: &str, name: &str| {
+            json!({"type":"clientMoved","payload":{
+                "connectionId":17,"clientId":id,"oldChannelId":"0","newChannelId":channel,
+                "properties":{"nickname":name}
+            }})
+        };
+        let subscription = json!({"type":"channelsSubscribed","payload":{"connectionId":17}});
+        let self_info = json!({"clientId":1});
+        let auth = || {
+            let mut frame = auth_ready_frame(None, 41, (1, "Self A"), (2, "Peer A"), (4, "A"));
+            frame["payload"]["connections"][0]["clientInfos"][0]["properties"]["inputMuted"] =
+                json!(true);
+            frame
+        };
+        let ready_count = || store.source_status().unwrap().ts6.ready_connection_count;
+        send(&mut driver, 1, auth());
+        let a = store.collection_snapshot().unwrap().groups[0].key.clone();
+        let group = |key: &ConnectionKey| store.connection_baseline(key).unwrap().unwrap();
+        let a_cursor = group(&a).cursor();
+        assert_eq!(ready_count(), 1);
+
+        send(&mut driver, 1, status(1, Value::Null));
+        send(&mut driver, 1, status(2, self_info.clone()));
+        send(&mut driver, 1, status(3, self_info.clone()));
+        send(&mut driver, 1, status(4, self_info.clone()));
+        assert_eq!(ready_count(), 1);
+        send(&mut driver, 1, channels("5"));
+        send(&mut driver, 1, moved(2, "4", "Peer B"));
+        assert_eq!(ready_count(), 1);
+        send(&mut driver, 1, moved(1, "4", "Self B"));
+        send(
+            &mut driver,
+            1,
+            json!({"type":"channelPropertiesUpdated","payload":{
+                "connectionId":17,"channelId":"4","properties":{"name":"B"}
+            }}),
+        );
+        send(
+            &mut driver,
+            1,
+            json!({"type":"subscriptionComplete","payload":{"connectionId":17}}),
+        );
+        assert_eq!(ready_count(), 1, "属性事件和未知事件均不能补齐频道列表");
+
+        send(&mut driver, 1, channels("4"));
+        assert_eq!(ready_count(), 2);
+        let b = driver.connections[&17].key.clone();
+        let initial = group(&b);
+        assert_eq!(initial.snapshot.members.len(), 2);
+        assert_eq!(group(&a).cursor(), a_cursor);
+        assert!(activity.lock().unwrap().is_empty());
+
+        send(&mut driver, 1, moved(3, "4", "Late B"));
+        let with_late = group(&b);
+        assert_eq!(with_late.snapshot.members.len(), 3);
+        assert_eq!(with_late.cursor().session_id, initial.cursor().session_id);
+        assert_eq!(with_late.cursor().revision, initial.cursor().revision);
+        assert!(with_late.cursor().sequence > initial.cursor().sequence);
+        send(
+            &mut driver,
+            1,
+            json!({"type":"talkStatusChanged","payload":{
+                "connectionId":17,"clientId":3,"status":1,"isWhisper":false
+            }}),
+        );
+        assert!(group(&b).snapshot.members.iter().any(|member| {
+            member.nickname == "Late B" && member.talk_status == TalkStatus::Talking
+        }));
+        send(&mut driver, 1, moved(3, "0", "Late B"));
+        assert_eq!(group(&b).snapshot.members.len(), 2);
+        assert!(activity.lock().unwrap().is_empty());
+
+        send(&mut driver, 1, status(0, Value::Null));
+        send(&mut driver, 1, channels("4"));
+        send(&mut driver, 1, moved(2, "4", "Stale B"));
+        send(&mut driver, 1, subscription.clone());
+        assert_eq!(ready_count(), 1);
+        send(&mut driver, 1, status(1, Value::Null));
+        send(&mut driver, 1, status(4, self_info.clone()));
+        send(&mut driver, 1, moved(1, "4", "Self B"));
+        assert_eq!(ready_count(), 1);
+        send(&mut driver, 1, channels("4"));
+        assert_eq!(ready_count(), 2);
+        let b = driver.connections[&17].key.clone();
+        assert_eq!(group(&b).snapshot.members.len(), 1);
+        assert_eq!(group(&a).cursor(), a_cursor);
+
+        send(&mut driver, 1, moved(1, "5", "Self B"));
+        assert_eq!(ready_count(), 1);
+        send(&mut driver, 1, channels("5"));
+        assert_eq!(ready_count(), 2);
+        send(&mut driver, 1, moved(3, "5", "Late B"));
+        assert_eq!(group(&b).snapshot.members.len(), 2);
+        assert!(activity.lock().unwrap().is_empty());
+
+        let before_subscription = group(&b).cursor();
+        send(&mut driver, 1, subscription.clone());
+        assert_eq!(group(&b).cursor(), before_subscription);
+        send(&mut driver, 1, moved(2, "5", "Peer B"));
+        let b_key = serde_json::to_value(&b).unwrap();
+        assert_eq!(activity.lock().unwrap()[0]["key"], b_key);
+        assert_eq!(activity.lock().unwrap().len(), 1);
+        send(&mut driver, 1, channels("4"));
+        send(&mut driver, 1, moved(1, "4", "Self B"));
+        assert_eq!(group(&b).snapshot.channel_id, Some(DecimalU64(4)));
+        assert_eq!(group(&b).snapshot.members.len(), 1);
+        let switched = group(&b).cursor();
+        send(&mut driver, 1, subscription);
+        assert_eq!(group(&b).cursor(), switched);
+        assert_eq!(activity.lock().unwrap().len(), 1);
+        assert_eq!(group(&a).cursor(), a_cursor);
+
+        for (generation, state) in [
+            (1, Ts6AuthState::Disconnected),
+            (2, Ts6AuthState::Authenticated),
+        ] {
+            driver.apply_auth_status(AuthStatus {
+                connection_gen: generation,
+                state,
+                last_error: None,
+            });
+        }
+        send(&mut driver, 2, auth());
+        send(&mut driver, 2, status(4, self_info));
+        send(&mut driver, 1, channels("4"));
+        send(&mut driver, 1, moved(1, "4", "Stale B"));
+        assert_eq!(ready_count(), 1);
     }
 
     #[test]

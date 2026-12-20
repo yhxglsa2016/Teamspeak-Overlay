@@ -691,6 +691,43 @@ describe("voiceOverlayController 会话清理与 A01", () => {
 });
 
 describe("voiceOverlayController 端到端剧本回放", () => {
+  it("已确认耳语在停止后 250ms 缓冲保持耳语色而非回落为普通发言", async () => {
+    const snapshot = makeSnapshot([makeMember("m1", { nickname: "Alice" })], {
+      sessionId: "30",
+    });
+    const harness = createHarness(snapshot, { startMs: 10_000 });
+    await harness.controller.start();
+    const emitDelta = harness.deltaEmitter(snapshot);
+
+    emitDelta({
+      kind: "talk_changed",
+      memberId: "m1",
+      patch: { talkStatus: "whispering", talkStartedAtMs: 10_000 },
+      timestampMs: 10_000,
+    });
+    expect(harness.latest().slots[0].visualTalkStatus).toBe("whispering");
+
+    // 探针同成员次序：约 70ms 后普通开始被后端确认耳语锁存吸收，约 28ms 后停止。
+    harness.clock.advanceTo(10_098);
+    emitDelta({
+      kind: "talk_changed",
+      memberId: "m1",
+      patch: {
+        talkStatus: "silent",
+        talkStartedAtMs: null,
+        lastTalkEndedAtMs: 10_098,
+      },
+      timestampMs: 10_098,
+    });
+    expect(harness.latest().slots[0].visualTalkStatus).toBe("whispering");
+
+    harness.clock.advanceTo(10_347);
+    expect(harness.latest().slots[0].visualTalkStatus).toBe("whispering");
+    harness.clock.advanceTo(10_348);
+    expect(harness.latest().slots[0].visualTalkStatus).toBe("silent");
+    harness.controller.dispose();
+  });
+
   it("S01 12 人频道快速轮流插话：每次仅替换最低优先级沉默行并保持 250ms 结束缓冲", async () => {
     const ids = Array.from({ length: 12 }, (_, index) => `m${String(index + 1).padStart(2, "0")}`);
     const members = ids.map((id, index) =>
