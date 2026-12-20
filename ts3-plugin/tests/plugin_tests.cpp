@@ -90,6 +90,7 @@ void check(bool condition, const std::string& message) {
 
 struct FakeClient {
     std::string nickname;
+    std::optional<std::string> avatarPath;
     int talking = 0;
     int whispering = 0;
     int receivingWhisper = 0;
@@ -159,12 +160,26 @@ public:
         funcs.getServerVariableAsString = &FakeSdk::stubGetServerString;
         funcs.getClientVariableAsInt = &FakeSdk::stubGetClientInt;
         funcs.getClientVariableAsString = &FakeSdk::stubGetClientString;
+        funcs.getAvatar = &FakeSdk::stubGetAvatar;
         funcs.isWhispering = &FakeSdk::stubIsWhispering;
         funcs.isReceivingWhisper = &FakeSdk::stubIsReceivingWhisper;
         return funcs;
     }
 
 private:
+    static unsigned stubGetAvatar(uint64 handler, anyID client, char* path, std::size_t capacity) {
+        const auto& entry = g_fake->handlers.at(handler).clients.at(client);
+        if (!entry.avatarPath) {
+            return ERROR_parameter_invalid;
+        }
+        if (entry.avatarPath->size() >= capacity) {
+            return ERROR_parameter_invalid;
+        }
+        std::copy(entry.avatarPath->begin(), entry.avatarPath->end(), path);
+        path[entry.avatarPath->size()] = '\0';
+        return ERROR_ok;
+    }
+
     void* allocateRaw(std::size_t bytes) {
         void* pointer = std::malloc(bytes);
         if (pointer == nullptr) {
@@ -1188,6 +1203,17 @@ void testPassiveAvatarLifecycle() {
                                           utf8, ARRAYSIZE(utf8), nullptr, nullptr);
     check(bytes > 0, "encode synthetic cache path");
     const std::string path = std::string(utf8, bytes) + R"(\TS3Client\cache\)" + hint;
+    // Successful empty SDK result models a download still in flight.
+    auto& avatar = harness.fake.handlers[7].clients[2].avatarPath;
+    avatar = "";
+    harness.state.onUpdateClient(7, 2);
+    check(!memberById(harness.state.snapshot(), 2).avatarCacheHint, "pending download has no hint");
+    avatar = path;
+    harness.state.onUpdateClient(7, 2);
+    check(memberById(harness.state.snapshot(), 2).avatarCacheHint == hint,
+          "SDK lookup can publish a cache hint without a passive callback");
+    harness.clearEvents();
+    avatar.reset();
     report(path.c_str());
     check(memberById(harness.state.snapshot(), 2).avatarCacheHint == hint,
           "the callback cache should retain the recognized relative hint");

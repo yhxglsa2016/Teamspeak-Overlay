@@ -546,6 +546,9 @@ PluginState::Cache PluginState::captureSnapshot(std::uint64_t handler, const Cac
                     ? std::optional<std::uint64_t>(snapshot.updatedAtMs) : old->lastTalkEndedAtMs;
             }
         }
+        if (const auto path = sdk_.avatarPath(handler, id)) {
+            member.avatarCacheHint = relativeAvatarHint(path->c_str());
+        }
         if (member.isSelf) {
             const auto sendsWhisper = sdk_.sendingWhisper(handler, id);
             result.outgoingWhisper = attributes.talking.value_or(true) &&
@@ -889,6 +892,9 @@ void PluginState::handleClientMove(std::uint64_t handler, std::uint32_t clientId
         if (newChannel == channel && !present) {
             delta.kind = protocol::DeltaKind::MemberJoined;
             delta.member = makeMember(clientId, sdk_.clientAttributes(handler, clientId), now);
+            if (const auto path = sdk_.avatarPath(handler, clientId)) {
+                delta.member->avatarCacheHint = relativeAvatarHint(path->c_str());
+            }
             snapshot.members.insert(it, *delta.member);
         } else if (oldChannel == channel && present) {
             delta.kind = protocol::DeltaKind::MemberLeft;
@@ -1025,6 +1031,15 @@ void PluginState::onUpdateClient(std::uint64_t handler, std::uint32_t clientId) 
         }
         protocol::MemberPatch patch;
         bool changed = false;
+
+        if (const auto path = sdk_.avatarPath(handler, clientId)) {
+            const auto hint = relativeAvatarHint(path->c_str());
+            if (hint != member->avatarCacheHint) {
+                member->avatarCacheHint = hint;
+                patch.avatarCacheHint = hint;
+                changed = true;
+            }
+        }
 
         if (attributes.nickname && *attributes.nickname != member->nickname) {
             member->nickname = *attributes.nickname;

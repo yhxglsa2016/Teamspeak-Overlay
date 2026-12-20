@@ -1,6 +1,7 @@
 #include "sdk/ts3_sdk.h"
 
 #include <limits>
+#include <teamspeak/public_errors_rare.h>
 
 namespace ts_overlay::sdk {
 
@@ -227,6 +228,25 @@ std::optional<bool> SdkClient::clientWhispering(std::uint64_t handler,
         return ownWhisper.value_or(false) || receivedWhisper.value_or(false);
     }
     return std::nullopt;
+}
+
+std::optional<std::string> SdkClient::avatarPath(std::uint64_t handler,
+                                                 std::uint32_t clientId) const {
+    if (!functions_.getAvatar || clientId == 0 ||
+        clientId > (std::numeric_limits<anyID>::max)()) {
+        return std::nullopt;
+    }
+    char path[4096]{};
+    const auto status = functions_.getAvatar(handler, static_cast<anyID>(clientId),
+                                             path, sizeof(path));
+    if (status == ERROR_database_empty_result) {
+        return std::string{};
+    }
+    if (status != ERROR_ok) {
+        return std::nullopt;
+    }
+    const auto end = std::char_traits<char>::find(path, sizeof(path), '\0');
+    return end ? std::optional<std::string>(std::string(path, static_cast<std::size_t>(end - path))) : std::nullopt;
 }
 
 void SdkClient::log(LogLevel level, const char* message, std::uint64_t handler) const {

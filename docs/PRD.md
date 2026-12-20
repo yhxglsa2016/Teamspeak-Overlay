@@ -443,7 +443,7 @@ export interface ChannelActivityEvent {
 | `sync_begin` | 全局批次帧，字段顺序 `v,type,bridgeSessionId,seq,batchId,connectionIds`。清单是起始截点的全部连接 ID（含暂未同步的已建立 Handler），升序且唯一，可为空。 |
 | `sync_end` | 全局批次帧，字段顺序 `v,type,bridgeSessionId,seq,batchId`。只有对应起始清单中每个连接得到完整就绪快照、显式失效或显式移除后才合法。 |
 
-**TS3 本地头像**。v2 可在完整快照的 `members[]`、加入事件的 `member` 和属性增量的 `properties` 尾部附加 `avatarCacheHint`。快照或新成员省略时使用首字母，增量省略保留当前头像，增量 `null` 撤销当前头像。字符串限定为相对 TS3 默认缓存根的 `<server_cache_id>\clients\avatar_<a-p × 40>`，服务器目录名为 40 个 ASCII 字母、数字、`+` 或 `=`。仅采用 API 26 `ts3plugin_onAvatarUpdated` 已关联当前成员的被动通知，同频道重采保留仍在场成员的已知线索。同名通知也触发刷新。没有可靠文件映射的本地缓存继续显示首字母，禁止调用可能下载的 `getAvatar`。v1 保持原有线帧，v2 无需新增必选能力。
+**TS3 本地头像**。v2 可在完整快照的 `members[]`、加入事件的 `member` 和属性增量的 `properties` 尾部附加 `avatarCacheHint`。快照或新成员省略时使用首字母，增量省略保留当前头像，增量 `null` 撤销当前头像。字符串限定为相对 TS3 默认缓存根的 `<server_cache_id>\clients\avatar_<a-p × 40>`，服务器目录名为 40 个 ASCII 字母、数字、`+` 或 `=`。TS3 插件在宿主回调的锁外采集阶段使用 API 26 getAvatar 获取当前频道成员的缓存路径。缓存未命中时，允许 TS3 客户端从其头像来源下载并写入自己的缓存，Overlay 只读取通过校验的本地文件。当前频道快照、成员加入及成员属性通知可触发查询。没有头像或尚未取得有效路径时显示首字母；下载完成和删除可由 ts3plugin_onAvatarUpdated 通知，同名通知也会刷新。v1 保持原有线帧，v2 无需新增必选能力。
 
 提示经过当前认证传输、连接、语音会话和成员校验后，Rust 在白名单根内通过受控句柄读取并有界解码。无效、缺失、移除和会话切换撤销旧绑定与待处理结果，成员 ID 复用不能恢复旧头像。绝对路径、缓存线索、UID 和内容摘要均不进入前端或日志。前端成员只携带不透明 `avatarHash`，`avatarUrl` 为空，图像通过受限的本地命令按需读取。
 
@@ -734,7 +734,7 @@ Release 验收通过 `scripts/perf/measure-release.ps1` 采样。CPU 以各进�
 1. **多服务器同屏上下展示悬浮窗（TS6 & TS3，v1.1 模块 A）**。阶段任务与验收见路线图 §2.4。冻结目标见本文 §2、§3、§4.2、§5.2～§5.3 与 §6.1，实施与门禁见工程规范 §5.2。
 2. **独立歌词悬浮窗（v1.1 模块 B，已实现）**。窗口、机器人连接、凭据存储与命令权限见 §4.3，设置入口见 §6.2。
 3. **其他 v1.1+ 迭代项**
-   - 真实 TeamSpeak 用户头像本地缓存（零外网请求、2 MiB/魔数校验、GIF 静态首帧、复用 `ChannelMember.avatarHash` / `avatarUrl` 预留字段，18px 零抖动替换首字母头像）。
+   - 真实 TeamSpeak 用户头像本地缓存（允许 TS3 宿主下载，Overlay 仅读本地缓存、2 MiB/魔数校验、GIF 静态首帧、复用 `ChannelMember.avatarHash` / `avatarUrl` 预留字段，18px 零抖动替换首字母头像）。
    - v1.2：GitHub Releases 更新检查、纯 JSON 主题预设导入/导出、简中/英双语 i18n 与跨平台评估。
 
 ---
@@ -793,3 +793,4 @@ Release 验收通过 `scripts/perf/measure-release.ps1` 采样。CPU 以各进�
 | 2026-12-20 | DEF-003 修复同步。§3.3 补充 TS6 每连接/每成员已确认耳语锁存：仅 `status === 1` 且 `isWhisper === true` 建立耳语，普通连续发言/停止后普通重启不继承耳语，普通事件不覆盖已确认耳语且不反推耳语；停止、切频道及 `Ready` 离开/断线/重连/快照重建清除，真正缺失停止帧时锁存保持至下一有效停止或边界（不凭超时推测），前端 `250ms` 停止缓冲保持耳语视觉态。 |
 | 2026-12-20 | DEF-003。§3.4.2 补充 TS3 普通发言停止与仍在接收的耳语交叠时的投影规则。 |
 | 2026-12-20 | DEF-003 实机复验。§3.4.2 补记普通停止时仍为真的宿主发言标志，以及显式耳语停止的优先级。 |
+| 2026-12-20 | DEF-005。§3.4.3 和 §9 同步 TS3 SDK 可下载头像，Overlay 仅读取经校验的本地文件。 |

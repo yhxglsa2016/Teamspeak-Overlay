@@ -108,6 +108,7 @@ public:
     std::optional<int> clientInt(std::uint64_t handler, std::uint32_t clientId,
                                  std::size_t flag) const;
     std::optional<bool> clientWhispering(std::uint64_t handler, std::uint32_t clientId) const;
+    std::optional<std::string> avatarPath(std::uint64_t handler, std::uint32_t clientId) const;
     ClientAttributes clientAttributes(std::uint64_t handler, std::uint32_t clientId) const;
 
     void log(LogLevel level, const char* message, std::uint64_t handler = 0) const;

@@ -31,8 +31,9 @@ jobs:
         if: github.event_name == 'push'
         run: |
           $package = Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json
-          if ($env:GITHUB_REF_NAME -cne "v$($package.version)") {
-              throw '发布标签必须与 package.json 中的版本一致。'
+          $base = [regex]::Escape("v$($package.version)")
+          if ($env:GITHUB_REF_NAME -cnotmatch "^$base(?:-rc\.[1-9][0-9]*)?$") {
+              throw '发布标签须匹配 package.json 的版本或其 RC 标签。'
           }
       - name: 安装 pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
@@ -90,7 +91,10 @@ jobs:
         working-directory: ${{ runner.temp }}/overlay-release
         run: |
           $version = $env:GITHUB_REF_NAME.Substring(1)
-          $installer = "TeamSpeak Overlay_${version}_x64-setup.exe"
+          $baseVersion = $version -creplace '-rc\.[1-9][0-9]*$', ''
+          $installer = "TeamSpeak Overlay_${baseVersion}_x64-setup.exe"
+          $releaseOptions = @('--verify-tag', '--draft')
+          if ($version -cne $baseVersion) { $releaseOptions += '--prerelease' }
           $notes = @'
           ## Windows x64 安装与校验
 
@@ -101,4 +105,4 @@ jobs:
           $notesPath = Join-Path $env:RUNNER_TEMP 'overlay-release-notes.md'
           Set-Content -LiteralPath $notesPath -Value $notes -Encoding utf8
           gh release create $env:GITHUB_REF_NAME $installer ts_overlay_bridge.ts3_plugin SHA256SUMS.txt `
-              --verify-tag --draft --title "TeamSpeak Overlay $env:GITHUB_REF_NAME" --notes-file $notesPath
+              @releaseOptions --title "TeamSpeak Overlay $env:GITHUB_REF_NAME" --notes-file $notesPath
