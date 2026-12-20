@@ -24,13 +24,16 @@ std::uint64_t systemNowMs() {
     return static_cast<std::uint64_t>(ms);
 }
 
-std::optional<std::string> relativeAvatarHint(const char* path) {
+std::optional<std::string> relativeAvatarHint(const char* path, bool self) {
     // The SDK reports an existing cache file. Validate its spelling without opening it.
-    constexpr std::size_t hintLength = 96;
     std::size_t size = 0;
     while (size < 4096 && path[size] != '\0') {
         ++size;
     }
+    constexpr std::string_view ownName = "avatar_";
+    const bool shortName = self && size >= ownName.size() &&
+        std::string_view(path, size).substr(size - ownName.size()) == ownName;
+    const std::size_t hintLength = shortName ? 56 : 96;
     if (size <= hintLength || size == 4096) {
         return {};
     }
@@ -546,8 +549,11 @@ PluginState::Cache PluginState::captureSnapshot(std::uint64_t handler, const Cac
                     ? std::optional<std::uint64_t>(snapshot.updatedAtMs) : old->lastTalkEndedAtMs;
             }
         }
+        if (const auto flag = sdk_.clientString(handler, id, CLIENT_FLAG_AVATAR)) {
+            result.avatarFlags[id] = *flag;
+        }
         if (const auto path = sdk_.avatarPath(handler, id)) {
-            member.avatarCacheHint = relativeAvatarHint(path->c_str());
+            member.avatarCacheHint = relativeAvatarHint(path->c_str(), member.isSelf);
         }
         if (member.isSelf) {
             const auto sendsWhisper = sdk_.sendingWhisper(handler, id);
@@ -892,13 +898,17 @@ void PluginState::handleClientMove(std::uint64_t handler, std::uint32_t clientId
         if (newChannel == channel && !present) {
             delta.kind = protocol::DeltaKind::MemberJoined;
             delta.member = makeMember(clientId, sdk_.clientAttributes(handler, clientId), now);
+            if (const auto flag = sdk_.clientString(handler, clientId, CLIENT_FLAG_AVATAR)) {
+                cache.avatarFlags[clientId] = *flag;
+            }
             if (const auto path = sdk_.avatarPath(handler, clientId)) {
-                delta.member->avatarCacheHint = relativeAvatarHint(path->c_str());
+                delta.member->avatarCacheHint = relativeAvatarHint(path->c_str(), false);
             }
             snapshot.members.insert(it, *delta.member);
         } else if (oldChannel == channel && present) {
             delta.kind = protocol::DeltaKind::MemberLeft;
             delta.reason = reason;
+            cache.avatarFlags.erase(clientId);
             snapshot.members.erase(it);
         } else {
             return {};
@@ -1002,7 +1012,7 @@ void PluginState::onAvatarUpdated(std::uint64_t handler, std::uint32_t clientId,
     if (!member) {
         return;
     }
-    member->avatarCacheHint = path && *path ? relativeAvatarHint(path) : std::nullopt;
+    member->avatarCacheHint = path && *path ? relativeAvatarHint(path, clientId == draft->snapshot.selfClientId) : std::nullopt;
     protocol::MemberPatch patch;
     patch.avatarCacheHint = member->avatarCacheHint;
     protocol::DeltaPayload delta;
@@ -1032,9 +1042,16 @@ void PluginState::onUpdateClient(std::uint64_t handler, std::uint32_t clientId) 
         protocol::MemberPatch patch;
         bool changed = false;
 
+        const auto flag = sdk_.clientString(handler, clientId, CLIENT_FLAG_AVATAR);
+        const auto previous = cache.avatarFlags.find(clientId);
+        const bool avatarChanged = flag &&
+            (previous == cache.avatarFlags.end() || previous->second != *flag);
         if (const auto path = sdk_.avatarPath(handler, clientId)) {
-            const auto hint = relativeAvatarHint(path->c_str());
-            if (hint != member->avatarCacheHint) {
+            const auto hint = relativeAvatarHint(path->c_str(), clientId == cache.snapshot.selfClientId);
+            if (hint != member->avatarCacheHint || (avatarChanged && hint)) {
+                if (flag) {
+                    cache.avatarFlags[clientId] = *flag;
+                }
                 member->avatarCacheHint = hint;
                 patch.avatarCacheHint = hint;
                 changed = true;
@@ -1090,7 +1107,7 @@ void PluginState::onUpdateClient(std::uint64_t handler, std::uint32_t clientId) 
 void PluginState::onClientSelfVariableUpdate(std::uint64_t handler, int flag, const char* oldValue,
                                              const char* newValue) {
     (void)oldValue;
-    if (!newValue) {
+    if (!newValue && flag != static_cast<int>(CLIENT_FLAG_AVATAR)) {
         return;
     }
     edit(handler, [&](Cache& cache, std::uint64_t now) -> std::optional<protocol::DeltaPayload> {
@@ -1109,7 +1126,19 @@ void PluginState::onClientSelfVariableUpdate(std::uint64_t handler, int flag, co
             }
         };
 
-        if (flag == static_cast<int>(CLIENT_NICKNAME)) {
+        if (flag == static_cast<int>(CLIENT_FLAG_AVATAR)) {
+            const auto id = static_cast<std::uint32_t>(member->clientId);
+            const auto path = sdk_.avatarPath(handler, id);
+            if (!path) {
+                return {};
+            }
+            if (newValue) {
+                cache.avatarFlags[id] = newValue;
+            }
+            member->avatarCacheHint = relativeAvatarHint(path->c_str(), true);
+            patch.avatarCacheHint = member->avatarCacheHint;
+            changed = true;
+        } else if (flag == static_cast<int>(CLIENT_NICKNAME)) {
             if (std::string(newValue) != member->nickname) {
                 member->nickname = newValue;
                 patch.nickname = member->nickname;

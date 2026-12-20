@@ -132,7 +132,7 @@ fn animation_and_inconsistent_webp_canvas_are_rejected() {
 fn read(root: &Path) -> Option<(Vec<u8>, local::FileStamp)> {
     local::read_hint(
         root,
-        &local::RelativeHint::parse(&format!("{SERVER}\\clients\\{NAME}"))?,
+        &local::RelativeHint::parse(&format!("{SERVER}\\clients\\{NAME}"), false)?,
     )
 }
 
@@ -153,7 +153,8 @@ fn filesystem_refuses_traversal_oversize_hardlinks_and_junction_exchange() {
         format!("CON\\clients\\{NAME}"),
         format!("{SERVER}\\clients\\{NAME}\n"),
     ] {
-        assert!(local::RelativeHint::parse(&invalid).is_none());
+        assert!(local::RelativeHint::parse(&invalid, false).is_none());
+        assert!(local::RelativeHint::parse(&invalid, true).is_none());
     }
     let root = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();

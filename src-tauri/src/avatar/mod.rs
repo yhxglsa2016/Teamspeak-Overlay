@@ -187,7 +187,22 @@ impl AvatarService {
         if scope.connection.source != ConnectionSource::Ts3 {
             return None;
         }
-        local::RelativeHint::parse(&relative_hint)?;
+        // Trust the current baseline, never an identity assertion in a hint.
+        let is_self = relative_hint.len() == 56
+            && store
+                .connection_baseline(&scope.connection)
+                .ok()
+                .flatten()
+                .is_some_and(|group| {
+                    group.is_ready()
+                        && group.snapshot.session_id.0 == scope.session
+                        && group
+                            .snapshot
+                            .members
+                            .iter()
+                            .any(|m| m.id == scope.member && m.is_self)
+                });
+        local::RelativeHint::parse(&relative_hint, is_self)?;
         let pending = Arc::clone(self).reserve(scope)?;
         let service = Arc::clone(self);
         #[cfg(test)]
@@ -200,7 +215,7 @@ impl AvatarService {
                     #[cfg(test)]
                     let root = || pending_root.clone().or_else(local::ts3_root);
                     let root = root()?;
-                    local::read_hint(&root, &local::RelativeHint::parse(&relative_hint)?)
+                    local::read_hint(&root, &local::RelativeHint::parse(&relative_hint, is_self)?)
                 })
                 .await
         })
@@ -234,9 +249,10 @@ impl AvatarService {
     ) -> Option<String> {
         let mut result = None;
         let read = Arc::new(read);
-        for attempt in 0..2 {
-            if attempt != 0 {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+        const DELAYS: [u64; 5] = [0, 150, 350, 800, 1500];
+        for (attempt, delay) in DELAYS.into_iter().enumerate() {
+            if delay != 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
             }
             if !pending.is_active() || !pending.scope.is_current(&store, None) {
                 return None;
@@ -245,36 +261,47 @@ impl AvatarService {
             let slot = Arc::clone(&self.workers).acquire_owned().await.ok()?;
             let (returned, output) = tokio::task::spawn_blocking(move || {
                 let _slot = slot;
-                let output = pending
-                    .is_active()
-                    .then(|| read())
-                    .flatten()
-                    .map(|(bytes, stamp)| {
-                        let digest: [u8; 32] = Sha256::digest(&bytes).into();
-                        let version = pending
-                            .previous
-                            .take()
-                            .filter(|(old_stamp, old_digest, _)| {
-                                *old_stamp == stamp && *old_digest == digest
+                let output =
+                    pending
+                        .is_active()
+                        .then(|| read())
+                        .flatten()
+                        .and_then(|(bytes, stamp)| {
+                            let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                            // A flag event can precede replacement of the same cache file.
+                            if attempt + 1 < DELAYS.len()
+                                && pending
+                                    .previous
+                                    .as_ref()
+                                    .is_some_and(|(_, old, _)| *old == digest)
+                            {
+                                return None;
+                            }
+                            let png = decode::thumbnail(&bytes)?;
+                            let version = pending
+                                .previous
+                                .take()
+                                .filter(|(old_stamp, old_digest, _)| {
+                                    *old_stamp == stamp && *old_digest == digest
+                                })
+                                .map_or_else(
+                                    || format!("av-{:016x}", pending.generation),
+                                    |(_, _, version)| version,
+                                );
+                            Some(Entry {
+                                scope: pending.scope.clone(),
+                                version,
+                                digest,
+                                stamp,
+                                png,
                             })
-                            .map_or_else(
-                                || format!("av-{:016x}", pending.generation),
-                                |(_, _, version)| version,
-                            );
-                        Some(Entry {
-                            scope: pending.scope.clone(),
-                            version,
-                            digest,
-                            stamp,
-                            png: decode::thumbnail(&bytes)?,
-                        })
-                    });
+                        });
                 (pending, output)
             })
             .await
             .ok()?;
             pending = returned;
-            if let Some(output) = output {
+            if output.is_some() {
                 result = output;
                 break;
             }

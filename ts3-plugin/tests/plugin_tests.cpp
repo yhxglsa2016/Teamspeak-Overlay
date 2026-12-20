@@ -91,6 +91,7 @@ void check(bool condition, const std::string& message) {
 struct FakeClient {
     std::string nickname;
     std::optional<std::string> avatarPath;
+    std::optional<std::string> avatarFlag;
     int talking = 0;
     int whispering = 0;
     int receivingWhisper = 0;
@@ -399,7 +400,7 @@ private:
                                             char** result) {
         FakeSdk* fake = g_fake;
         if (fake == nullptr || result == nullptr ||
-            flag != static_cast<std::size_t>(CLIENT_NICKNAME)) {
+            (flag != static_cast<std::size_t>(CLIENT_NICKNAME) && flag != CLIENT_FLAG_AVATAR)) {
             return ERROR_parameter_invalid;
         }
         if (fake->failClientStringFlags.count(flag) != 0) {
@@ -415,6 +416,11 @@ private:
         const auto clientIt = handlerIt->second.clients.find(clientId);
         if (clientIt == handlerIt->second.clients.end()) {
             return ERROR_parameter_invalid;
+        }
+        if (flag == CLIENT_FLAG_AVATAR) {
+            if (!clientIt->second.avatarFlag) return ERROR_parameter_invalid;
+            *result = fake->allocateString(*clientIt->second.avatarFlag);
+            return ERROR_ok;
         }
         *result = fake->allocateString(clientIt->second.nickname);
         return ERROR_ok;
@@ -1213,6 +1219,23 @@ void testPassiveAvatarLifecycle() {
     check(memberById(harness.state.snapshot(), 2).avatarCacheHint == hint,
           "SDK lookup can publish a cache hint without a passive callback");
     harness.clearEvents();
+    auto& flag = harness.fake.handlers[7].clients[2].avatarFlag;
+    flag = "first";
+    harness.state.onUpdateClient(7, 2);
+    auto refreshed = harness.state.tryNextEvent();
+    check(refreshed && refreshed->delta->properties->avatarCacheHint == hint, "new member flag reloads same path");
+    harness.state.onUpdateClient(7, 2);
+    check(!harness.state.tryNextEvent(), "unchanged member flag avoids duplicate reload");
+    flag = "second";
+    harness.state.onUpdateClient(7, 2);
+    refreshed = harness.state.tryNextEvent();
+    check(refreshed && refreshed->delta->properties->avatarCacheHint == hint, "changed member flag reloads same path");
+    auto& self = harness.fake.handlers[7].clients[5];
+    self.avatarPath = path;
+    harness.state.onClientSelfVariableUpdate(7, CLIENT_FLAG_AVATAR, "first", "second");
+    refreshed = harness.state.tryNextEvent();
+    check(refreshed && refreshed->delta->clientId == 5 && refreshed->delta->properties->avatarCacheHint == hint,
+          "self flag triggers SDK lookup");
     avatar.reset();
     report(path.c_str());
     check(memberById(harness.state.snapshot(), 2).avatarCacheHint == hint,
@@ -1225,6 +1248,19 @@ void testPassiveAvatarLifecycle() {
     check(event && event->delta && event->delta->properties->avatarCacheHint == hint,
           "same-name replacement triggers another refresh");
     const std::string zeroSuffix = path.substr(0, path.size() - 40);
+    self.avatarPath = zeroSuffix;
+    harness.state.onClientSelfVariableUpdate(7, CLIENT_FLAG_AVATAR, "second", "third");
+    event = harness.state.tryNextEvent();
+    const auto selfHint = hint.substr(0, 56);
+    check(event && event->delta->properties->avatarCacheHint == selfHint, "self-only short SDK path");
+    harness.state.onAvatarUpdated(7, 5, zeroSuffix.c_str());
+    event = harness.state.tryNextEvent();
+    check(event && event->delta->properties->avatarCacheHint == selfHint, "self-only short callback");
+    harness.state.onAvatarUpdated(7, 5, nullptr);
+    event = harness.state.tryNextEvent();
+    check(event && event->delta->properties->avatarCacheHint && !*event->delta->properties->avatarCacheHint,
+          "self removal clears short path");
+    self.avatarPath.reset();
     report(zeroSuffix.c_str());
     event = harness.state.tryNextEvent();
     check(event && event->delta && event->delta->properties->avatarCacheHint &&

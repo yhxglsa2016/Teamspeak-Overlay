@@ -376,7 +376,7 @@ bool decodeHeader(const JsonValue& object, DataFrameHeader& out, ProtocolError& 
 }
 
 std::optional<std::string> readAvatarHint(const JsonValue* value) {
-    if (value && value->type == JsonType::String && value->text.size() == 96) {
+    if (value && value->type == JsonType::String && (value->text.size() == 96 || value->text.size() == 56)) {
         return value->text;
     }
     return {};

@@ -42,7 +42,7 @@ pub(super) struct RelativeHint<'a> {
 }
 
 impl<'a> RelativeHint<'a> {
-    pub(super) fn parse(path: &'a str) -> Option<Self> {
+    pub(super) fn parse(path: &'a str, is_self: bool) -> Option<Self> {
         let mut parts = path.split('\\');
         let server = parts.next()?;
         if server.len() != 40
@@ -55,7 +55,7 @@ impl<'a> RelativeHint<'a> {
         }
         let filename = parts.next()?;
         let suffix = filename.strip_prefix("avatar_")?;
-        (suffix.len() == 40
+        ((suffix.len() == 40 || (is_self && suffix.is_empty()))
             && suffix.bytes().all(|b| (b'a'..=b'p').contains(&b))
             && parts.next().is_none())
         .then_some(Self { server, filename })

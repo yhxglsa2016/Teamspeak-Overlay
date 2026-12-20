@@ -880,6 +880,8 @@ async fn v2_local_avatar_changes_clear_leave_and_do_not_survive_id_or_session_re
     let mut remote = baseline.members[0].clone();
     remote.client_id = 2;
     remote.is_self = false;
+    write_avatar("avatar_", [0, 0, 255]);
+    baseline.members[0].avatar_cache_hint = Some(format!(r"{server}\clients\avatar_"));
     remote.avatar_cache_hint = Some(hint.clone());
     baseline.members.push(remote.clone());
     for frame in [
@@ -898,14 +900,23 @@ async fn v2_local_avatar_changes_clear_leave_and_do_not_survive_id_or_session_re
             .find(|member| !member.is_self)?
             .avatar_hash
     };
-    h.wait(|| avatar().is_some()).await;
+    let own = || {
+        group()?
+            .snapshot
+            .members
+            .into_iter()
+            .find(|m| m.is_self)?
+            .avatar_hash
+    };
+    h.wait(|| avatar().is_some() && own().is_some()).await;
+    assert_ne!(own(), avatar());
     let first = avatar().unwrap();
     assert!(first.starts_with("av-"));
-    write_avatar(file.as_str(), [10, 100, 5]);
-    let update = |hint| {
+
+    let avatar_update = |client_id, hint| {
         ConnectionData::Delta(DeltaPayload {
             kind: DeltaKind::MemberUpdate,
-            client_id: 2,
+            client_id,
             timestamp_ms: 1_100,
             talk_status: None,
             properties: Some(MemberPatch {
@@ -916,15 +927,33 @@ async fn v2_local_avatar_changes_clear_leave_and_do_not_survive_id_or_session_re
             reason: None,
         })
     };
+    let update = |hint| avatar_update(2, hint);
     plugin
         .send_v2(frames.frame(11, 1, update(Some(hint.clone()))))
         .await;
+    h.wait(|| avatar().is_none()).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        avatar().is_none(),
+        "the previous file must not be published as the new avatar"
+    );
+    write_avatar(file.as_str(), [10, 100, 5]);
     h.wait(|| avatar().is_some_and(|version| version != first))
         .await;
     let second = avatar().unwrap();
-    let zero_suffix = "avatar_";
-    write_avatar(zero_suffix, [0, 0, 255]);
-    let zero_suffix_hint = format!(r"{server}\clients\{zero_suffix}");
+    let zero_suffix_hint = format!(r"{server}\clients\avatar_");
+    let old_self = own().unwrap();
+    write_avatar("avatar_", [0, 255, 0]);
+    plugin
+        .send_v2(frames.frame(11, 1, avatar_update(1, Some(zero_suffix_hint.clone()))))
+        .await;
+    h.wait(|| own().is_some_and(|v| v != old_self)).await;
+    assert_eq!(avatar().as_ref(), Some(&second));
+    plugin
+        .send_v2(frames.frame(11, 1, avatar_update(1, None)))
+        .await;
+    h.wait(|| own().is_none()).await;
+    assert_eq!(avatar().as_ref(), Some(&second));
     let snapshot = group().unwrap();
     let scope = crate::avatar::AvatarScope {
         connection: snapshot.key,

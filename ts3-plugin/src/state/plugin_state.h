@@ -92,6 +92,8 @@ public:
 private:
     struct Cache {
         protocol::SnapshotPayload snapshot;
+        // Local change detector only. Flags never enter the Bridge payload.
+        std::map<std::uint32_t, std::string> avatarFlags;
         protocol::MicEvidence mic = protocol::MicEvidence::None;
         bool outgoingWhisper = false;
         protocol::InvalidationReason reason = protocol::InvalidationReason::CaptureFailed;
