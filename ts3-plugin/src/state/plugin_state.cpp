@@ -817,6 +817,13 @@ void PluginState::onTalkStatusChange(std::uint64_t handler, int status, int rece
             cache.mic = status == STATUS_TALKING && (received == 0 || cache.outgoingWhisper)
                 ? protocol::MicEvidence::High : protocol::MicEvidence::None;
         }
+        // An ordinary stop can arrive while the same remote client is still
+        // whispering to us. Preserve the prior state only with current SDK evidence.
+        if (!member->isSelf && status == STATUS_NOT_TALKING && received == 0 &&
+            member->talkStatus == protocol::TalkStatus::Whispering &&
+            sdk_.receivingWhisper(handler, clientId).value_or(false)) {
+            return {};
+        }
         const bool whispering = received != 0 || (member->isSelf &&
             (cache.outgoingWhisper || member->talkStatus == protocol::TalkStatus::Whispering));
         const auto desired = mapTalkStatus(status, whispering);

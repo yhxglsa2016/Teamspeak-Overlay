@@ -614,6 +614,42 @@ void testInitWithoutConnection() {
     noHandler.checkMemory("无 Handler 初始化");
 }
 
+void testReceivedWhisperSurvivesOrdinaryStop() {
+    Harness harness;
+    configureStandardHandler(harness.fake);
+    harness.state.initialize();
+    auto& sender = harness.fake.handlers[7].clients[9];
+
+    harness.now = 1300;
+    harness.state.onTalkStatusChange(7, STATUS_TALKING, 0, 9);
+    harness.now = 1400;
+    sender.receivingWhisper = 1;
+    sender.talking = 1;
+    harness.state.onTalkStatusChange(7, STATUS_TALKING, 1, 9);
+    harness.clearEvents();
+
+    harness.now = 1560;
+    harness.state.onTalkStatusChange(7, STATUS_NOT_TALKING, 0, 9);
+    const auto during = memberById(harness.state.snapshot(), 9);
+    check(during.talkStatus == protocol::TalkStatus::Whispering,
+          "普通发言停止时仍在接收耳语，应保留耳语高亮");
+    check(during.talkStartedAtMs == 1300 && !during.lastTalkEndedAtMs,
+          "普通发言停止不得改写耳语计时");
+    check(harness.deltaEvents().empty(), "显示未变化时不得发布停止增量");
+
+    harness.now = 1800;
+    // An explicit whisper stop wins even when the SDK getter still lags.
+    harness.state.onTalkStatusChange(7, STATUS_NOT_TALKING, 1, 9);
+    const auto ended = memberById(harness.state.snapshot(), 9);
+    check(ended.talkStatus == protocol::TalkStatus::Silent && ended.lastTalkEndedAtMs == 1800,
+          "明确耳语停止必须清除高亮并记录时间");
+    sender.receivingWhisper = 0;
+    harness.now = 1900;
+    harness.state.onTalkStatusChange(7, STATUS_TALKING, 0, 9);
+    check(memberById(harness.state.snapshot(), 9).talkStatus == protocol::TalkStatus::Talking,
+          "耳语结束后普通发言应恢复绿色");
+}
+
 void testTalkStatusEnumAndTimestamps() {
     Harness harness;
     configureStandardHandler(harness.fake);
@@ -1694,6 +1730,7 @@ int main() {
     const TestFunction tests[] = {
         &testInitSnapshotWhileInChannel,
         &testInitWithoutConnection,
+        &testReceivedWhisperSurvivesOrdinaryStop,
         &testTalkStatusEnumAndTimestamps,
         &testClientPropertiesAndSelfVariableUpdates,
         &testClientMoveEventsAndSelfChannelReset,

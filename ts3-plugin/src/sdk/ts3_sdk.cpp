@@ -4,6 +4,20 @@
 
 namespace ts_overlay::sdk {
 
+namespace {
+
+std::optional<bool> readWhisper(decltype(TS3Functions::isWhispering) function,
+                                std::uint64_t handler, std::uint32_t clientId) {
+    int result = 0;
+    if (!function || clientId > (std::numeric_limits<anyID>::max)() ||
+        function(handler, static_cast<anyID>(clientId), &result) != ERROR_ok) {
+        return std::nullopt;
+    }
+    return result != 0;
+}
+
+}  // namespace
+
 void SdkClient::setFunctions(const TS3Functions& functions) {
     functions_ = functions;
 }
@@ -38,12 +52,12 @@ std::optional<std::vector<std::uint64_t>> SdkClient::serverConnectionHandlers() 
 
 std::optional<bool> SdkClient::sendingWhisper(std::uint64_t handler,
                                               std::uint32_t clientId) const {
-    int result = 0;
-    if (!functions_.isWhispering || clientId > (std::numeric_limits<anyID>::max)() ||
-        functions_.isWhispering(handler, static_cast<anyID>(clientId), &result) != ERROR_ok) {
-        return {};
-    }
-    return result != 0;
+    return readWhisper(functions_.isWhispering, handler, clientId);
+}
+
+std::optional<bool> SdkClient::receivingWhisper(std::uint64_t handler,
+                                               std::uint32_t clientId) const {
+    return readWhisper(functions_.isReceivingWhisper, handler, clientId);
 }
 
 std::optional<int> SdkClient::connectionStatus(std::uint64_t handler) const {
@@ -207,20 +221,8 @@ ClientAttributes SdkClient::clientAttributes(std::uint64_t handler,
 
 std::optional<bool> SdkClient::clientWhispering(std::uint64_t handler,
                                                std::uint32_t clientId) const {
-    auto readWhisper = [this, handler, clientId](
-                           decltype(TS3Functions::isWhispering) function)
-        -> std::optional<bool> {
-        if (function == nullptr || clientId > std::numeric_limits<anyID>::max()) {
-            return std::nullopt;
-        }
-        int result = 0;
-        if (function(handler, static_cast<anyID>(clientId), &result) != ERROR_ok) {
-            return std::nullopt;
-        }
-        return result != 0;
-    };
-    const auto ownWhisper = readWhisper(functions_.isWhispering);
-    const auto receivedWhisper = readWhisper(functions_.isReceivingWhisper);
+    const auto ownWhisper = sendingWhisper(handler, clientId);
+    const auto receivedWhisper = receivingWhisper(handler, clientId);
     if (ownWhisper || receivedWhisper) {
         return ownWhisper.value_or(false) || receivedWhisper.value_or(false);
     }

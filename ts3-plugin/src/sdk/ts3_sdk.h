@@ -94,6 +94,7 @@ public:
     std::optional<std::uint64_t> currentServerConnectionHandler() const;
     std::optional<std::vector<std::uint64_t>> serverConnectionHandlers() const;
     std::optional<bool> sendingWhisper(std::uint64_t handler, std::uint32_t clientId) const;
+    std::optional<bool> receivingWhisper(std::uint64_t handler, std::uint32_t clientId) const;
     std::optional<int> connectionStatus(std::uint64_t handler) const;
     std::optional<std::uint32_t> selfClientId(std::uint64_t handler) const;
     std::optional<std::uint64_t> clientChannelId(std::uint64_t handler, std::uint32_t clientId) const;
