@@ -108,6 +108,7 @@ struct ChannelState {
 
 #[derive(Clone, Debug)]
 struct ClientState {
+    avatar: Option<std::sync::Arc<crate::avatar::Ts6Avatar>>,
     id: u64,
     channel_id: Option<u64>,
     nickname: String,
@@ -137,6 +138,7 @@ impl ClientState {
         Self {
             id,
             channel_id,
+            avatar: None,
             nickname: String::new(),
             input_muted: false,
             mic_input_muted: None,
@@ -184,6 +186,9 @@ impl ClientState {
     }
 
     fn apply_common_properties(&mut self, patch: &PropertyUpdate) {
+        if let Some(value) = patch.avatar {
+            crate::avatar::Ts6Avatar::update(&mut self.avatar, value);
+        }
         if let Some(nickname) = &patch.nickname {
             self.nickname = nickname.clone();
         }
@@ -446,7 +451,7 @@ impl ConnectionState {
             priority_speaker: client.priority_speaker,
             talk_started_at_ms: client.talk_started_at_ms,
             last_talk_ended_at_ms: client.last_talk_ended_at_ms,
-            avatar_hash: None,
+            avatar_hash: client.avatar.as_ref().map(|a| a.version.clone()),
             avatar_url: None,
         }
     }
@@ -1496,7 +1501,9 @@ impl Ts6Session {
             };
             let was_hw_disabled = client.input_hardware_disabled();
             let was_talking = client.talk_status != TalkStatus::Silent;
-            if let Some(value) = event.new_value {
+            if let SelfPropertyFlag::Avatar(value) = event.flag {
+                crate::avatar::Ts6Avatar::update(&mut client.avatar, value);
+            } else if let Some(value) = event.new_value {
                 match event.flag {
                     SelfPropertyFlag::FlagTalking => {
                         client.set_talking(value, now_ms);
@@ -1523,7 +1530,7 @@ impl Ts6Session {
                         client.input_deactivated = Some(false);
                         client.disabled_evidence = Some(value);
                     }
-                    SelfPropertyFlag::OutputHardware => {}
+                    SelfPropertyFlag::Avatar(_) | SelfPropertyFlag::OutputHardware => {}
                     SelfPropertyFlag::IsRecording => client.is_recording = value,
                     SelfPropertyFlag::PrioritySpeaker => {
                         client.priority_speaker = value;

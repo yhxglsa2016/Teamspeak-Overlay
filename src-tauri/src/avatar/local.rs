@@ -27,7 +27,10 @@ use windows_sys::{
             FILE_GENERIC_READ, FILE_SHARE_READ, FILE_TYPE_DISK, VOLUME_NAME_GUID,
         },
         System::{Com::CoTaskMemFree, IO::IO_STATUS_BLOCK},
-        UI::Shell::{FOLDERID_RoamingAppData, SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY},
+        UI::Shell::{
+            FOLDERID_LocalAppData, FOLDERID_RoamingAppData, SHGetKnownFolderPath,
+            KF_FLAG_DONT_VERIFY,
+        },
     },
 };
 
@@ -60,11 +63,22 @@ impl<'a> RelativeHint<'a> {
 }
 
 pub(super) fn ts3_root() -> Option<PathBuf> {
+    known_root(false)
+}
+#[cfg(not(test))]
+pub(super) fn ts6_root() -> Option<PathBuf> {
+    known_root(true)
+}
+fn known_root(ts6: bool) -> Option<PathBuf> {
     let mut value = ptr::null_mut();
     // DONT_VERIFY avoids touching the configured location before it passes local-drive checks.
     let result = unsafe {
         SHGetKnownFolderPath(
-            &FOLDERID_RoamingAppData,
+            if ts6 {
+                &FOLDERID_LocalAppData
+            } else {
+                &FOLDERID_RoamingAppData
+            },
             KF_FLAG_DONT_VERIFY as u32,
             ptr::null_mut(),
             &mut value,
@@ -76,7 +90,11 @@ pub(super) fn ts3_root() -> Option<PathBuf> {
             .take_while(|offset| unsafe { *value.add(*offset) } != 0)
             .count();
         let path = OsString::from_wide(unsafe { std::slice::from_raw_parts(value, len) });
-        Some(PathBuf::from(path).join("TS3Client").join("cache"))
+        Some(PathBuf::from(path).join(if ts6 {
+            "TeamSpeak/Cache/Default"
+        } else {
+            "TS3Client/cache"
+        }))
     } else {
         None
     };
@@ -236,7 +254,53 @@ pub(super) fn read_hint(root: &Path, hint: &RelativeHint<'_>) -> Option<(Vec<u8>
     let server = open_child(chain.last()?, OsStr::new(hint.server), true)?;
     let clients = open_child(&server, OsStr::new("clients"), true)?;
     let file = open_child(&clients, OsStr::new(hint.filename), false)?;
+    read_file(file)
+}
+fn read_file(file: File) -> Option<(Vec<u8>, FileStamp)> {
     let before = stamp(&file)?;
     let bytes = read_bounded(&file)?;
     (bytes.len() as u64 == before.length && stamp(&file)? == before).then_some((bytes, before))
+}
+
+pub(super) fn read_ts6(root: &Path, checksum: super::Checksum) -> Option<(Vec<u8>, FileStamp)> {
+    use md5::{Digest, Md5};
+    let chain = open_root(root)?;
+    let mut budget = 32 * 1024 * 1024u64;
+    let mut remaining = 4096usize;
+    for server in std::fs::read_dir(root).ok()?.take(128).flatten() {
+        let Some(dir) = open_child(chain.last()?, &server.file_name(), true) else {
+            continue;
+        };
+        let Some(clients) = open_child(&dir, OsStr::new("clients"), true) else {
+            continue;
+        };
+        let Ok(files) = std::fs::read_dir(server.path().join("clients")) else {
+            continue;
+        };
+        for entry in files.flatten() {
+            remaining = remaining.checked_sub(1)?;
+            let name = entry.file_name();
+            if !name
+                .to_str()
+                .and_then(|s| s.strip_prefix("avatar_"))
+                .is_some_and(|s| {
+                    matches!(s.len(), 40 | 64) && s.bytes().all(|b| (b'a'..=b'p').contains(&b))
+                })
+            {
+                continue;
+            }
+            let Some(file) = open_child(&clients, &name, false) else {
+                continue;
+            };
+            let Some(info) = stamp(&file) else { continue };
+            budget = budget.checked_sub(info.length)?;
+            if let Some((bytes, stamp)) = read_file(file) {
+                // MD5 is the host's content identifier only. All image limits still apply.
+                if Md5::digest(&bytes)[..] == checksum.0 {
+                    return Some((bytes, stamp));
+                }
+            }
+        }
+    }
+    None
 }

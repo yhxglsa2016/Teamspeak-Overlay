@@ -187,6 +187,9 @@ fn parse_properties_map(properties: &Map<String, Value>) -> PropertyUpdate {
         first_present(properties, keys).is_some_and(|(_, value)| parse_bool(value).is_none())
     };
     PropertyUpdate {
+        avatar: properties
+            .get("flagAvatar")
+            .map(|v| v.as_str().and_then(crate::avatar::Checksum::parse)),
         nickname: properties
             .get("nickname")
             .and_then(Value::as_str)
@@ -646,6 +649,21 @@ fn parse_client_self_property_updated(
     let flag = match first_present(payload, &["flag", "property"]) {
         None => return Err(ProtocolError::MissingField("flag")),
         Some((_, Value::String(text))) => {
+            if text == "flagAvatar" {
+                let raw = payload
+                    .get("properties")
+                    .and_then(|p| p.get("flagAvatar"))
+                    .or_else(|| payload.get("newValue"))
+                    .or_else(|| payload.get("value"))
+                    .ok_or(ProtocolError::MissingField("flagAvatar"))?;
+                return Ok(ClientSelfPropertyUpdated {
+                    connection_id,
+                    flag: SelfPropertyFlag::Avatar(
+                        raw.as_str().and_then(crate::avatar::Checksum::parse),
+                    ),
+                    new_value: None,
+                });
+            }
             parse_self_property_flag(text).ok_or(ProtocolError::InvalidEnum("flag"))?
         }
         Some((_, _)) => return Err(ProtocolError::InvalidField("flag")),

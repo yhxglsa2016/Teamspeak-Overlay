@@ -356,3 +356,73 @@ fn pending_slots_are_bounded_and_superseded_work_is_revoked() {
     drop(pending);
     assert!(Arc::clone(&service).reserve(scope).is_some());
 }
+
+#[test]
+fn ts6_cache_matches_only_valid_content_and_revokes_old_versions() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("x".repeat(88)).join("clients");
+    fs::create_dir_all(&dir).unwrap();
+    let bytes = png([42, 13, 17]);
+    let raw = md5::Md5::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<String>();
+    let check = Checksum::parse(&raw).unwrap();
+    assert!(!format!("{check:?}").contains(&raw));
+    assert!(Checksum::parse(&"+1".repeat(16)).is_none());
+    fs::write(dir.join(NAME), b"wrong").unwrap();
+    fs::write(dir.join("avatar_bad"), &bytes).unwrap();
+    assert!(local::read_ts6(root.path(), check).is_none());
+    for len in [40, 64] {
+        let path = dir.join(format!("avatar_{}", "p".repeat(len)));
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(local::read_ts6(root.path(), check).unwrap().0, bytes);
+        fs::remove_file(path).unwrap();
+    }
+    let mut slot = None;
+    Ts6Avatar::update(&mut slot, Some(check));
+    let version = slot.as_ref().unwrap().version.clone();
+    Ts6Avatar::update(&mut slot, Some(check));
+    assert_eq!(ts6_checksum(&version), Some(check));
+    Ts6Avatar::update(&mut slot, Checksum::parse(&"a".repeat(32)));
+    assert_eq!(ts6_checksum(&version), None);
+    let changed = slot.as_ref().unwrap().version.clone();
+    Ts6Avatar::update(&mut slot, None);
+    assert_eq!(ts6_checksum(&changed), None);
+}
+
+#[tokio::test]
+async fn ts6_thumbnail_requires_current_member_and_session() {
+    let root = tempfile::tempdir().unwrap();
+    let bytes = png([12, 34, 56]);
+    create_cache(root.path(), &bytes);
+    let service = AvatarService::with_test_root(root.path().to_owned());
+    let store = VoiceStateStore::default();
+    let initial = store
+        .reset_session(SessionReset::Syncing(DataSourceKind::Ts6), 1)
+        .unwrap();
+    let mut slot = None;
+    let checksum = Checksum(md5::Md5::digest(&bytes).into());
+    Ts6Avatar::update(&mut slot, Some(checksum));
+    let version = slot.as_ref().unwrap().version.clone();
+    let mut client = member();
+    client.id = "ts6:1:2".into();
+    client.avatar_hash = Some(version.clone());
+    let snapshot = VoiceSnapshot {
+        sync_state: SyncState::Ready,
+        connection_id: Some(DecimalId(1)),
+        members: vec![client],
+        ..initial
+    };
+    store.replace_snapshot(snapshot).unwrap().unwrap();
+    let url = service
+        .resolve_ts6(&store, version.clone(), checksum)
+        .await
+        .unwrap();
+    assert!(url.starts_with("data:image/png;base64,"));
+    store.reset_session(SessionReset::Invalidated, 2).unwrap();
+    assert!(service
+        .resolve_ts6(&store, version, checksum)
+        .await
+        .is_none());
+}

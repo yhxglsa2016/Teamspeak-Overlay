@@ -335,6 +335,12 @@ export interface ChannelActivityEvent {
 - **中可信**：无高可信证据，本人明确 `inputHardware === true`、`inputDeactivated === false` 且 `inputMuted === false`。只有已证实等价的组合可代替硬件与停用位，单独 `inputHardwareDisabled: false` 不补齐缺失字段。同源其余已建立连接（含隐藏、未入选或同步中）均须有显式未激活、禁用或静音证据，否则不亮中可信标记。
 - **不亮标**：连接非 Ready、自身未知、必需值缺失/非法、证据冲突或过期。字段在连接内保留 true/false/未知，增量缺字段保持，显式无效值撤回证据。快照缺失从未知开始，显式实测静音、停用或硬件禁用与正在发言相矛盾时标记为 none，禁止继续引用旧的高可信证据。禁止从 `unwrap_or` 或成员行显示布尔值推断输入可用。停止仅撤回高可信证据，断线、重认证与切频道清除旧会话证据。跨来源各自判定，两端确认自身发言可同时亮标。
 
+#### v1.1 TS6 服务器头像
+
+从成员快照、移动和属性增量的 `properties.flagAvatar` 读取 32 位十六进制 MD5；本人 `clientSelfPropertyUpdated` 的 `flagAvatar` 优先取同名属性，兼容 `newValue`。增量缺字段保留，显式空值或无效值清除。只向前端发布不透明的 `avatarHash` 版本，保留 `avatarUrl = null`。仅当前就绪成员可经既有 IPC 获取缩略图。
+
+Rust 在 Windows LocalAppData 下的 `TeamSpeak/Cache/Default/<服务器>/clients/` 查找 `avatar_` 后接 40 或 64 个 a～p 的文件。MD5 仅用于匹配内容，沿用 2 MiB、文件句柄校验和静态缩略图限制。单次最多检查 128 个根目录项、4096 个客户端目录项、32 MiB 候选内容。未命中时依次等待 250、1000、3000 ms 重试，失败显示首字母。忽略远程账户头像 URL。
+
 ### 3.4 TS3 自制插件与可信 TCP Bridge 规范
 
 #### 3.4.1 SDK 依赖与 C++17 构建约束
@@ -794,3 +800,4 @@ Release 验收通过 `scripts/perf/measure-release.ps1` 采样。CPU 以各进�
 | 2026-12-20 | DEF-003。§3.4.2 补充 TS3 普通发言停止与仍在接收的耳语交叠时的投影规则。 |
 | 2026-12-20 | DEF-003 实机复验。§3.4.2 补记普通停止时仍为真的宿主发言标志，以及显式耳语停止的优先级。 |
 | 2026-12-20 | DEF-005。§3.4.3 和 §9 同步 TS3 SDK 可下载头像，Overlay 仅读取经校验的本地文件。 |
+| 2026-12-20 | §3.3 补充 TS6 服务器头像更新、本地匹配与回退规则。 |

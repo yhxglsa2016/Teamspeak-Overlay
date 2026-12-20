@@ -119,6 +119,7 @@ pub struct ClientSnapshot {
 /// frame and must preserve the existing value; `Some(false)` overrides.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PropertyUpdate {
+    pub(crate) avatar: Option<Option<crate::avatar::Checksum>>,
     pub nickname: Option<String>,
     pub away: Option<bool>,
     pub flag_talking: Option<bool>,
@@ -161,6 +162,7 @@ pub struct ClientMoved {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelfPropertyFlag {
+    Avatar(Option<crate::avatar::Checksum>),
     FlagTalking,
     InputMuted,
     OutputMuted,
