@@ -151,6 +151,7 @@ export interface VoiceOverlayViewState {
   groups: readonly VoiceGroupViewState[];
   /** 额外服务器摘要角标数量（0 表示不显示） */
   overflowServerCount: number;
+  reserveEmptySummary?: boolean;
   /** 极端降级时隐藏动态条 */
   showActivityFeed: boolean;
   /** 极端降级态（仅保留最高优先级组标头与 1 行） */
@@ -360,8 +361,8 @@ export class VoiceOverlayController {
         const pausedView: VoiceOverlayViewState = this.viewState
           ? {
               ...this.viewState, paused: true, nowMs,
+              activityItems: [], nextActivityExpiryAtMs: null, nextTimerAtMs: null,
               ...(this.viewState.multiServer ? {
-                activityItems: [], nextActivityExpiryAtMs: null, nextTimerAtMs: null,
                 feedSessionId: this.multiFeedSessionId(),
               } : {}),
             }
@@ -481,15 +482,14 @@ export class VoiceOverlayController {
 
   private syncActivityFeedOnly(nowMs: number): void {
     const snapshot = this.voiceState.snapshot;
-    let feed = syncActivityFeed(this.activityFeed, snapshot, {
-      enabled: this.settings.activityFeedEnabled,
-    });
+    const enabled = !this.paused && this.settings.activityFeedEnabled;
+    let feed = syncActivityFeed(this.activityFeed, snapshot, { enabled });
     feed = pruneActivityFeed(feed, nowMs);
     for (const event of this.voiceState.activities) {
       feed = applyActivityEvent(feed, event, {
         nowMs,
         durationSec: this.settings.activityFeedDurationSec,
-        enabled: this.settings.activityFeedEnabled,
+        enabled,
       });
     }
     this.activityFeed = feed;
@@ -880,6 +880,14 @@ export class VoiceOverlayController {
       }
     }
 
+    // Freeze the summary slot, but count only live groups outside the visible rows.
+    const overflowServerCount = result.extreme || !result.groups.length
+      ? 0
+      : collection.layout.overflowServerCount + collection.groups.filter(
+          (group) => !group.reconnecting && !groupViews.some(
+            (view) => view.keyId === connectionKeyId(group.key),
+          ),
+        ).length;
     const firstAliveGroup = firstAliveView
       ? groupsById.get(firstAliveView.keyId)
       : null;
@@ -914,7 +922,8 @@ export class VoiceOverlayController {
       multiServer: true,
       layoutGeneration: this.settings.multiLayoutGeometry?.generation,
       groups: groupViews,
-      overflowServerCount: result.overflowSummaryCount,
+      overflowServerCount,
+      reserveEmptySummary: result.overflowSummaryCount > 0 && overflowServerCount === 0,
       showActivityFeed: result.showActivityFeed,
       extreme: result.extreme,
       feedSessionId: this.multiFeedSessionId(),

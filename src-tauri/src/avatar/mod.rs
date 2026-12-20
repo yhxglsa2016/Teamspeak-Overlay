@@ -72,15 +72,28 @@ struct Entry {
     png: Vec<u8>,
 }
 
+type PreviousAvatar = (local::FileStamp, [u8; 32], String);
+
+struct Refresh {
+    generation: u64,
+    previous: Option<PreviousAvatar>,
+}
+
 #[derive(Default)]
 struct Cache {
     entries: VecDeque<Entry>,
-    pending: HashMap<AvatarScope, u64>,
+    pending: HashMap<AvatarScope, Refresh>,
     bytes: usize,
     generation: u64,
 }
 
 impl Cache {
+    fn active(&self, pending: &Pending) -> bool {
+        self.pending
+            .get(&pending.scope)
+            .is_some_and(|refresh| refresh.generation == pending.generation)
+    }
+
     fn take(&mut self, index: usize) -> Option<Entry> {
         let entry = self.entries.remove(index)?;
         self.bytes -= entry.png.capacity();
@@ -223,14 +236,23 @@ impl AvatarService {
 
     fn reserve(self: Arc<Self>, scope: AvatarScope) -> Option<Pending> {
         let mut cache = self.cache.lock().ok()?;
+        // A second notification can arrive while the first is waiting for the file.
+        let superseded = cache.pending.remove(&scope);
         let previous = cache
             .invalidate(&scope)
-            .map(|entry| (entry.stamp, entry.digest, entry.version));
+            .map(|entry| (entry.stamp, entry.digest, entry.version))
+            .or_else(|| superseded?.previous);
         let slot = Arc::clone(&self.queued).try_acquire_owned().ok()?;
         // The pending map is bounded by the same slots. A newer hint revokes the older one.
         cache.generation = cache.generation.checked_add(1)?;
         let generation = cache.generation;
-        cache.pending.insert(scope.clone(), generation);
+        cache.pending.insert(
+            scope.clone(),
+            Refresh {
+                generation,
+                previous: previous.clone(),
+            },
+        );
         drop(cache);
         Some(Pending {
             service: self,
@@ -311,7 +333,7 @@ impl AvatarService {
             return None;
         }
         let mut cache = self.cache.lock().ok()?;
-        if cache.pending.get(&pending.scope) != Some(&pending.generation) {
+        if !cache.active(&pending) {
             return None;
         }
         let version = entry.version.clone();
@@ -324,7 +346,7 @@ struct Pending {
     service: Arc<AvatarService>,
     scope: AvatarScope,
     generation: u64,
-    previous: Option<(local::FileStamp, [u8; 32], String)>,
+    previous: Option<PreviousAvatar>,
     _slot: OwnedSemaphorePermit,
 }
 
@@ -333,14 +355,14 @@ impl Pending {
         self.service
             .cache
             .lock()
-            .is_ok_and(|cache| cache.pending.get(&self.scope) == Some(&self.generation))
+            .is_ok_and(|cache| cache.active(self))
     }
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
         if let Ok(mut cache) = self.service.cache.lock() {
-            if cache.pending.get(&self.scope) == Some(&self.generation) {
+            if cache.active(self) {
                 cache.pending.remove(&self.scope);
             }
         }

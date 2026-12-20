@@ -28,6 +28,7 @@ import {
 import { bootstrapVoiceOverlay } from "./voiceBootstrap";
 import {
   BELOW_ACTIVITY_RESERVED_HEIGHT_PX,
+  EXTRA_SERVERS_SUMMARY_RESERVED_HEIGHT_PX,
   GROUP_GAP_PX,
   GROUP_HEADER_MEMBER_GAP_PX,
   GROUP_OVERFLOW_RESERVED_HEIGHT_PX,
@@ -527,6 +528,9 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
                   </section>
                 ))}
               </div>
+              {viewState?.reserveEmptySummary && (
+                <div aria-hidden style={{ height: EXTRA_SERVERS_SUMMARY_RESERVED_HEIGHT_PX }} />
+              )}
               {(viewState?.overflowServerCount ?? 0) > 0 && (
                 <ExtraServersSummary
                   count={viewState?.overflowServerCount ?? 0}

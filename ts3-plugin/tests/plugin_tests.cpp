@@ -120,6 +120,7 @@ public:
     std::uint64_t currentHandler = 0;
 
     std::function<void()> duringTalkQuery;
+    std::function<void()> duringEnumeration;
     std::function<void()> duringWhisperQuery;
     bool failEnumeration = false;
     bool failConnectionStatus = false;
@@ -199,6 +200,9 @@ private:
 
     static unsigned int stubHandlerList(uint64** result) {
         auto& fake = *g_fake;
+        if (auto hook = std::move(fake.duringEnumeration)) {
+            hook();
+        }
         *result = static_cast<uint64*>(fake.allocateRaw((fake.handlers.size() + 1) * sizeof(uint64)));
         auto* out = *result;
         for (const auto& entry : fake.handlers) {
@@ -500,12 +504,18 @@ struct Harness {
     sdk::SdkClient sdk;
     std::vector<state::StateEvent> events;
     std::uint64_t now = 1000;
+    std::function<void()> duringClock;
     state::PluginState state;
 
     explicit Harness(std::size_t deltaCapacity = queue::kDeltaCapacity)
         : sdk(),
           events(),
-          state(sdk, [this]() { return now; },
+          state(sdk, [this]() {
+                    if (auto hook = std::move(duringClock)) {
+                        hook();
+                    }
+                    return now;
+                },
                 [this](const state::StateEvent& event) { events.push_back(event); }, deltaCapacity) {
         FakeSdk::g_fake = &fake;
         sdk.setFunctions(fake.functions());
@@ -1193,6 +1203,22 @@ void testSelfMoveInvalidatesBeforeCapture() {
           "a resync cannot resurrect the previous Ready snapshot");
 }
 
+void testMoveDoesNotRemoveReusedHandler() {
+    Harness harness;
+    configureStandardHandler(harness.fake);
+    harness.fake.failEnumeration = true;
+    harness.state.initialize();
+    harness.state.onConnectStatusChange(7, STATUS_CONNECTION_ESTABLISHED, 0);
+    harness.fake.failEnumeration = false;
+    harness.fake.duringEnumeration = [&] {
+        harness.state.onServerStop(7, nullptr);
+        harness.state.onConnectStatusChange(7, STATUS_CONNECTION_ESTABLISHED, 0);
+    };
+    harness.state.onClientMove(7, 5, 100, 0, 0, nullptr);
+    check(harness.state.connectionIds() == std::vector<std::uint64_t>({2}),
+          "an old self leave must not remove the replacement connection");
+}
+
 void testPassiveAvatarLifecycle() {
     Harness harness;
     configureStandardHandler(harness.fake);
@@ -1294,6 +1320,13 @@ void testPassiveAvatarLifecycle() {
 
     report(("C:\\untrusted\\" + hint).c_str());
     check(!memberById(harness.state.snapshot(), 2).avatarCacheHint, "reject foreign cache roots");
+    harness.duringClock = [&] {
+        harness.state.onServerStop(7, nullptr);
+        harness.state.onConnectStatusChange(7, STATUS_CONNECTION_ESTABLISHED, 0);
+    };
+    report(path.c_str());
+    check(!memberById(harness.state.snapshot(), 2).avatarCacheHint,
+          "a stale avatar callback cannot update a replacement connection");
 }
 
 void testShutdownDrainsHostCapture() {
@@ -1809,6 +1842,7 @@ int main() {
         &testSilentReentryRejectsOlderTalkEdit,
         &testSelfMoveInvalidatesBeforeCapture,
         &testPassiveAvatarLifecycle,
+        &testMoveDoesNotRemoveReusedHandler,
         &testShutdownDrainsHostCapture,
         &testSdkFailureToleranceAndBoundaries,
         &testRequiredQueryRecovery,

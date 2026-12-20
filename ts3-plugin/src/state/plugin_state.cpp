@@ -572,7 +572,7 @@ PluginState::Cache PluginState::captureSnapshot(std::uint64_t handler, const Cac
 }
 
 void PluginState::rebuildSnapshot(std::uint64_t handler, std::uint64_t newChannel,
-                                  std::uint64_t channelFilter) {
+                                  std::uint64_t channelFilter, const Connection* expected) {
     HostCall lease(*this);
     if (!lease) {
         return;
@@ -590,6 +590,9 @@ void PluginState::rebuildSnapshot(std::uint64_t handler, std::uint64_t newChanne
                 return;
             }
             auto& current = it->second;
+            if (attempt == 0 && !current.matches(expected)) {
+                return;
+            }
             if (invalidated) {
                 if (current.voice == (std::numeric_limits<std::uint64_t>::max)()) {
                     throw std::overflow_error("TS3 voice session exhausted");
@@ -707,6 +710,10 @@ void PluginState::onConnectStatusChange(std::uint64_t handler, int status, unsig
 }
 
 void PluginState::onServerStop(std::uint64_t handler, const char*) {
+    removeConnection(handler, nullptr);
+}
+
+void PluginState::removeConnection(std::uint64_t handler, const Connection* expected) {
     std::shared_ptr<const Cache> retired;
     queue::RetiredEvents dropped;
     StateEvent removed;
@@ -715,8 +722,11 @@ void PluginState::onServerStop(std::uint64_t handler, const char*) {
         if (!active_) {
             return;
         }
-        ++topologyVersion_;
         const auto it = connections_.find(handler);
+        if (expected && (it == connections_.end() || !it->second.matches(expected))) {
+            return;
+        }
+        ++topologyVersion_;
         if (it == connections_.end()) {
             return;
         }
@@ -728,17 +738,19 @@ void PluginState::onServerStop(std::uint64_t handler, const char*) {
     notify(removed);
 }
 
-void PluginState::edit(std::uint64_t handler, const Edit& change) {
+void PluginState::edit(std::uint64_t handler, const Edit& change, const Connection* expected) {
     HostCall lease(*this);
     if (!lease) {
         return;
     }
-    enumerate();
+    if (!expected) {
+        enumerate();
+    }
     Connection before;
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
         const auto it = connections_.find(handler);
-        if (!active_ || it == connections_.end()) {
+        if (!active_ || it == connections_.end() || !it->second.matches(expected)) {
             return;
         }
         ++it->second.captureVersion;
@@ -748,7 +760,10 @@ void PluginState::edit(std::uint64_t handler, const Edit& change) {
         rebuildSnapshot(handler);
         return;
     }
+    editReady(handler, before, change);
+}
 
+void PluginState::editReady(std::uint64_t handler, const Connection& before, const Edit& change) {
     auto draft = std::make_shared<Cache>(*before.cache);
     const auto now = nowMs();
     auto delta = change(*draft, now);
@@ -862,24 +877,25 @@ void PluginState::handleClientMove(std::uint64_t handler, std::uint32_t clientId
     if (!lease) {
         return;
     }
-    enumerate();
-    bool rebuild = false;
-    bool selfMove = false;
+    // Enumeration can re-enter the plugin and reuse the same SDK handler.
+    Connection before;
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
         const auto it = connections_.find(handler);
-        if (it == connections_.end()) {
-            return;
+        if (it != connections_.end()) {
+            before = it->second;
         }
-        const auto& snapshot = it->second.cache->snapshot;
-        selfMove = it->second.selfClient == clientId;
-        rebuild = selfMove || snapshot.syncState != protocol::SyncState::Ready;
     }
-    if (rebuild) {
+    enumerate();
+    if (!before.cache) {
+        return;  // Newly discovered connections receive a full baseline.
+    }
+    const bool selfMove = before.selfClient == clientId;
+    if (selfMove || before.cache->snapshot.syncState != protocol::SyncState::Ready) {
         if (selfMove && newChannel == 0) {
-            onServerStop(handler, nullptr);
+            removeConnection(handler, &before);
         } else {
-            rebuildSnapshot(handler, selfMove ? newChannel : 0);
+            rebuildSnapshot(handler, selfMove ? newChannel : 0, 0, &before);
         }
         return;
     }
@@ -914,7 +930,7 @@ void PluginState::handleClientMove(std::uint64_t handler, std::uint32_t clientId
             return {};
         }
         return delta;
-    });
+    }, &before);
 }
 
 void PluginState::onClientMove(std::uint64_t handler, std::uint32_t clientId,
@@ -997,35 +1013,37 @@ void PluginState::onUpdateChannelEdited(std::uint64_t handler, std::uint64_t cha
 }
 
 void PluginState::onAvatarUpdated(std::uint64_t handler, std::uint32_t clientId, const char* path) {
-    const auto now = nowMs();
-    queue::RetiredEvents dropped;
-    std::shared_ptr<const Cache> retired;
-    std::lock_guard<std::mutex> lock(stateMutex_);
-    const auto it = connections_.find(handler);
-    if (!active_ || it == connections_.end() ||
-        it->second.cache->snapshot.syncState != protocol::SyncState::Ready) {
+    HostCall lease(*this);
+    if (!lease) {
         return;
     }
-    auto& connection = it->second;
-    auto draft = std::make_shared<Cache>(*connection.cache);
-    auto* member = findMember(*draft, clientId);
-    if (!member) {
-        return;
+    Connection before;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        const auto it = connections_.find(handler);
+        if (!active_ || it == connections_.end() ||
+            it->second.cache->snapshot.syncState != protocol::SyncState::Ready) {
+            return;
+        }
+        ++it->second.captureVersion;
+        before = it->second;
     }
-    member->avatarCacheHint = path && *path ? relativeAvatarHint(path, clientId == draft->snapshot.selfClientId) : std::nullopt;
-    protocol::MemberPatch patch;
-    patch.avatarCacheHint = member->avatarCacheHint;
-    protocol::DeltaPayload delta;
-    delta.kind = protocol::DeltaKind::MemberUpdate;
-    delta.clientId = clientId;
-    delta.timestampMs = now;
-    delta.properties = std::move(patch);
-    auto event = makeEvent(handler, connection, StateEvent::Kind::Delta);
-    event.delta = std::move(delta);
-    queue_.push(std::move(event), dropped);
-    ++connection.captureVersion;
-    draft->snapshot.updatedAtMs = now;
-    retired = std::exchange(connection.cache, std::move(draft));
+    editReady(handler, before, [&](Cache& cache, std::uint64_t now) -> std::optional<protocol::DeltaPayload> {
+        auto* member = findMember(cache, clientId);
+        if (!member) {
+            return {};
+        }
+        member->avatarCacheHint = path && *path
+            ? relativeAvatarHint(path, clientId == cache.snapshot.selfClientId) : std::nullopt;
+        protocol::MemberPatch patch;
+        patch.avatarCacheHint = member->avatarCacheHint;
+        protocol::DeltaPayload delta;
+        delta.kind = protocol::DeltaKind::MemberUpdate;
+        delta.clientId = clientId;
+        delta.timestampMs = now;
+        delta.properties = std::move(patch);
+        return delta;
+    });
 }
 
 void PluginState::onUpdateClient(std::uint64_t handler, std::uint32_t clientId) {

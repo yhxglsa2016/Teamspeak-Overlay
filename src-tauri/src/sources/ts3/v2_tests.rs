@@ -932,6 +932,10 @@ async fn v2_local_avatar_changes_clear_leave_and_do_not_survive_id_or_session_re
         .send_v2(frames.frame(11, 1, update(Some(hint.clone()))))
         .await;
     h.wait(|| avatar().is_none()).await;
+    // Both the flag and download callback may precede replacement of the same file.
+    plugin
+        .send_v2(frames.frame(11, 1, update(Some(hint.clone()))))
+        .await;
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(
         avatar().is_none(),

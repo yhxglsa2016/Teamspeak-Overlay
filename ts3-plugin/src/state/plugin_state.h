@@ -109,6 +109,10 @@ private:
         std::uint64_t expectedChannel = 0;
         std::uint64_t selfClient = 0;
         std::shared_ptr<const Cache> cache;
+
+        bool matches(const Connection* expected) const {
+            return !expected || (id == expected->id && voice == expected->voice);
+        }
     };
 
     class HostCall {
@@ -135,9 +139,11 @@ private:
     StateEvent prepareBaseline(std::uint64_t handler, Connection& connection,
                                queue::RetiredEvents& dropped);
     void rebuildSnapshot(std::uint64_t handler, std::uint64_t newChannel = 0,
-                         std::uint64_t channelFilter = 0);
+                         std::uint64_t channelFilter = 0, const Connection* expected = nullptr);
+    void removeConnection(std::uint64_t handler, const Connection* expected);
     Cache captureSnapshot(std::uint64_t handler, const Cache* previous);
-    void edit(std::uint64_t handler, const Edit& change);
+    void edit(std::uint64_t handler, const Edit& change, const Connection* expected = nullptr);
+    void editReady(std::uint64_t handler, const Connection& before, const Edit& change);
     void handleClientMove(std::uint64_t handler, std::uint32_t clientId,
                           std::uint64_t oldChannelId, std::uint64_t newChannelId,
                           const char* reason);

@@ -394,6 +394,13 @@ describe("多服分组视图、独立席位与高度降级", () => {
     expect(view.groups).toHaveLength(4);
     expect(view.groups.map((entry) => entry.capacity)).toEqual([1, 1, 1, 1]);
     expect(view.overflowServerCount).toBe(1);
+    const offline = placeholderOf(groups[4]);
+    harness.emitStructure("10", [...groups.slice(0, 4), offline], {
+      updatedGroups: [offline], layout,
+    });
+    expect(harness.latest().groups.map((entry) => entry.capacity)).toEqual([1, 1, 1, 1]);
+    expect(harness.latest().overflowServerCount).toBe(0);
+    expect(harness.latest().reserveEmptySummary).toBe(true);
   });
 
   it("单纯断线占位冻结原容量与其他组行位，普通候选不抢占且高度固定（MS06）", async () => {
@@ -696,7 +703,24 @@ describe("原生几何世代与固定槽位（MS13–MS15）", () => {
   });
 });
 
-describe("多服动态消费水位", () => {
+describe("动态消费水位", () => {
+  it("单服暂停时清空动态并消费隐藏期间的事件", async () => {
+    const a = group(key("1"), [member("a")]);
+    const harness = await createHarness([a], makeLayout({ multiServer: { enabled: false } }));
+    const guest = member("guest");
+    harness.emitDelta(a, "1", { kind: "member_joined", memberId: guest.id, member: guest });
+    harness.emitActivity(a, "1");
+    expect(harness.latest().activityItems).toHaveLength(1);
+    harness.controller.setOverlayState({ actuallyVisible: false });
+    const paused = harness.latest();
+    harness.emitDelta(a, "2", { kind: "member_left", memberId: guest.id });
+    harness.emitActivity(a, "2", { kind: "leave" });
+    harness.clock.advanceTo(1200);
+    harness.controller.setOverlayState({ actuallyVisible: true });
+    expect(harness.latest().activityItems).toHaveLength(0);
+    expect(paused.activityItems).toHaveLength(0);
+  });
+
   it("隐藏后立即清空动态，4 秒内重显也不重播隐藏期间的进出", async () => {
     const a = group(key("1"), [member("a")]);
     const b = group(key("2"), [member("b")]);
