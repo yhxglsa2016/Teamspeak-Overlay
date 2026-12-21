@@ -46,6 +46,9 @@
     "allow-set-ts3-bridge-port",
     "allow-open-ts3-plugin-directory",
     "allow-open-logs-directory",
-    "allow-get-diagnostics-info"
+    "allow-get-diagnostics-info",
+    "allow-open-project-link",
+    "allow-check-for-updates",
+    "allow-open-release-page"
   ]
 }

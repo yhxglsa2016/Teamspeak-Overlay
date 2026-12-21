@@ -1,3 +1,4 @@
+import { t, localize } from "../../i18n";
 import { invoke } from "@tauri-apps/api/core";
 import type { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { AudioLines, Cable, CircleCheck, Code, Layers, SlidersHorizontal } from "lucide-react";
@@ -6,6 +7,7 @@ import { useEffect, useRef, useState } from "react";
 import { ConnectionsPage } from "../../components/settings/ConnectionsPage";
 import { DeveloperPage } from "../../components/settings/DeveloperPage";
 import { ExtensionsPage } from "../../components/settings/ExtensionsPage";
+import { SettingsBrand } from "../../components/settings/ProjectInfo";
 import {
   ConfigPatchScheduler,
   DEFAULT_ACCENT_COLOR,
@@ -58,7 +60,7 @@ const NAV_ITEMS: readonly { id: Exclude<SettingsPage, "developer">; label: strin
 function describeError(cause: unknown): string {
   if (typeof cause === "string") return cause;
   if (cause instanceof Error) return cause.message;
-  return "操作失败，请稍后重试";
+  return t("操作失败，请稍后重试");
 }
 
 export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
@@ -74,6 +76,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
   const [mockState, setMockState] = useState<MockRuntimeState | null>(null);
   const contentRef = useRef<HTMLElement>(null);
   const [page, setPage] = useState<SettingsPage>("connections");
+  const [updateAvailable, setUpdateAvailable] = useState(false);
   useEffect(() => { contentRef.current?.scrollTo(0, 0); }, [page]);
   const [developerEnabled, setDeveloperEnabled] = useState(() => {
     try {
@@ -177,7 +180,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
         applyMergedConfigResponse(await invoke<AppConfig>("get_config"));
         reportAlert(describeError(cause));
       } catch (refreshCause) {
-        reportAlert(describeError(cause) + "\n刷新配置失败：" + describeError(refreshCause));
+        reportAlert(describeError(cause) + "\n" + t("刷新配置失败：") + describeError(refreshCause));
       }
     }
   }
@@ -332,7 +335,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
   }, [accentColor]);
 
   useEffect(() => subscribeLyricsStatus(
-    windowHandle, setLyricsStatus, () => reportAlert("读取歌词连接状态失败"),
+    windowHandle, setLyricsStatus, () => reportAlert(t("读取歌词连接状态失败")),
   ), [windowHandle]);
 
   async function flushSettings() {
@@ -388,17 +391,17 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
     void runOverlayAction(
       "set_voice_overlay_visible",
       { visible },
-      visible ? "语音悬浮窗已显示" : "语音悬浮窗已隐藏",
+      visible ? t("语音悬浮窗已显示") : t("语音悬浮窗已隐藏"),
     );
   }
 
   function handleToggleLocked(locked: boolean) {
     const lyrics = configRef.current?.overlays.lyrics;
-    const target = lyrics?.enabled && lyrics.lockMode === "linked" ? "语音和歌词悬浮窗" : "语音悬浮窗";
+    const target = lyrics?.enabled && lyrics.lockMode === "linked" ? t("语音和歌词悬浮窗") : t("语音悬浮窗");
     void runOverlayAction(
       "set_voice_overlay_locked",
       { locked },
-      locked ? target + "已锁定" : "已解锁，可拖动" + target,
+      locked ? t("{0}已锁定", { 0: target }) : t("已解锁，可拖动{0}", { 0: target }),
     );
   }
 
@@ -406,7 +409,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
     void runOverlayAction(
       "reset_voice_overlay_position",
       undefined,
-      "语音悬浮窗已移到主屏左上角",
+      t("语音悬浮窗已移到主屏左上角"),
     );
   }
 
@@ -414,7 +417,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
     void runOverlayAction(
       "recover_voice_overlay_topmost",
       undefined,
-      "已恢复语音悬浮窗置顶",
+      t("已恢复语音悬浮窗置顶"),
     );
   }
 
@@ -452,7 +455,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
     try {
       localStorage.setItem(DEVELOPER_KEY, String(enabled));
     } catch {
-      reportAlert("开发者选项仅在本次会话中生效，无法保存到本机。", "warning");
+      reportAlert(t("开发者选项仅在本次会话中生效，无法保存到本机。"), "warning");
     }
   }
 
@@ -487,7 +490,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
     setNotice(null);
     try {
       await invoke("repair_ts6_pairing");
-      showNotice("已重新请求配对，请在 TS6 弹窗中确认授权");
+      showNotice(t("已重新请求配对，请在 TS6 弹窗中确认授权"));
       void invoke<SourceStatus>("get_source_status").then(
         (status) => setSourceStatus(status),
         () => undefined,
@@ -531,16 +534,11 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
   if (!config) {
     return (
       <div className="settings-root" inert={exiting}>
-        <aside className="settings-sidebar" aria-label="设置导航">
-          <div className="settings-brand">
-            <span className="settings-brand-mark">
-              <AudioLines size={15} strokeWidth={2} aria-hidden="true" />
-            </span>
-            <span>TeamSpeak Overlay</span>
-          </div>
+        <aside className="settings-sidebar" aria-label={t("设置导航")}>
+          <SettingsBrand onAlert={reportAlert} />
         </aside>
         <main className="settings-content">
-          <p className="settings-row-desc">正在加载配置…</p>
+          <p className="settings-row-desc">{t("正在加载配置…")}</p>
         </main>
         {modal}
       </div>
@@ -559,15 +557,10 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
 
   return (
     <div className="settings-root" inert={exiting}>
-      <aside className="settings-sidebar" aria-label="设置导航">
-        <div className="settings-brand">
-          <span className="settings-brand-mark">
-            <AudioLines size={15} strokeWidth={2} aria-hidden="true" />
-          </span>
-          <span>TeamSpeak Overlay</span>
-        </div>
+      <aside className="settings-sidebar" aria-label={t("设置导航")}>
+        <SettingsBrand onAlert={reportAlert} />
 
-        <nav className="settings-nav" aria-label="设置页面">
+        <nav className="settings-nav" aria-label={t("设置页面")}>
           {NAV_ITEMS.map(({ id, label, Icon }) => (
             <button
               key={id}
@@ -577,7 +570,10 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
               onClick={() => setPage(id)}
             >
               <Icon size={16} strokeWidth={2} aria-hidden="true" />
-              <span className="settings-nav-label">{label}</span>
+              <span className="settings-nav-label">{localize(label)}</span>
+              {id === "system" && updateAvailable && (
+                <span className="settings-nav-badge settings-nav-badge--ok">{t("有更新")}</span>
+              )}
               {id !== "system" && (
                 <span className={`settings-nav-badge settings-nav-badge--${navBadges[id].tone}`}>
                   {navBadges[id].label}
@@ -587,7 +583,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
           ))}
           {developerEnabled && (
             <div className="settings-debug-group" role="group" aria-labelledby="debug-tools">
-              <div id="debug-tools">调试工具</div>
+              <div id="debug-tools">{t("调试工具")}</div>
               <button
                 type="button"
                 className="settings-nav-item"
@@ -595,7 +591,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
                 onClick={() => setPage("developer")}
               >
                 <Code size={16} strokeWidth={1.7} aria-hidden="true" />
-                <span className="settings-nav-label">开发者与调试</span>
+                <span className="settings-nav-label">{t("开发者与调试")}</span>
                 <span className="settings-nav-badge settings-nav-badge--dev" aria-hidden="true">DEV</span>
               </button>
             </div>
@@ -610,9 +606,9 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
       <main ref={contentRef} className="settings-content">
         {legacyPluginNotice === "shown" && (
           <div className="settings-banner settings-status-guide">
-            <p className="settings-row-desc" role="status">当前 TS3 插件仅支持一个服务器。升级插件后即可同时显示多个 TS3 服务器，不影响 TS6。</p>
+            <p className="settings-row-desc" role="status">{t("当前 TS3 插件仅支持一个服务器。升级插件后即可同时显示多个 TS3 服务器，不影响 TS6。")}</p>
             <button type="button" className="settings-btn" onClick={() => setLegacyPluginNotice("dismissed")}>
-              关闭升级提示
+              {t("关闭升级提示")}
             </button>
           </div>
         )}
@@ -675,13 +671,14 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
         />}
 
         <SystemPage lyrics={config.overlays.lyrics} windowHandle={windowHandle} active={page === "system"}
+          onUpdateAvailable={setUpdateAvailable}
           developerEnabled={developerEnabled} mockBusy={mockBusy}
           onDeveloperChange={(enabled) => void changeDeveloperMode(enabled)}
           onAlert={reportAlert} modalOpen={modal !== null} />
 
         {voiceReady ? null : (
           <p className="settings-row-desc" aria-live="polite">
-            正在等待语音悬浮窗页面就绪…
+            {t("正在等待语音悬浮窗页面就绪…")}
           </p>
         )}
       </main>

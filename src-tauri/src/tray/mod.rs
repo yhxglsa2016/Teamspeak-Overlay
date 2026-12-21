@@ -8,7 +8,7 @@ use tauri::{
 };
 
 use crate::{
-    config::ControlMode,
+    config::{ControlMode, Language},
     domain::{DataSourceKind, SourceStatus},
     instance,
     overlay::OverlayManager,
@@ -79,17 +79,9 @@ pub struct TrayMenuState {
 
 pub fn tray_menu_state(user_visible: bool, locked: bool) -> TrayMenuState {
     TrayMenuState {
-        visible_label: if user_visible {
-            "隐藏语音悬浮窗"
-        } else {
-            "显示语音悬浮窗"
-        },
+        visible_label: "语音显示",
         visible_checked: user_visible,
-        lock_label: if locked {
-            "解锁位置"
-        } else {
-            "锁定位置"
-        },
+        lock_label: lock_label(ControlMode::VoiceOnly),
         lock_checked: !locked,
     }
 }
@@ -167,17 +159,44 @@ impl TraySources {
     }
 }
 
-fn lock_label(mode: ControlMode, locked: bool) -> &'static str {
-    match (mode, locked) {
-        (ControlMode::VoiceOnly, _) => tray_menu_state(true, locked).lock_label,
-        (ControlMode::Linked, true) => "解锁全部悬浮窗位置",
-        (ControlMode::Linked, false) => "锁定全部悬浮窗位置",
-        (ControlMode::Independent, true) => "解锁语音位置",
-        (ControlMode::Independent, false) => "锁定语音位置",
+fn lock_label(mode: ControlMode) -> &'static str {
+    match mode {
+        ControlMode::Linked => "全部拖动",
+        ControlMode::VoiceOnly | ControlMode::Independent => "语音拖动",
+    }
+}
+
+fn localized(language: Language, text: &'static str) -> &'static str {
+    if language == Language::Chinese {
+        return text;
+    }
+    match text {
+        "语音显示" => "Show voice",
+        "歌词显示" => "Show lyrics",
+        "语音拖动" => "Allow dragging voice",
+        "歌词拖动" => "Allow dragging lyrics",
+        "全部拖动" => "Allow dragging both",
+        "恢复置顶" => "Restore always on top",
+        "打开设置" => "Open settings",
+        "退出程序" => "Quit",
+        "无活动来源" => "No active source",
+        "Mock 预览" => "Mock preview",
+        "已连入 · Mock 预览中" => "Connected · Mock preview",
+        "已连入 · TS6 官方通道" => "Connected · TS6 Remote Apps",
+        "已连入 · TS3 插件通道" => "Connected · TS3 plugin",
+        "已连入 · TS6 + TS3" => "Connected · TS6 + TS3",
+        "编辑模式 · TS6 + TS3" => "Edit mode · TS6 + TS3",
+        "编辑模式 · 语音悬浮窗已解锁" => "Edit mode · Voice overlay unlocked",
+        "未连接 · 等待语音数据源" => "Disconnected · Waiting for voice data",
+        _ => text,
     }
 }
 
 pub struct TrayController {
+    language: Mutex<Language>,
+    recover_item: MenuItem<Wry>,
+    open_item: MenuItem<Wry>,
+    quit_item: MenuItem<Wry>,
     menu: Menu<Wry>,
     lyrics_visible: CheckMenuItem<Wry>,
     lyrics_lock: CheckMenuItem<Wry>,
@@ -216,20 +235,14 @@ impl TrayController {
             menu_state.lock_checked,
             None::<&str>,
         )?;
-        let lyrics_visible = CheckMenuItem::with_id(
-            app,
-            LYRICS_VISIBLE,
-            "显示歌词悬浮窗",
-            true,
-            false,
-            None::<&str>,
-        )?;
+        let lyrics_visible =
+            CheckMenuItem::with_id(app, LYRICS_VISIBLE, "歌词显示", true, false, None::<&str>)?;
         let lyrics_lock =
-            CheckMenuItem::with_id(app, LYRICS_LOCK, "解锁歌词位置", true, false, None::<&str>)?;
+            CheckMenuItem::with_id(app, LYRICS_LOCK, "歌词拖动", true, false, None::<&str>)?;
         let recover_item = MenuItem::with_id(
             app,
             TRAY_MENU_RECOVER_TOPMOST,
-            "恢复悬浮窗置顶",
+            "恢复置顶",
             true,
             None::<&str>,
         )?;
@@ -239,9 +252,10 @@ impl TrayController {
         let menu = MenuBuilder::new(app)
             .item(&source_item)
             .item(&visible_item)
-            .item(&lock_item)
-            .item(&recover_item)
             .separator()
+            .item(&lock_item)
+            .separator()
+            .item(&recover_item)
             .item(&open_item)
             .item(&quit_item)
             .build()?;
@@ -274,6 +288,10 @@ impl TrayController {
             .build(app)?;
 
         Ok(Self {
+            language: Mutex::default(),
+            recover_item,
+            open_item,
+            quit_item,
             menu,
             lyrics_visible,
             lyrics_lock,
@@ -288,6 +306,33 @@ impl TrayController {
                 sources,
             }),
         })
+    }
+
+    fn translate(&self, text: &'static str) -> &'static str {
+        let language = *self
+            .language
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        localized(language, text)
+    }
+
+    pub(crate) fn set_language(&self, language: Language) -> tauri::Result<()> {
+        *self
+            .language
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = language;
+        let state = self.current();
+        let label = |text| localized(language, text);
+        self.source_item.set_text(label(state.sources.label()))?;
+        self.visible_item.set_text(label("语音显示"))?;
+        self.lyrics_visible.set_text(label("歌词显示"))?;
+        self.lock_item.set_text(label(lock_label(self.mode())))?;
+        self.lyrics_lock.set_text(label("歌词拖动"))?;
+        self.recover_item.set_text(label("恢复置顶"))?;
+        self.open_item.set_text(label("打开设置"))?;
+        self.quit_item.set_text(label("退出程序"))?;
+        self.tray
+            .set_tooltip(Some(label(state.sources.visual(state.locked).tooltip)))
     }
 
     fn mode(&self) -> ControlMode {
@@ -308,7 +353,7 @@ impl TrayController {
             let independent = mode == ControlMode::Independent;
             for (item, show, index) in [
                 (&self.lyrics_visible, enabled, 2),
-                (&self.lyrics_lock, independent, 4),
+                (&self.lyrics_lock, independent, 5),
             ] {
                 match (self.menu.get(item.id()).is_some(), show) {
                     (false, true) => self.menu.insert(item, index)?,
@@ -316,27 +361,16 @@ impl TrayController {
                     _ => {}
                 }
             }
-            self.lock_item
-                .set_text(lock_label(mode, self.current().locked))?;
+            self.lock_item.set_text(self.translate(lock_label(mode)))?;
             *self
                 .mode
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
         }
         if mode != ControlMode::VoiceOnly {
-            self.lyrics_visible.set_text(if visible {
-                "隐藏歌词悬浮窗"
-            } else {
-                "显示歌词悬浮窗"
-            })?;
             self.lyrics_visible.set_checked(visible)?;
         }
         if mode == ControlMode::Independent {
-            self.lyrics_lock.set_text(if locked {
-                "解锁歌词位置"
-            } else {
-                "锁定歌词位置"
-            })?;
             self.lyrics_lock.set_checked(!locked)?;
         }
         Ok(())
@@ -394,20 +428,14 @@ impl TrayController {
 
         if plan.update_menu {
             let menu = tray_menu_state(next.user_visible, next.locked);
-            if let Err(error) = self.source_item.set_text(next.sources.label()) {
+            if let Err(error) = self
+                .source_item
+                .set_text(self.translate(next.sources.label()))
+            {
                 tracing::warn!(%error, "更新托盘来源失败");
-            }
-            if let Err(error) = self.visible_item.set_text(menu.visible_label) {
-                tracing::warn!(%error, "更新托盘显隐菜单文案失败");
             }
             if let Err(error) = self.visible_item.set_checked(menu.visible_checked) {
                 tracing::warn!(%error, "更新托盘显隐菜单勾选失败");
-            }
-            if let Err(error) = self
-                .lock_item
-                .set_text(lock_label(self.mode(), next.locked))
-            {
-                tracing::warn!(%error, "更新托盘锁定菜单文案失败");
             }
             if let Err(error) = self.lock_item.set_checked(menu.lock_checked) {
                 tracing::warn!(%error, "更新托盘锁定菜单勾选失败");
@@ -423,7 +451,7 @@ impl TrayController {
                 }
                 Err(error) => tracing::warn!(%error, "解码托盘状态图标失败"),
             }
-            if let Err(error) = self.tray.set_tooltip(Some(visual.tooltip)) {
+            if let Err(error) = self.tray.set_tooltip(Some(self.translate(visual.tooltip))) {
                 tracing::warn!(%error, "更新托盘提示文案失败");
             }
         }
@@ -497,10 +525,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn localized_tray_follows_mode_and_source_changes() {
+        for mode in [
+            ControlMode::VoiceOnly,
+            ControlMode::Linked,
+            ControlMode::Independent,
+        ] {
+            assert!(localized(Language::English, lock_label(mode)).is_ascii());
+            assert_eq!(
+                localized(Language::Chinese, lock_label(mode)),
+                lock_label(mode)
+            );
+        }
+        for primary in [
+            DataSourceKind::Mock,
+            DataSourceKind::Ts3,
+            DataSourceKind::Ts6,
+            DataSourceKind::None,
+        ] {
+            let sources = TraySources {
+                primary,
+                mixed: false,
+            };
+            assert!(localized(Language::English, sources.label()).is_ascii());
+            for locked in [true, false] {
+                assert!(
+                    !localized(Language::English, sources.visual(locked).tooltip)
+                        .contains(['连', '编'])
+                );
+            }
+        }
+    }
+
+    #[test]
     fn tray_lock_text_matches_the_control_scope() {
-        assert_eq!(lock_label(ControlMode::VoiceOnly, true), "解锁位置");
-        assert_eq!(lock_label(ControlMode::Independent, false), "锁定语音位置");
-        assert_eq!(lock_label(ControlMode::Linked, true), "解锁全部悬浮窗位置");
+        assert_eq!(lock_label(ControlMode::VoiceOnly), "语音拖动");
+        assert_eq!(lock_label(ControlMode::Independent), "语音拖动");
+        assert_eq!(lock_label(ControlMode::Linked), "全部拖动");
     }
 
     #[test]
@@ -566,18 +627,16 @@ mod tests {
     }
 
     #[test]
-    fn menu_labels_and_check_state_follow_runtime_flags() {
-        let visible_unlocked = tray_menu_state(true, true);
-        assert_eq!(visible_unlocked.visible_label, "隐藏语音悬浮窗");
-        assert!(visible_unlocked.visible_checked);
-        assert_eq!(visible_unlocked.lock_label, "解锁位置");
-        assert!(!visible_unlocked.lock_checked);
-
-        let hidden_locked = tray_menu_state(false, false);
-        assert_eq!(hidden_locked.visible_label, "显示语音悬浮窗");
-        assert!(!hidden_locked.visible_checked);
-        assert_eq!(hidden_locked.lock_label, "锁定位置");
-        assert!(hidden_locked.lock_checked);
+    fn menu_labels_stay_fixed_and_checks_reflect_current_preferences() {
+        for visible in [true, false] {
+            for locked in [true, false] {
+                let state = tray_menu_state(visible, locked);
+                assert_eq!(state.visible_label, "语音显示");
+                assert_eq!(state.visible_checked, visible);
+                assert_eq!(state.lock_label, "语音拖动");
+                assert_eq!(state.lock_checked, !locked);
+            }
+        }
     }
 
     #[test]

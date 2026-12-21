@@ -71,6 +71,8 @@ export interface LyricsOverlayConfig {
 
 export interface SystemConfig {
   autoStart: boolean;
+  language: "zh-CN" | "en-US";
+  autoCheckUpdates: boolean;
   minimizeToTrayOnClose: boolean;
   closeBehaviorRemembered: boolean;
   hotkeyEnabled: boolean;
@@ -176,6 +178,8 @@ export function createDefaultConfig(): AppConfig {
     },
     system: {
       autoStart: false,
+      language: "zh-CN",
+      autoCheckUpdates: true,
       minimizeToTrayOnClose: true,
       closeBehaviorRemembered: false,
       hotkeyEnabled: false,

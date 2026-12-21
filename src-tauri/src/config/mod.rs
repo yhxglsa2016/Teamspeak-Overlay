@@ -18,8 +18,8 @@ use thiserror::Error;
 pub(crate) use lyrics::{parse_service_origin, LyricsAuthMode, LyricsDisplayMode, LyricsLockMode};
 pub(crate) use model::LyricsOverlayConfig;
 pub use model::{
-    AppConfig, AppConfigPatch, OverlayAlign, PreferredSource, SystemConfig, VoiceOverlayConfig,
-    VoiceOverlayPosition,
+    AppConfig, AppConfigPatch, Language, OverlayAlign, PreferredSource, SystemConfig,
+    VoiceOverlayConfig, VoiceOverlayPosition,
 };
 use model::{LegacyV1AppConfig, LEGACY_SCHEMA_VERSION, SCHEMA_VERSION};
 use persistence::{backup_corrupt, write_atomic};

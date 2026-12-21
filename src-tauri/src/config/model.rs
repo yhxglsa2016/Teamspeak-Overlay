@@ -173,10 +173,23 @@ pub enum OverlayAlign {
     Right,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub enum Language {
+    #[default]
+    #[serde(rename = "zh-CN")]
+    Chinese,
+    #[serde(rename = "en-US")]
+    English,
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SystemConfig {
+    #[serde(default)]
+    pub language: Language,
     pub auto_start: bool,
+    #[serde(default = "auto_check_default")]
+    pub auto_check_updates: bool,
     pub minimize_to_tray_on_close: bool,
     #[serde(default)]
     pub close_behavior_remembered: bool,
@@ -189,6 +202,10 @@ pub struct SystemConfig {
     pub toggle_lyrics_lock_hotkey: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toggle_lyrics_visibility_hotkey: Option<String>,
+}
+
+fn auto_check_default() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -406,6 +423,8 @@ impl Default for AppConfig {
             },
             system: SystemConfig {
                 auto_start: false,
+                language: Language::default(),
+                auto_check_updates: auto_check_default(),
                 minimize_to_tray_on_close: true,
                 close_behavior_remembered: false,
                 hotkey_enabled: false,

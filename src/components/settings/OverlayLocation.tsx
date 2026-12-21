@@ -1,3 +1,4 @@
+import { t, localize } from "../../i18n";
 import { listen, TauriEvent } from "@tauri-apps/api/event";
 import { availableMonitors, type Monitor } from "@tauri-apps/api/window";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -50,7 +51,7 @@ export function describeLocation(window: Placement, screens: ScreenInfo[]) {
   // Windows 虚拟桌面以主屏左上角为原点，副屏坐标可能为负。
   const primary = position.x === 0 && position.y === 0;
   const number = /DISPLAY(\d+)$/i.exec(screen.name ?? "")?.[1];
-  const label = number ? '显示器 ' + number + (primary ? '（主屏）' : '') : primary ? '主屏' : '副屏';
+  const label = number ? t("显示器") + " " + number + (primary ? t("（主屏）") : '') : primary ? t("主屏") : t("副屏");
   const scale = Math.min(72 / size.width, 42 / size.height);
   const w = size.width * scale;
   const h = size.height * scale;
@@ -159,7 +160,7 @@ export function OverlayLocation({ runtime, label = "overlay-voice" }: { runtime:
     : runtime;
   const location = runtime?.ready && placement ? describeLocation(placement, screens) : null;
   if (!location) {
-    return <span className="settings-row-desc">{runtime?.ready ? "暂时无法获取屏幕位置" : "正在获取悬浮窗位置…"}</span>;
+    return <span className="settings-row-desc">{runtime?.ready ? t("暂时无法获取屏幕位置") : t("正在获取悬浮窗位置…")}</span>;
   }
   const { label: screenLabel, direction, w, h, x, y } = location;
   return (
@@ -172,7 +173,7 @@ export function OverlayLocation({ runtime, label = "overlay-voice" }: { runtime:
       </svg>
       <div>
         {screenLabel}
-        <small>{direction}{!preview && runtime?.fellBackToPrimary && " · 已自动移至主屏"}</small>
+        <small>{localize(direction)}{!preview && runtime?.fellBackToPrimary && " " + t("· 已自动移至主屏")}</small>
       </div>
     </div>
   );

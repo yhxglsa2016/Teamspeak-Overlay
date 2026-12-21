@@ -1,3 +1,4 @@
+import { bilingual } from "../../../i18n/locale";
 import { invoke } from "@tauri-apps/api/core";
 import type { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -367,7 +368,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
               paddingRight: 0,
             }}
           >
-            <span className="truncate font-medium">拖动语音悬浮窗</span>
+            <span className="truncate font-medium">{bilingual("拖动语音悬浮窗", "Drag voice overlay")}</span>
             <button
               type="button"
               onClick={handleQuickLock}
@@ -377,7 +378,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
               }}
               className="flex shrink-0 items-center justify-center rounded-full bg-white/15 text-[10px] font-medium text-white hover:bg-white/25"
             >
-              锁定位置
+              {bilingual("锁定位置", "Lock")}
             </button>
           </header>
 
@@ -386,12 +387,13 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
               className={memberListClassName + " voice-edit-placeholders"}
               style={memberListStyle}
               aria-hidden={locked}
-              aria-label="编辑态占位成员"
+              aria-label={bilingual("编辑态占位成员", "Sample members")}
             >
-              {EDIT_PLACEHOLDER_MEMBERS.map((member) => (
+              {EDIT_PLACEHOLDER_MEMBERS.map((member, index) => (
                 <VoiceCapsule
                   key={member.id}
-                  member={member}
+                  member={{ ...member, nickname: bilingual(member.nickname,
+                    ["Leader Alpha", "Assault Bravo", "Support Charlie", "Scout Delta"][index] ?? member.nickname) }}
                   align={align}
                   accentColor={accent}
                   bgOpacity={bgOpacity}
@@ -404,7 +406,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
             <ul
               className={memberListClassName}
               style={memberListStyle}
-              aria-label="频道成员"
+              aria-label={bilingual("频道成员", "Channel members")}
             >
               {slots.map((seat) => (
                 <VoiceCapsule
@@ -490,14 +492,14 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
                           border: "1px solid rgba(255, 255, 255, 0.06)",
                         }}
                       >
-                        重连中
+                        {bilingual("重连中", "Reconnecting")}
                       </div>
                     ) : (
                       <div style={{ height: group.reservedRowsHeightPx, width: "max-content" }}>
                         <ul
                           className={memberListClassName}
                           style={memberListStyle}
-                          aria-label={`${group.label} 频道成员`}
+                          aria-label={`${group.label} ${bilingual("频道成员", "Channel members")}`}
                         >
                           {group.slots.map((seat) => (
                             <VoiceCapsule

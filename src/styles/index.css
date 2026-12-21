@@ -91,8 +91,9 @@ html[data-window="overlay-voice"] body::-webkit-scrollbar {
 .settings-brand {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 2px 8px;
+  gap: 6px;
+  padding: 2px 0 2px 8px;
+  white-space: nowrap;
   font-size: 13px;
   font-weight: 600;
   color: var(--win-text-primary);
@@ -109,6 +110,58 @@ html[data-window="overlay-voice"] body::-webkit-scrollbar {
   color: var(--accent);
   flex-shrink: 0;
 }
+
+.settings-github {
+  display: grid;
+  place-items: center;
+  flex: 0 0 24px;
+  height: 24px;
+  margin-left: auto;
+  border-radius: 5px;
+  color: var(--win-text-muted);
+  cursor: pointer;
+}
+
+.settings-github::before {
+  content: "";
+  width: 16px;
+  height: 16px;
+  background: currentColor;
+  mask: url("./mark-github-16.svg") center / contain no-repeat;
+}
+
+.settings-github:is(:hover, :focus-visible) {
+  background-color: rgba(255, 255, 255, 0.07);
+  color: var(--win-text-primary);
+}
+
+.settings-project-heading {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 6px 0;
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.settings-project-heading p { font-weight: 400; }
+
+.settings-release {
+  color: var(--win-text-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.settings-release summary { cursor: pointer; }
+.settings-release p {
+  margin: 8px 0;
+  white-space: pre-wrap;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.settings-release code { font-size: 11px; }
 
 .settings-nav {
   display: flex;
@@ -544,6 +597,21 @@ html[data-window="overlay-voice"] body::-webkit-scrollbar {
   justify-content: space-between;
   gap: 16px;
   padding: 9px 0;
+}
+
+.settings-shortcuts .settings-row-text {
+  display: flex;
+  align-items: center;
+  gap: 4px 12px;
+  flex-wrap: wrap;
+}
+
+.settings-shortcuts .settings-row-desc {
+  margin-top: 0;
+}
+
+.settings-shortcuts .settings-row {
+  padding-block: 6px;
 }
 
 .settings-row + .settings-row {
@@ -1129,4 +1197,29 @@ html[data-window="overlay-voice"] body::-webkit-scrollbar {
     transition: none !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* Keep English labels and status badges on one line in the fixed sidebar. */
+:lang(en).settings-nav-item {
+  gap: 6px;
+  padding-inline: 6px;
+  font-size: 12px;
+}
+
+:lang(en).settings-nav-badge {
+  padding-inline: 4px;
+}
+
+:lang(en).settings-quick-row {
+  gap: 5px;
+  font-size: 12px;
+}
+
+:lang(en).settings-row {
+  gap: 10px;
+}
+
+:lang(en).settings-voice-layout .settings-range-value {
+  width: 11ch;
+  white-space: nowrap;
 }

@@ -235,6 +235,9 @@ pub fn run() -> Result<(), StartupError> {
         commands::bridge::open_ts3_plugin_directory,
         commands::logging::open_logs_directory,
         commands::logging::get_diagnostics_info,
+        commands::project::open_project_link,
+        commands::updates::check_for_updates,
+        commands::updates::open_release_page,
     ];
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -252,6 +255,7 @@ pub fn run() -> Result<(), StartupError> {
                     config::AppConfig::default()
                 }
             };
+            system::sync_language(app.handle(), initial_config.system.language);
             let config_ready = config.is_ok();
             app.manage(Arc::new(sources::lyrics::LyricsRuntime::new(
                 tauri::async_runtime::handle().inner().clone(),
@@ -412,6 +416,7 @@ pub fn run() -> Result<(), StartupError> {
                 .unwrap_or_default();
             let tray =
                 tray::TrayController::new(app.handle(), true, initial_voice_visible, sources)?;
+            tray.set_language(initial_config.system.language)?;
             app.manage(tray);
             let bridge_runtime = if config_ready {
                 let driver = std::sync::Mutex::new(sources::ts3::runtime::Ts3Runtime::new(
@@ -602,7 +607,10 @@ mod tests {
                 "allow-set-ts3-bridge-port",
                 "allow-open-ts3-plugin-directory",
                 "allow-open-logs-directory",
-                "allow-get-diagnostics-info"
+                "allow-get-diagnostics-info",
+                "allow-open-project-link",
+                "allow-check-for-updates",
+                "allow-open-release-page"
             ])
         );
         assert_eq!(

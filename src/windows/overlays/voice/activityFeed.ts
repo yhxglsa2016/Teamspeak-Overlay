@@ -1,3 +1,4 @@
+import { bilingual } from "../../../i18n/locale";
 import type {
   ChannelActivityEvent,
   DataSourceKind,
@@ -274,7 +275,11 @@ export function formatActivityFeedItemText(
         : "离开频道";
   const nickname = sanitizeDisplayText(item.nickname);
   const count = Math.max(1, Math.trunc(item.aggregatedCount ?? 1));
-  const body = count > 1 ? `${count} 人${action}` : `${nickname} ${action}`;
+  const verb = item.kind === "join" ? "joined" : "left";
+  const body = bilingual(
+    count > 1 ? `${count} 人${action}` : `${nickname} ${action}`,
+    `${count > 1 ? `${count} people` : nickname} ${verb}${isMultiServer ? "" : " the channel"}`,
+  );
   const prefix = isMultiServer && item.serverLabel ? `[${item.serverLabel}]` : null;
   const fullText = `${prefix ? `${prefix} ` : ""}${sign} ${body}`;
   return { prefix, sign, body, fullText, aggregated: count > 1 };

@@ -1,3 +1,4 @@
+import { bilingual } from "../../../../i18n/locale";
 /**
  * 超额人数折叠角标纯文案模型（docs/UI_SPEC.md §3.1）
  */
@@ -27,8 +28,8 @@ export function createOverflowBadgeModel(
     ? Math.max(0, Math.trunc(hiddenTalkingCount))
     : 0;
   const talking = Math.min(talkingRaw, hidden);
-  const text = `+${hidden} 人`;
-  const speakingText = talking > 0 ? `${talking} 说话中` : null;
+  const text = bilingual(`+${hidden} 人`, `+${hidden} more`);
+  const speakingText = talking > 0 ? bilingual(`${talking} 说话中`, `${talking} speaking`) : null;
 
   return {
     visible: true,

@@ -1429,11 +1429,11 @@ flowchart TD
 | 应用主图标原稿 | 已就绪 `assets/icons/raw/app-icon.jpg` |
 | 托盘图标原稿 | 已就绪 `assets/icons/raw/tray-icon.jpg` |
 | 状态图标参考合图 | 已就绪 `assets/icons/raw/status-icons-sheet.jpg` |
-| 当前实施阶段 | **v1.1.0 候选发布构建就绪，等待用户实机验收**（总终审 13/13 全部闭环，已升至 `1.1.0` 并通过 `build-release.ps1` 冻结 NSIS 安装包与新版 `.ts3_plugin`） |
-| 已完成原子任务 | v1.0：28 / 28；v1.1：20 / 23 编码 + 13/13 总终审修复闭环 + `1.1.0` 候选打包完成（待用户实机验收放行） |
+| 当前实施阶段 | **v1.2 开发**，基于 v1.1.0-rc.6（2f583ef），按[路线图 §3.4](./ROADMAP_V1.1_V1.2.md#34-v12-开发与验收顺序)逐项验收 |
+| 已完成原子任务 | v1.0：28 / 28；v1.1：20 / 23 编码 + 13/13 总终审修复闭环 + `1.1.0` 候选打包完成（历史构建记录） |
 | 已通过阶段门禁 | v1.0：5 / 5（G0～G4）；v1.1：GA 终审 `GO` + GB/GC/GD/模块 B/模块 C + 总终审 13/13 闭环 + `build-release.ps1` 全 PASS（Rust 391 + 前端 278 + C++ CTest 4/4 + 性能汇总 10/10） |
-| 最终验收用例 | v1.0：19 / 19（干净机与 8h 长稳由用户独立补跑）；v1.1：`MS01～MS20`、`LY01～LY03`、`AV01～AV02` 待用户持 `1.1.0` 候选包实机验收 |
-| 下一批可执行任务 | 用户实机验收 `v1.1.0` 候选包（[TeamSpeak Overlay_1.1.0_x64-setup.exe](../src-tauri/target/release/bundle/nsis/TeamSpeak%20Overlay_1.1.0_x64-setup.exe) + [ts_overlay_bridge.ts3_plugin](../ts3-plugin/ts_overlay_bridge.ts3_plugin)），确认通过后合入 `main` 并打 `v1.1.0` Tag 发布 |
+| 最终验收用例 | v1.0：19 / 19（干净机与 8h 长稳由用户独立补跑）；v1.1：用户接受 RC.6 当前状态，遗留问题遇到再修复。保留[验收清单](./verification/V1.1-acceptance-checklist.md)中的实际覆盖与缺口 |
+| 下一批可执行任务 | T01 GitHub 入口与关于页、T02 正式版更新检查已由用户验收通过。当前 T04 中英双语，验收后进行 T05 回归与本地打包（含 GitHub 限流后的成功响应复验）。T03 主题预设延期至后续版本。 |
 | 当前跨阶段阻塞 | 无 |
 
 **TeamSpeak Overlay v1.0.0 已正式放行（`dev @ e923138`，Rust 300 + 前端 180 + 性能统计 9 + C++ `ctest` 4/4 + M0 样本 5/5 + 完整 `build-release.ps1` 冻结 NSIS `60469952...` 与插件包 `9226d0ab...`），独立性能测试包已输出至 `E:\Code\Teamspeak-Overlay-Test`。**
@@ -1483,3 +1483,7 @@ flowchart TD
 | 2026-12-19 | v1.35 | 完成 v1.1 模块 C 本地零外网真实头像缓存（`AV-T0 @ c556b6e`、`AV-T1 @ 5be4562`），全量门禁 PASS（Rust `fmt`/`clippy`/`test` 366/366 + 前端 `typecheck`/`test` 256/256/`build`）并归档 `docs/verification/V1.1-av-t1-avatar.md`，快进合入 `dev` 并更新 §11 看板，准备启动模块 B（独立歌词悬浮窗 `LY-T0～LY-T2`）。 |
 | 2026-12-19 | v1.36 | 完成 v1.1 模块 B 独立歌词悬浮窗（`LY-T0 @ 9c0b5b4`、`LY-T1 @ 158d4df`、`LY-T2 @ fdeb6d6`），全量门禁 PASS（Rust `fmt`/`clippy`/`test` 384/384 + 真实 TS3 DLL 互操作 + C++ `ctest` 4/4 + 插件打包 + 前端 `typecheck`/`test` 272/272/`build` + 两套 TS6 夹具 + Windows 歌词窗口烟测）并归档 `docs/verification/V1.1-ly-t2-overlay.md`，快进合入 `dev` 并更新 §11 看板；v1.1 三大核心模块全部编码贯通，进入统一只读总终审与实机验收阶段。 |
 | 2026-12-19 | v1.37 | 完成 v1.1.0 全量统一只读总终审（`codex/gpt-6.3-astra`，1 P0 / 8 P1 / 4 P2）并两批次 13/13 全部闭环合入 `dev`（`784b116`、`fead82c`：打通 TS3 被动头像生产链路、修复 TS3 两处锁外采集竞态/v1 麦克风证据/歌词 DPI 重排/隐藏动态重播/1024 水位/单在途尺寸测量/集合首帧性能探针及 PRD 同步）；统一升级版本至 `1.1.0` 并通过完整 `scripts/release/build-release.ps1` 构建候选安装包（NSIS `db2beb9e...`、TS3 插件 `b7e0ce63...`，Rust 391 + 前端 278 + CTest 4/4 + 性能汇总 10/10 全 PASS），等待用户实机验收。 |
+| 2026-12-21 | v1.38 | §11 按用户决定从 RC.6 提前进入 v1.2，保留 v1.1 验收证据。 |
+| 2026-12-21 | v1.39 | §11 更新本轮验收顺序，T04 直接依赖 T02。 |
+| 2026-12-21 | v1.40 | §11 记录 T01 验收通过，进入 T02。 |
+| 2026-12-21 | v1.41 | §11 记录 T02 验收通过，进入 T04。 |

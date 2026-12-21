@@ -1,3 +1,4 @@
+import { t, localize } from "../../i18n";
 import type { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { useEffect, useState } from "react";
 
@@ -70,38 +71,38 @@ export function ConnectionsPage({
   return (
     <>
       <header className="settings-page-header">
-        <h1 className="settings-page-title">连接与数据源</h1>
+        <h1 className="settings-page-title">{t("连接与数据源")}</h1>
         <p className="settings-page-sub">
-          连接 TS6 或 TS3 客户端，以同步频道和成员发言状态。
+          {t("连接 TS6 或 TS3 客户端，以同步频道和成员发言状态。")}
         </p>
       </header>
 
-      <SettingsTabs label="连接与数据源" labels={["连接概览", "客户端设置"]}>
+      <SettingsTabs label={t("连接与数据源")} labels={[t("连接概览"), t("客户端设置")]}>
         {(select) => <>
           <SettingsCard>
             <SettingRow
-              title="当前使用"
+              title={t("当前使用")}
               description={`${activeSource.label} · ${activeSource.detail}`}
             >
               <StatusPill model={{ label: activeSource.label, tone: activeSource.tone }} />
             </SettingRow>
             <SettingRow
-              title="客户端选择方式"
-              description="选「自动」时同时启用两个客户端。选「仅 TS6」或「仅 TS3」会暂停另一端的连接，断开后不会自动切换。"
+              title={t("客户端选择方式")}
+              description={t("选「自动」时同时启用两个客户端。选「仅 TS6」或「仅 TS3」会暂停另一端的连接，断开后不会自动切换。")}
             >
               <SegmentedControl
-                ariaLabel="客户端选择方式"
+                ariaLabel={t("客户端选择方式")}
                 value={config.dataSource.mode}
                 options={DATA_SOURCE_MODE_OPTIONS}
                 onChange={onDataSourceModeChange}
               />
             </SettingRow>
             <SettingRow
-              title="优先使用的客户端"
-              description="自动模式下，两个客户端都可用时，优先考虑你最近发言的客户端和当前连接，再按这里的选择决定。"
+              title={t("优先使用的客户端")}
+              description={t("自动模式下，两个客户端都可用时，优先考虑你最近发言的客户端和当前连接，再按这里的选择决定。")}
             >
               <SegmentedControl
-                ariaLabel="优先使用的客户端"
+                ariaLabel={t("优先使用的客户端")}
                 value={config.dataSource.defaultPreferred}
                 options={PREFERRED_SOURCE_OPTIONS}
                 onChange={onPreferredSourceChange}
@@ -125,40 +126,39 @@ export function ConnectionsPage({
                 {ts6Details.lastError && (
                   <button type="button" className="settings-btn"
                     onClick={() => onAlert(ts6Details.lastError ?? "", "warning")}>
-                    查看连接诊断
+                    {t("查看连接诊断")}
                   </button>
                 )}
                 {ts6Details.repair.showRevokeHint && (
-                  <p className="settings-revoke-hint">{TS6_REVOKE_GUIDANCE}</p>
+                  <p className="settings-revoke-hint">{t(TS6_REVOKE_GUIDANCE)}</p>
                 )}
               </div>
               {!ts6Paused && <>
                 <dl className="settings-mock-meta">
                   <div>
-                    <dt>服务器</dt>
-                    <dd>{ts6Details.inServer === null ? "—" : ts6Details.inServer ? "已加入" : "未加入"}</dd>
+                    <dt>{t("服务器")}</dt>
+                    <dd>{ts6Details.inServer === null ? "—" : ts6Details.inServer ? t("已加入") : t("未加入")}</dd>
                   </div>
                   <div>
-                    <dt>频道同步</dt>
-                    <dd>{ts6Details.ready === null ? "—" : ts6Details.ready ? "已完成" : "未完成"}</dd>
+                    <dt>{t("频道同步")}</dt>
+                    <dd>{ts6Details.ready === null ? "—" : ts6Details.ready ? t("已完成") : t("未完成")}</dd>
                   </div>
-                  <div><dt>已同步连接数</dt><dd>{sourceStatus?.ts6.readyConnectionCount ?? "—"}</dd></div>
-                  {sourceStatus?.ts6.syncing && <div><dt>同步状态</dt><dd>有连接正在同步</dd></div>}
+                  <div><dt>{t("已同步连接数")}</dt><dd>{sourceStatus?.ts6.readyConnectionCount ?? "—"}</dd></div>
+                  {sourceStatus?.ts6.syncing && <div><dt>{t("同步状态")}</dt><dd>{t("有连接正在同步")}</dd></div>}
                   <div>
-                    <dt>授权状态</dt>
-                    <dd>{sourceStatus ? TS6_AUTH_LABELS[sourceStatus.ts6.authState] : "—"}</dd>
+                    <dt>{t("授权状态")}</dt>
+                    <dd>{sourceStatus ? localize(TS6_AUTH_LABELS[sourceStatus.ts6.authState]) : "—"}</dd>
                   </div>
                 </dl>
                 <div className="settings-row">
                   <div className="settings-row-text">
-                    <div className="settings-row-title">Remote Apps 端口
-                      <SettingHelp title="Remote Apps 端口">范围 1024 ~ 65535，不可与 TS3 Bridge 端口相同</SettingHelp>
+                    <div className="settings-row-title">{t("Remote Apps 端口")} <SettingHelp title={t("Remote Apps 端口")}>{t("范围 1024 ~ 65535，不可与 TS3 Bridge 端口相同")}</SettingHelp>
                     </div>
                   </div>
                   <div className="settings-control-cluster">
                     <input
                       className="settings-input settings-input--mono"
-                      aria-label="TS6 Remote Apps 端口"
+                      aria-label={t("TS6 Remote Apps 端口")}
                       inputMode="numeric"
                       value={ts6Draft}
                       onChange={(event) => setTs6Draft(event.currentTarget.value)}
@@ -172,16 +172,15 @@ export function ConnectionsPage({
                       disabled={!ts6PortDirty}
                       onClick={applyTs6Port}
                     >
-                      保存端口
+                      {t("保存端口")}
                     </button>
                   </div>
                 </div>
                 <div className="settings-row">
                   <div className="settings-row-text">
-                    <div className="settings-row-title">配对与授权
-                      <SettingHelp title="配对与授权">重新配对会清除已保存的 TS6 密钥，并请求重新授权。请在 TS6 弹窗中确认。</SettingHelp>
+                    <div className="settings-row-title">{t("配对与授权")} <SettingHelp title={t("配对与授权")}>{t("重新配对会清除已保存的 TS6 密钥，并请求重新授权。请在 TS6 弹窗中确认。")}</SettingHelp>
                     </div>
-                    {ts6Details.repair.disabledReason && <div className="settings-row-desc">{ts6Details.repair.disabledReason}</div>}
+                    {ts6Details.repair.disabledReason && <div className="settings-row-desc">{localize(ts6Details.repair.disabledReason)}</div>}
                   </div>
                   <button
                     type="button"
@@ -191,10 +190,10 @@ export function ConnectionsPage({
                         : "settings-btn"
                     }
                     disabled={ts6Details.repair.disabled}
-                    title={ts6Details.repair.disabledReason ?? undefined}
+                    title={ts6Details.repair.disabledReason ? localize(ts6Details.repair.disabledReason) : undefined}
                     onClick={onRepairTs6Pairing}
                   >
-                    {ts6Details.repair.label}
+                    {localize(ts6Details.repair.label)}
                   </button>
                 </div>
               </>}

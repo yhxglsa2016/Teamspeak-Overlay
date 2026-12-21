@@ -4,5 +4,7 @@ pub mod logging;
 pub(crate) mod lyrics;
 pub mod mock;
 pub mod overlay;
+pub mod project;
 pub mod ts6;
+pub mod updates;
 pub(crate) mod voice;

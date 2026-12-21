@@ -78,12 +78,16 @@ fn shell_open_failure(code: isize) -> String {
     format!("ShellExecuteW 调用失败（返回码 {code}）")
 }
 
-#[cfg(windows)]
 pub(crate) fn open_directory(directory: &Path) -> Result<(), String> {
+    shell_open(directory.as_os_str())
+}
+
+#[cfg(windows)]
+pub(super) fn shell_open(item: &std::ffi::OsStr) -> Result<(), String> {
     use std::{os::windows::ffi::OsStrExt, ptr};
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 
-    let target: Vec<u16> = directory.as_os_str().encode_wide().chain([0]).collect();
+    let target: Vec<u16> = item.encode_wide().chain([0]).collect();
     let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
     // SAFETY: Both Windows strings are null-terminated and valid for the call.
     let result = unsafe {
@@ -104,8 +108,8 @@ pub(crate) fn open_directory(directory: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn open_directory(_directory: &Path) -> Result<(), String> {
-    Err("当前平台不支持在资源管理器中打开目录".into())
+pub(super) fn shell_open(_item: &std::ffi::OsStr) -> Result<(), String> {
+    Err("当前平台不支持使用 Windows Shell 打开目标".into())
 }
 
 #[cfg(test)]

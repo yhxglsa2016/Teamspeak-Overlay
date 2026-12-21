@@ -1,3 +1,4 @@
+import { t, localize } from "../../i18n";
 import type { VoiceOverlayRuntimeState } from "../../types/overlay";
 import { useEffect, useState } from "react";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -57,14 +58,13 @@ export function DeveloperPage({
   return (
     <>
       <header className="settings-page-header">
-        <h1 className="settings-page-title">开发者与调试</h1>
-        <p className="settings-page-sub">模拟期间，语音悬浮窗显示测试数据。停止模拟后恢复真实数据源。</p>
+        <h1 className="settings-page-title">{t("开发者与调试")}</h1>
+        <p className="settings-page-sub">{t("模拟期间，语音悬浮窗显示测试数据。停止模拟后恢复真实数据源。")}</p>
       </header>
       <SettingsCard className="settings-mock-card">
         <div className="settings-card-head">
           <div>
-            <div className="settings-card-title">内置模拟预览 (Mock)
-              <SettingHelp title="内置模拟预览">未开启 TeamSpeak 时，可一键模拟频道发言、成员状态与进出动态以调试悬浮窗样式。</SettingHelp>
+            <div className="settings-card-title">{t("内置模拟预览 (Mock)")} <SettingHelp title={t("内置模拟预览")}>{t("未开启 TeamSpeak 时，可一键模拟频道发言、成员状态与进出动态以调试悬浮窗样式。")}</SettingHelp>
             </div>
           </div>
           <StatusPill model={mockSummary.badge} />
@@ -72,16 +72,16 @@ export function DeveloperPage({
 
         <dl className="settings-mock-meta">
           <div>
-            <dt>当前模式</dt>
+            <dt>{t("当前模式")}</dt>
             <dd>{mockSummary.modeLabel}</dd>
           </div>
           <div>
-            <dt>当前预设</dt>
+            <dt>{t("当前预设")}</dt>
             <dd>{mockSummary.presetLabel}</dd>
           </div>
           <div>
-            <dt>当前剧本</dt>
-            <dd>{mockSummary.scriptLabel}</dd>
+            <dt>{t("当前剧本")}</dt>
+            <dd>{localize(mockSummary.scriptLabel)}</dd>
           </div>
           <div>
             <dt>sessionId</dt>
@@ -90,7 +90,7 @@ export function DeveloperPage({
         </dl>
 
         <div className="settings-subsection">
-          <div className="settings-subtitle">快捷预设</div>
+          <div className="settings-subtitle">{t("快捷预设")}</div>
           <div className="settings-button-grid">
             {MOCK_PRESET_BUTTONS.map((item) => (
               <button
@@ -100,7 +100,7 @@ export function DeveloperPage({
                 disabled={mockBusy}
                 onClick={() => onMockPreset(item.preset)}
               >
-                {item.label}
+                {localize(item.label)}
               </button>
             ))}
             <button
@@ -109,13 +109,13 @@ export function DeveloperPage({
               disabled={mockBusy}
               onClick={onMockStop}
             >
-              停止并清空 Mock
+              {t("停止并清空 Mock")}
             </button>
           </div>
         </div>
 
         <div className="settings-subsection">
-          <div className="settings-subtitle">固定测试剧本</div>
+          <div className="settings-subtitle">{t("固定测试剧本")}</div>
           <div className="settings-button-grid">
             {MOCK_SCRIPT_BUTTONS.map((item) => (
               <button
@@ -125,26 +125,26 @@ export function DeveloperPage({
                 disabled={mockBusy}
                 onClick={() => onMockScript(item.id)}
               >
-                {item.label}
+                {localize(item.label)}
               </button>
             ))}
           </div>
-          <div className="settings-subtitle">多服固定剧本</div>
-          <p className="settings-row-desc">请先在「语音悬浮窗」中开启「同时显示多个服务器」。模拟期间使用预设的人数和服务器数量。</p>
+          <div className="settings-subtitle">{t("多服固定剧本")}</div>
+          <p className="settings-row-desc">{t("请先在「语音悬浮窗」中开启「同时显示多个服务器」。模拟期间使用预设的人数和服务器数量。")}</p>
           <div className="settings-button-grid">
             {mockState?.scripts.filter(({ id }) => id.startsWith("m")).map((script) => (
-              <button key={script.id} type="button" className="settings-btn" title={script.description}
+              <button key={script.id} type="button" className="settings-btn" title={localize(script.description)}
                 disabled={mockBusy || !multiServerEnabled}
                 onClick={() => onMockScript(script.id)}>
-                {script.name}
+                {localize(script.name)}
               </button>
             ))}
           </div>
           <div className="settings-random-row">
             <input
               className="settings-input settings-input--mono"
-              aria-label="可控随机模拟种子"
-              placeholder="可选随机种子 (seed)"
+              aria-label={t("可控随机模拟种子")}
+              placeholder={t("可选随机种子 (seed)")}
               value={seedDraft}
               onChange={(event) => setSeedDraft(event.currentTarget.value)}
               onKeyDown={(event) => {
@@ -157,14 +157,14 @@ export function DeveloperPage({
               disabled={mockBusy}
               onClick={startRandom}
             >
-              可控随机模拟
+              {t("可控随机模拟")}
             </button>
           </div>
         </div>
 
         <div className="settings-subsection">
           <div className="settings-subtitle">
-            手动单步触发{mockEnabled ? "" : "（需先加载预设或运行剧本）"}
+            {t("手动单步触发")}{mockEnabled ? "" : t("（需先加载预设或运行剧本）")}
           </div>
           <div className="settings-button-grid">
             {MOCK_MANUAL_ACTIONS.map((item) => (
@@ -178,7 +178,7 @@ export function DeveloperPage({
                 }
                 onClick={() => onMockAction(item.action)}
               >
-                {item.label}
+                {localize(item.label)}
               </button>
             ))}
           </div>
@@ -186,13 +186,13 @@ export function DeveloperPage({
       </SettingsCard>
       {runtime && (
         <SettingsCard>
-          <div className="settings-card-title">语音悬浮窗位置</div>
+          <div className="settings-card-title">{t("语音悬浮窗位置")}</div>
           <PositionGrid runtime={runtime} coordinates={runtime} voice />
         </SettingsCard>
       )}
       <SettingsCard>
-        <div className="settings-card-title">歌词悬浮窗位置</div>
-        {lyricsEnabled ? <LyricsPosition /> : <p className="settings-row-desc">歌词悬浮窗未启用</p>}
+        <div className="settings-card-title">{t("歌词悬浮窗位置")}</div>
+        {lyricsEnabled ? <LyricsPosition /> : <p className="settings-row-desc">{t("歌词悬浮窗未启用")}</p>}
       </SettingsCard>
     </>
   );
@@ -205,7 +205,7 @@ function LyricsPosition() {
   const screens = useOverlayScreens(location ?? null);
   if (!location?.ready) {
     return <p className="settings-row-desc">
-      {status === null ? "读取歌词悬浮窗位置失败" : "等待歌词悬浮窗就绪…"}
+      {status === null ? t("读取歌词悬浮窗位置失败") : t("等待歌词悬浮窗就绪…")}
     </p>;
   }
   return <PositionGrid runtime={location} coordinates={lyricsCoordinates(location, screens)} />;
@@ -221,18 +221,18 @@ function PositionGrid({ runtime, coordinates, voice = false }: {
   return (
     <dl className="settings-info-grid">
       <div>
-        <dt>所属显示器</dt>
+        <dt>{t("所属显示器")}</dt>
         <dd>
-          {coordinates?.monitorId ?? (voice ? "默认主屏" : "—")}
-          {coordinates?.fellBackToPrimary ? " · 已回退主屏" : ""}
+          {coordinates?.monitorId ?? (voice ? t("默认主屏") : "—")}
+          {coordinates?.fellBackToPrimary ? " " + t("· 已回退主屏") : ""}
         </dd>
       </div>
       <div>
-        <dt>{voice ? "内容锚点（逻辑）" : "窗口左上角（逻辑）"}</dt>
+        <dt>{voice ? t("内容锚点（逻辑）") : t("窗口左上角（逻辑）")}</dt>
         <dd>{coordinates ? `(${coordinates.logicalX}, ${coordinates.logicalY})` : "—"}</dd>
       </div>
       <div>
-        <dt>窗口位置 / 尺寸（像素）</dt>
+        <dt>{t("窗口位置 / 尺寸（像素）")}</dt>
         <dd>({runtime.physicalX}, {runtime.physicalY}) · {runtime.width}×{runtime.height}</dd>
       </div>
       <div>

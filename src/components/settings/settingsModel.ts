@@ -1,3 +1,4 @@
+import { getLocale, t } from "../../i18n";
 import {
   CONFIG_RANGES,
   type AppConfig,
@@ -86,7 +87,7 @@ export function normalizeHexColor(input: string): ValidationResult<string> {
   if (!/^#[0-9a-fA-F]{6}$/.test(trimmed)) {
     return {
       ok: false,
-      error: "请输入 #RRGGBB 格式的十六进制颜色值（例如 #22C55E）",
+      error: t("请输入 #RRGGBB 格式的十六进制颜色值（例如 #22C55E）"),
     };
   }
   return { ok: true, value: trimmed.toUpperCase() };
@@ -144,23 +145,23 @@ export function clampActivityFeedDurationSec(value: number): number {
 
 export function validatePortText(raw: string): ValidationResult<number> {
   const trimmed = raw.trim();
-  if (trimmed.length === 0) return { ok: false, error: "请输入端口号" };
-  if (!/^\d+$/.test(trimmed)) return { ok: false, error: "端口号必须为整数" };
+  if (trimmed.length === 0) return { ok: false, error: t("请输入端口号") };
+  if (!/^\d+$/.test(trimmed)) return { ok: false, error: t("端口号必须为整数") };
   const value = Number(trimmed);
   const { min, max } = CONFIG_RANGES.port;
   if (!Number.isSafeInteger(value) || value < min || value > max) {
-    return { ok: false, error: `端口号必须在 ${min} ~ ${max} 之间` };
+    return { ok: false, error: t("端口号必须在 {0} ~ {1} 之间", { 0: min, 1: max }) };
   }
   return { ok: true, value };
 }
 
 export function validatePorts(ts6Text: string, ts3Text: string): PortsValidation {
   const ts6 = validatePortText(ts6Text);
-  if (!ts6.ok) return { ok: false, error: `TS6 端口无效：${ts6.error}` };
+  if (!ts6.ok) return { ok: false, error: t("TS6 端口无效：{0}", { 0: ts6.error }) };
   const ts3 = validatePortText(ts3Text);
-  if (!ts3.ok) return { ok: false, error: `TS3 Bridge 端口无效：${ts3.error}` };
+  if (!ts3.ok) return { ok: false, error: t("TS3 Bridge 端口无效：{0}", { 0: ts3.error }) };
   if (ts6.value === ts3.value) {
-    return { ok: false, error: "TS6 端口与 TS3 Bridge 端口不能相同" };
+    return { ok: false, error: t("TS6 端口与 TS3 Bridge 端口不能相同") };
   }
   return { ok: true, ts6Port: ts6.value, ts3Port: ts3.value };
 }
@@ -169,11 +170,11 @@ export function parseOptionalSeed(raw: string): ValidationResult<number | null> 
   const trimmed = raw.trim();
   if (trimmed.length === 0) return { ok: true, value: null };
   if (!/^\d+$/.test(trimmed)) {
-    return { ok: false, error: "随机种子必须是非负整数" };
+    return { ok: false, error: t("随机种子必须是非负整数") };
   }
   const value = Number(trimmed);
   if (!Number.isSafeInteger(value)) {
-    return { ok: false, error: "随机种子超出安全整数范围" };
+    return { ok: false, error: t("随机种子超出安全整数范围") };
   }
   return { ok: true, value };
 }
@@ -464,25 +465,25 @@ export const TS6_AUTH_LABELS: Record<SourceStatus["ts6"]["authState"], string> =
 export function ts6StatusPill(status: SourceStatus): StatusPillModel {
   switch (status.ts6.authState) {
     case "disconnected":
-      return { label: "未连接", tone: "off" };
+      return { label: t("未连接"), tone: "off" };
     case "connecting":
-      return { label: "连接中", tone: "wait" };
+      return { label: t("连接中"), tone: "wait" };
     case "authenticating":
-      return { label: "认证中", tone: "wait" };
+      return { label: t("认证中"), tone: "wait" };
     case "awaiting_approval":
-      return { label: "等待授权", tone: "wait" };
+      return { label: t("等待授权"), tone: "wait" };
     case "authenticated":
-      return { label: "已授权", tone: "wait" };
+      return { label: t("已授权"), tone: "wait" };
     case "synchronizing":
-      return { label: "同步中", tone: "wait" };
+      return { label: t("同步中"), tone: "wait" };
     case "ready":
-      if (status.ts6.ready) return { label: "已连接", tone: "ok" };
-      if (status.ts6.inServer) return { label: "已授权 · 同步中", tone: "wait" };
-      return { label: "已授权 · 等待加入服务器", tone: "wait" };
+      if (status.ts6.ready) return { label: t("已连接"), tone: "ok" };
+      if (status.ts6.inServer) return { label: t("已授权 · 同步中"), tone: "wait" };
+      return { label: t("已授权 · 等待加入服务器"), tone: "wait" };
     case "rejected":
-      return { label: "授权被拒绝", tone: "error" };
+      return { label: t("授权被拒绝"), tone: "error" };
     case "incompatible":
-      return { label: "协议不兼容", tone: "error" };
+      return { label: t("协议不兼容"), tone: "error" };
   }
 }
 
@@ -490,35 +491,35 @@ export function ts6StatusGuidance(status: SourceStatus): string {
   const { authState, inServer, ready } = status.ts6;
   switch (authState) {
     case "disconnected":
-      return "请在 TS6 的 Settings → Remote Apps 中启用本地连接，并确认两边的端口一致。";
+      return t("请在 TS6 的 Settings → Remote Apps 中启用本地连接，并确认两边的端口一致。");
     case "connecting":
-      return "正在连接 TS6。请确认客户端已启动，并在 Settings → Remote Apps 中启用了本地连接。";
+      return t("正在连接 TS6。请确认客户端已启动，并在 Settings → Remote Apps 中启用了本地连接。");
     case "authenticating":
-      return "正在验证 TS6 连接，请稍候。";
+      return t("正在验证 TS6 连接，请稍候。");
     case "awaiting_approval":
-      return "请在 TS6 弹窗中点击「允许」，完成授权。";
+      return t("请在 TS6 弹窗中点击「允许」，完成授权。");
     case "authenticated":
-      return "授权成功。加入 TS6 服务器后，悬浮窗会自动同步频道成员。";
+      return t("授权成功。加入 TS6 服务器后，悬浮窗会自动同步频道成员。");
     case "synchronizing":
-      return "正在同步频道成员和发言状态。同步完成后才会显示进出提示。";
+      return t("正在同步频道成员和发言状态。同步完成后才会显示进出提示。");
     case "ready":
       if (ready) {
         if (activeSources(status).includes("ts6")) {
-          return "TS6 频道同步完成，语音悬浮窗正在使用 TS6。";
+          return t("TS6 频道同步完成，语音悬浮窗正在使用 TS6。");
         }
         if (activeSources(status).includes("mock")) {
-          return "TS6 频道同步完成，悬浮窗正在显示模拟数据。停止模拟后恢复真实数据。";
+          return t("TS6 频道同步完成，悬浮窗正在显示模拟数据。停止模拟后恢复真实数据。");
         }
-        return "TS6 频道同步完成，悬浮窗当前未使用 TS6。";
+        return t("TS6 频道同步完成，悬浮窗当前未使用 TS6。");
       }
       if (inServer) {
-        return "已授权并进入服务器，正在等待当前频道成员同步完成。";
+        return t("已授权并进入服务器，正在等待当前频道成员同步完成。");
       }
-      return "请在 TS6 中加入服务器，随后会自动同步频道成员。";
+      return t("请在 TS6 中加入服务器，随后会自动同步频道成员。");
     case "rejected":
-      return "授权被拒绝或已撤销，已停止自动重试。请点击「重新配对」。";
+      return t("授权被拒绝或已撤销，已停止自动重试。请点击「重新配对」。");
     case "incompatible":
-      return "当前 TS6 版本或返回的数据不兼容。请更新 TS6 后重新配对。";
+      return t("当前 TS6 版本或返回的数据不兼容。请更新 TS6 后重新配对。");
   }
 }
 
@@ -530,10 +531,10 @@ export function describeTs6Status(
   const paused = mode === "ts3";
   if (paused || !status) {
     return {
-      pill: { label: paused ? "已暂停" : "读取中", tone: "off" },
+      pill: { label: paused ? t("已暂停") : t("读取中"), tone: "off" },
       guidance: paused
-        ? "当前选择「仅 TS3」，已暂停 TS6 连接。已有配对信息和端口设置会保留。"
-        : "正在读取 TS6 Remote Apps 状态…",
+        ? t("当前选择「仅 TS3」，已暂停 TS6 连接。已有配对信息和端口设置会保留。")
+        : t("正在读取 TS6 Remote Apps 状态…"),
       inServer: null,
       ready: null,
       lastError: null,
@@ -578,50 +579,50 @@ export function describeActiveSource(status: SourceStatus | null): ActiveSourceM
   if (!status) {
     return {
       kind: "none",
-      label: "读取中",
-      detail: "正在检查客户端连接…",
+      label: t("读取中"),
+      detail: t("正在检查客户端连接…"),
       tone: "off",
     };
   }
   const sources = activeSources(status);
   if (sources.includes("ts6") && sources.includes("ts3")) {
-    return { kind: "ts6", label: "TS6 + TS3", detail: "悬浮窗正在同时显示 TS6 和 TS3 的频道。", tone: "ok" };
+    return { kind: "ts6", label: "TS6 + TS3", detail: t("悬浮窗正在同时显示 TS6 和 TS3 的频道。"), tone: "ok" };
   }
   switch (sources.at(0) ?? "none") {
     case "ts6":
       return {
         kind: "ts6",
         label: "TS6",
-        detail: "悬浮窗正在显示 TS6 的频道和发言状态。",
+        detail: t("悬浮窗正在显示 TS6 的频道和发言状态。"),
         tone: "ok",
       };
     case "ts3":
       return {
         kind: "ts3",
         label: "TS3",
-        detail: "悬浮窗正在显示 TS3 的频道和发言状态。",
+        detail: t("悬浮窗正在显示 TS3 的频道和发言状态。"),
         tone: "ok",
       };
     case "mock":
       return {
         kind: "mock",
-        label: "Mock 模拟预览",
-        detail: "Mock 已临时接管语音数据，真实数据源将在关闭 Mock 后恢复。",
+        label: t("Mock 模拟预览"),
+        detail: t("Mock 已临时接管语音数据，真实数据源将在关闭 Mock 后恢复。"),
         tone: "ok",
       };
     case "none":
       if (status.mode !== "auto" && !status[status.mode].ready) {
         return {
-          kind: "none", label: "未连接", tone: "off",
-          detail: `正在等待 ${status.mode.toUpperCase()} 就绪。手动模式不会自动切换客户端。`,
+          kind: "none", label: t("未连接"), tone: "off",
+          detail: t("正在等待 {0} 就绪。手动模式不会自动切换客户端。", { 0: status.mode.toUpperCase() }),
         };
       }
       return {
         kind: "none",
-        label: "未连接",
+        label: t("未连接"),
         detail: status.ts6.ready || status.ts3.ready
-          ? "客户端已就绪，暂无可显示的频道。请检查连接列表中的显示设置。"
-          : "暂无可显示的频道。请在「客户端设置」中检查连接，并在客户端加入服务器。",
+          ? t("客户端已就绪，暂无可显示的频道。请检查连接列表中的显示设置。")
+          : t("暂无可显示的频道。请在「客户端设置」中检查连接，并在客户端加入服务器。"),
         tone: "off",
       };
   }
@@ -632,27 +633,27 @@ export function describeTs3Status(status: SourceStatus | null, mode = status?.mo
   guidance: string;
 } {
   if (mode === "ts6") return {
-    pill: { label: "已暂停", tone: "off" },
-    guidance: "当前选择「仅 TS6」，已暂停 TS3 监听。切回「自动」或「仅 TS3」后恢复监听。",
+    pill: { label: t("已暂停"), tone: "off" },
+    guidance: t("当前选择「仅 TS6」，已暂停 TS3 监听。切回「自动」或「仅 TS3」后恢复监听。"),
   };
-  if (!status) return { pill: { label: "读取中", tone: "off" }, guidance: "正在读取 Bridge 状态。" };
+  if (!status) return { pill: { label: t("读取中"), tone: "off" }, guidance: t("正在读取 Bridge 状态。") };
   const ts3 = status.ts3;
-  if (ts3.lastError) return { pill: { label: "监听异常", tone: "error" }, guidance: "检查端口占用后保存端口，或改用其他端口。" };
+  if (ts3.lastError) return { pill: { label: t("监听异常"), tone: "error" }, guidance: t("检查端口占用后保存端口，或改用其他端口。") };
   if (ts3.ready) return {
-    pill: { label: "已就绪", tone: "ok" },
+    pill: { label: t("已就绪"), tone: "ok" },
     guidance: activeSources(status).includes("ts3")
-      ? "频道同步完成，语音悬浮窗正在使用 TS3。"
-      : "已同步当前频道，正在后台更新。",
+      ? t("频道同步完成，语音悬浮窗正在使用 TS3。")
+      : t("已同步当前频道，正在后台更新。"),
   };
-  if (ts3.syncing) return { pill: { label: "同步中", tone: "wait" }, guidance: "正在同步频道成员列表。" };
-  if (ts3.pluginAuthenticated) return { pill: { label: "已验证 · 等待加入服务器", tone: "wait" }, guidance: "请在 TS3 客户端加入服务器。" };
-  if (ts3.pluginConnected) return { pill: { label: "正在验证插件", tone: "wait" }, guidance: "正在验证本地插件连接。" };
-  if (ts3.serverListening) return { pill: { label: "等待插件连接", tone: "wait" }, guidance: "请在 TS3 客户端安装并启用桥接插件。" };
-  return { pill: { label: "未监听", tone: "off" }, guidance: "TS3 Bridge 当前未监听。" };
+  if (ts3.syncing) return { pill: { label: t("同步中"), tone: "wait" }, guidance: t("正在同步频道成员列表。") };
+  if (ts3.pluginAuthenticated) return { pill: { label: t("已验证 · 等待加入服务器"), tone: "wait" }, guidance: t("请在 TS3 客户端加入服务器。") };
+  if (ts3.pluginConnected) return { pill: { label: t("正在验证插件"), tone: "wait" }, guidance: t("正在验证本地插件连接。") };
+  if (ts3.serverListening) return { pill: { label: t("等待插件连接"), tone: "wait" }, guidance: t("请在 TS3 客户端安装并启用桥接插件。") };
+  return { pill: { label: t("未监听"), tone: "off" }, guidance: t("TS3 Bridge 当前未监听。") };
 }
 
 export function mockStatusPill(state: MockRuntimeState): StatusPillModel {
-  return state.enabled ? { label: "运行中", tone: "ok" } : { label: "未启用", tone: "off" };
+  return state.enabled ? { label: t("运行中"), tone: "ok" } : { label: t("未启用"), tone: "off" };
 }
 
 export interface MockSummaryModel {
@@ -666,10 +667,10 @@ export interface MockSummaryModel {
 export function describeMockState(state: MockRuntimeState | null): MockSummaryModel {
   if (!state) {
     return {
-      badge: { label: "读取中", tone: "off" },
+      badge: { label: t("读取中"), tone: "off" },
       presetLabel: "—",
       scriptLabel: "—",
-      modeLabel: "读取中",
+      modeLabel: t("读取中"),
       sessionLabel: "—",
     };
   }
@@ -678,22 +679,22 @@ export function describeMockState(state: MockRuntimeState | null): MockSummaryMo
     : undefined;
   const presetLabel =
     state.activePreset === "preset5"
-      ? "5 人频道"
+      ? t("5 人频道")
       : state.activePreset === "preset12"
-        ? "12 人频道"
-        : "无";
-  const scriptLabel = script?.name ?? state.activeScript ?? "无";
+        ? t("12 人频道")
+        : t("无");
+  const scriptLabel = script?.name ?? state.activeScript ?? t("无");
   let modeLabel: string;
   if (!state.enabled) {
-    modeLabel = "未启用";
+    modeLabel = t("未启用");
   } else if (state.randomRunning) {
-    modeLabel = `可控随机（seed ${state.randomSeed ?? "自动"}）`;
+    modeLabel = t("可控随机（seed {0}）", { 0: state.randomSeed ?? t("自动") });
   } else if (state.scriptRunning) {
-    modeLabel = "固定剧本运行中";
+    modeLabel = t("固定剧本运行中");
   } else if (state.activeScript) {
-    modeLabel = "固定剧本已运行";
+    modeLabel = t("固定剧本已运行");
   } else {
-    modeLabel = "静态预设预览";
+    modeLabel = t("静态预设预览");
   }
   return {
     badge: mockStatusPill(state),
@@ -723,26 +724,26 @@ export function deriveNavBadges(
   if (mockActive) {
     connections = { label: "Mock", tone: "ok" };
   } else if (sourceStatus && activeSources(sourceStatus).length > 0) {
-    connections = { label: activeSources(sourceStatus).length > 1 ? "TS6 + TS3" : "已连接", tone: "ok" };
+    connections = { label: activeSources(sourceStatus).length > 1 ? "TS6 + TS3" : t("已连接"), tone: "ok" };
   } else {
-    connections = { label: "未连接", tone: "off" };
+    connections = { label: t("未连接"), tone: "off" };
   }
 
   let voice: StatusPillModel;
   if (!overlay || !overlay.ready) {
-    voice = { label: "等待就绪", tone: "off" };
+    voice = { label: t("等待就绪"), tone: "off" };
   } else if (!overlay.locked) {
-    voice = { label: "编辑", tone: "wait" };
+    voice = { label: t("编辑"), tone: "wait" };
   } else if (overlay.actuallyVisible) {
-    voice = { label: "显示中", tone: "ok" };
+    voice = { label: t("显示中"), tone: "ok" };
   } else {
-    voice = { label: "隐藏", tone: "off" };
+    voice = { label: getLocale() === "en-US" ? t("已隐藏") : t("隐藏"), tone: "off" };
   }
 
   return {
     connections,
     voice,
-    extensions: lyricsEnabled ? { label: "已启用", tone: "ok" } : { label: "未启用", tone: "off" },
+    extensions: lyricsEnabled ? { label: t("已启用"), tone: "ok" } : { label: t("未启用"), tone: "off" },
   };
 }
 
@@ -769,15 +770,15 @@ export function deriveSharedOverlayStatus(
 
   let status: StatusPillModel;
   if (!overlay || !overlay.ready) {
-    status = { label: "正在加载悬浮窗", tone: "off" };
+    status = { label: t("正在加载悬浮窗"), tone: "off" };
   } else if (!userVisible && !actuallyVisible) {
-    status = { label: "已隐藏", tone: "off" };
+    status = { label: t("已隐藏"), tone: "off" };
   } else if (!locked) {
-    status = { label: "编辑模式 · 可拖动", tone: "wait" };
+    status = { label: t("编辑模式 · 可拖动"), tone: "wait" };
   } else if (actuallyVisible) {
-    status = { label: "已锁定 · 显示中", tone: "ok" };
+    status = { label: t("已锁定 · 显示中"), tone: "ok" };
   } else {
-    status = { label: "暂无数据，自动隐藏", tone: "off" };
+    status = { label: t("暂无数据，自动隐藏"), tone: "off" };
   }
 
   return {

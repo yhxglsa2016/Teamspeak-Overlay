@@ -1,3 +1,4 @@
+import { setLocale } from "../../../i18n/locale";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { LyricsSurface, type LyricsProjection } from "./LyricsOverlay";
@@ -35,6 +36,16 @@ describe("歌词悬浮窗", () => {
     expect(html).toContain("示例歌词");
     expect(html).toContain("拖动窗口");
     expect(html).toContain(">锁定</button>");
+  });
+
+  it("English translates the edit preview but preserves actual lyrics", () => {
+    setLocale("en-US");
+    try {
+      expect(render({ locked: false })).toContain("Drag to move");
+      expect(render({ locked: false })).toContain("Sample lyrics");
+      expect(render({ primary: "原文" })).toContain("原文");
+      expect(render({})).toContain("译文");
+    } finally { setLocale("zh-CN"); }
   });
 
   it("隐藏和空歌词投影均不渲染", () => {

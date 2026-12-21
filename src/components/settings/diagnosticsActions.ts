@@ -1,3 +1,4 @@
+import { t } from "../../i18n";
 import { invoke } from "@tauri-apps/api/core";
 
 export interface DiagnosticsInfo {
@@ -14,7 +15,7 @@ export async function openLogsDirectory(): Promise<string | null> {
     await invoke("open_logs_directory");
     return null;
   } catch (cause) {
-    return typeof cause === "string" ? cause : "打开日志目录失败，请稍后重试";
+    return typeof cause === "string" ? cause : t("打开日志目录失败，请稍后重试");
   }
 }
 
@@ -30,9 +31,9 @@ export function formatLogFileSize(bytes: number): string {
   if (bytes > 0 && bytes % (1024 * 1024) === 0) {
     return `${bytes / (1024 * 1024)} MB`;
   }
-  return `${bytes} 字节`;
+  return t("{0} 字节", { 0: bytes });
 }
 
 export function describeLogRotation(info: Pick<DiagnosticsInfo, "maxFileBytes" | "maxFiles">): string {
-  return `单文件上限 ${formatLogFileSize(info.maxFileBytes)}，最多保留 ${info.maxFiles} 个文件`;
+  return t("单文件上限 {0}，最多保留 {1} 个文件", { 0: formatLogFileSize(info.maxFileBytes), 1: info.maxFiles });
 }

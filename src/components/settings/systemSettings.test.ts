@@ -191,3 +191,12 @@ test("歌词组合与语音组合统一检查，支持清空", async () => {
   await saveSystemChange(current, { setting: "toggleLyricsLockHotkey", value: null }, submit);
   expect(submit).toHaveBeenCalledWith({ setting: "toggleLyricsLockHotkey", value: null });
 });
+
+test("saves language codes unchanged without shortcut normalization", async () => {
+  for (const language of ["en-US", "zh-CN"] as const) {
+    const current = status();
+    const submit = vi.fn().mockResolvedValue(current);
+    await saveSystemChange(current, { setting: "language", value: language }, submit);
+    expect(submit).toHaveBeenCalledWith({ setting: "language", value: language });
+  }
+});

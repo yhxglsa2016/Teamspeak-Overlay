@@ -1,3 +1,4 @@
+import { t } from "../../i18n";
 import { useEffect, useState } from "react";
 
 import type { SourceStatus } from "../../types/voice";
@@ -50,7 +51,7 @@ export function Ts3BridgeCard({
   return (
     <SettingsCard>
       <div className="settings-card-head">
-        <span className="settings-card-title">TS3 桥接插件</span>
+        <span className="settings-card-title">{t("TS3 桥接插件")}</span>
         <StatusPill model={details.pill} />
       </div>
       <div className="settings-status-guide" role="status">
@@ -58,16 +59,16 @@ export function Ts3BridgeCard({
       </div>
       {mode !== "ts6" && <>
         <dl className="settings-mock-meta">
-          <div><dt>插件版本</dt><dd>{ts3?.pluginVersion ?? "—"}</dd></div>
-          <div><dt>Bridge 协议版本</dt><dd>{ts3?.bridgeProtocolVersion ?? "—"}</dd></div>
-          <div><dt>已同步连接数</dt><dd>{ts3?.readyConnectionCount ?? "—"}</dd></div>
-          {ts3?.syncing && <div><dt>同步状态</dt><dd>有连接正在同步</dd></div>}
-          <div><dt>监听端口</dt><dd>{ts3?.serverListening ? currentPort : "—"}</dd></div>
+          <div><dt>{t("插件版本")}</dt><dd>{ts3?.pluginVersion ?? "—"}</dd></div>
+          <div><dt>{t("Bridge 协议版本")}</dt><dd>{ts3?.bridgeProtocolVersion ?? "—"}</dd></div>
+          <div><dt>{t("已同步连接数")}</dt><dd>{ts3?.readyConnectionCount ?? "—"}</dd></div>
+          {ts3?.syncing && <div><dt>{t("同步状态")}</dt><dd>{t("有连接正在同步")}</dd></div>}
+          <div><dt>{t("监听端口")}</dt><dd>{ts3?.serverListening ? currentPort : "—"}</dd></div>
         </dl>
         <form className="settings-row" onSubmit={(event) => { event.preventDefault(); void save(); }}>
           <div className="settings-row-text">
-            <label className="settings-row-title" htmlFor="ts3-port">TS3 Bridge 端口</label>
-            <SettingHelp title="TS3 Bridge 端口">范围 1024 ~ 65535，不能与 TS6 端口相同</SettingHelp>
+            <label className="settings-row-title" htmlFor="ts3-port">{t("TS3 Bridge 端口")}</label>
+            <SettingHelp title={t("TS3 Bridge 端口")}>{t("范围 1024 ~ 65535，不能与 TS6 端口相同")}</SettingHelp>
           </div>
           <div className="settings-control-cluster">
             <input
@@ -80,18 +81,16 @@ export function Ts3BridgeCard({
               onChange={(event) => setDraft(event.currentTarget.value)}
             />
             <button type="submit" className="settings-btn settings-btn--primary" disabled={!canSave}>
-              {saving ? "保存中…" : "保存端口"}
+              {saving ? t("保存中…") : t("保存端口")}
             </button>
           </div>
         </form>
       </>}
       <div className="settings-row">
         <div className="settings-row-text">
-          <div className="settings-row-title">安装插件
-            <SettingHelp title="安装插件">
-            双击 <code>ts_overlay_bridge.ts3_plugin</code>。若未关联文件类型，请用 TS3 安装目录中的
-            <code>package_inst.exe</code> 打开安装包，然后在 TS3 插件设置中启用。
-            </SettingHelp>
+          <div className="settings-row-title">{t("安装插件")} <SettingHelp title={t("安装插件")}>
+            {t("双击")} <code>ts_overlay_bridge.ts3_plugin</code>{t("。若未关联文件类型，请用 TS3 安装目录中的")} <code>package_inst.exe</code> {t("打开安装包，然后在 TS3 插件设置中启用。")}
+          </SettingHelp>
           </div>
         </div>
         <button type="button" className="settings-btn"
@@ -99,7 +98,7 @@ export function Ts3BridgeCard({
             const error = await openTs3PluginDirectory();
             if (error) onAlert(error);
           }}>
-          打开插件目录
+          {t("打开插件目录")}
         </button>
       </div>
     </SettingsCard>

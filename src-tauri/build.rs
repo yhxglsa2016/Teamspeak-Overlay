@@ -50,6 +50,9 @@ fn main() -> tauri_build::Result<()> {
             "open_ts3_plugin_directory",
             "open_logs_directory",
             "get_diagnostics_info",
+            "open_project_link",
+            "check_for_updates",
+            "open_release_page",
         ]),
     ))
 }

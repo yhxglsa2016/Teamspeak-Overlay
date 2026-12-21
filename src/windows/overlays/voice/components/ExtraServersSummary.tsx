@@ -1,3 +1,4 @@
+import { bilingual } from "../../../../i18n/locale";
 import type { CSSProperties } from "react";
 import type { OverlayAlign } from "../../../../types/config";
 import {
@@ -46,7 +47,7 @@ export function ExtraServersSummary({
       data-align={align}
       style={containerStyle}
     >
-      +{visibleCount} 个服务器
+      +{visibleCount}{bilingual(" 个服务器", visibleCount === 1 ? " server" : " servers")}
     </div>
   );
 }

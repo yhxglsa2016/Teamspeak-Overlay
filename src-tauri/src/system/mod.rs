@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 use crate::{
-    config::{AppConfig, ConfigError, ConfigStore, ControlMode, SystemConfig},
+    config::{AppConfig, ConfigError, ConfigStore, ControlMode, Language, SystemConfig},
     tray,
-    window_auth::{WindowAccessDenied, WindowRole, MAIN},
+    window_auth::{WindowAccessDenied, WindowRole, MAIN, OVERLAY_LYRICS, OVERLAY_VOICE},
 };
 
 use autostart::WindowsAutostart;
@@ -23,6 +23,29 @@ type ConfigState = Result<ConfigStore, ConfigError>;
 const RECORDING_EVENT: &str = "system://hotkey-recording";
 const STATUS_EVENT: &str = "system://status";
 const CLOSE_PROMPT_EVENT: &str = "system://close-prompt";
+
+pub(crate) fn window_title(label: &str, language: Language) -> &'static str {
+    match (label, language) {
+        (MAIN, Language::English) => "TeamSpeak Overlay Settings",
+        (MAIN, Language::Chinese) => "TeamSpeak 悬浮窗设置",
+        (OVERLAY_VOICE, Language::English) => "Voice overlay",
+        (OVERLAY_VOICE, Language::Chinese) => "语音悬浮窗",
+        (OVERLAY_LYRICS, Language::English) => "Lyrics overlay",
+        (OVERLAY_LYRICS, Language::Chinese) => "歌词悬浮窗",
+        _ => "TeamSpeak Overlay",
+    }
+}
+
+pub(crate) fn sync_language(app: &AppHandle, language: Language) {
+    crate::errors::set_language(language);
+    for label in [MAIN, OVERLAY_VOICE, OVERLAY_LYRICS] {
+        if let Some(window) = app.get_webview_window(label) {
+            if let Err(error) = window.set_title(window_title(label, language)) {
+                tracing::warn!(%error, "更新窗口标题失败");
+            }
+        }
+    }
+}
 
 pub(crate) struct SystemIntegration(Mutex<Runtime>);
 
@@ -52,6 +75,8 @@ pub(crate) struct SystemStatus {
 )]
 pub(crate) enum SystemChange {
     AutoStart(bool),
+    Language(Language),
+    AutoCheckUpdates(bool),
     MinimizeToTrayOnClose(bool),
     HotkeyEnabled(bool),
     ToggleLockHotkey(Option<String>),
@@ -252,6 +277,16 @@ impl Runtime {
                 save(&config)?;
                 return Ok(self.status(config));
             }
+            SystemChange::Language(value) => {
+                config.language = value;
+                save(&config)?;
+                return Ok(self.status(config));
+            }
+            SystemChange::AutoCheckUpdates(value) => {
+                config.auto_check_updates = value;
+                save(&config)?;
+                return Ok(self.status(config));
+            }
             SystemChange::HotkeyEnabled(value) => config.hotkey_enabled = value,
             SystemChange::ToggleLockHotkey(value) => {
                 config.toggle_lock_hotkey = format_binding(value)?;
@@ -370,7 +405,19 @@ pub(crate) async fn set_system_setting(
     require_system_access(window.label())?;
     on_ui(window.app_handle().clone(), move |app, runtime| {
         let store = app.state::<ConfigState>();
-        let status = runtime.change(store.as_ref().map_err(ToString::to_string)?, change)?;
+        let language_changed = matches!(change, SystemChange::Language(_));
+        let status = runtime
+            .change(store.as_ref().map_err(ToString::to_string)?, change)
+            .map_err(crate::errors::command_error)?;
+        if language_changed {
+            sync_language(app, status.config.language);
+            if let Err(error) = app
+                .state::<tray::TrayController>()
+                .set_language(status.config.language)
+            {
+                tracing::warn!(%error, "更新托盘语言失败");
+            }
+        }
         if let Err(error) = app.emit_to(MAIN, STATUS_EVENT, &status) {
             tracing::warn!(%error, "推送系统设置状态失败");
         }

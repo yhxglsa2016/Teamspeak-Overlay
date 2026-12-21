@@ -1,3 +1,4 @@
+import { bilingual } from "../../../../i18n/locale";
 import type { CSSProperties } from "react";
 import type { OverlayAlign } from "../../../../types/config";
 import type { MicEvidence } from "../../../../types/voice";
@@ -100,7 +101,7 @@ export function VoiceGroupHeader({
           data-testid="voice-group-reconnecting-label"
           style={{ flexShrink: 0, color: "#FBBF24", fontWeight: 500 }}
         >
-          重连中
+          {bilingual("重连中", "Reconnecting")}
         </span>
       )}
       <span aria-hidden="true" data-mic-marker={evidence} style={markerStyle}>

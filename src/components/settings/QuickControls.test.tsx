@@ -1,3 +1,4 @@
+import { setLocale } from "../../i18n";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vitest";
 import { createDefaultConfig, type LyricsOverlayConfig } from "../../types/config";
@@ -53,4 +54,19 @@ it("独立模式按各自运行状态显示，隐藏不会清除解锁状态", (
 it("托盘或快捷键的歌词显隐状态优先于旧配置", () => {
   expect(render({ enabled: true, visible: true }, true, false, false)[1])
     .toEqual(["显示歌词悬浮窗", false, false]);
+});
+
+it("switches quick controls without changing visibility or lock state", () => {
+  const config = { enabled: true, visible: false, lockMode: "independent" } as const;
+  const original = render(config, false);
+  try {
+    setLocale("en-US");
+    expect(render(config, false)).toEqual([
+      ["Show voice overlay", true, false], ["Show lyrics overlay", false, false],
+      ["Drag voice overlay", false, false], ["Drag lyrics overlay", true, false],
+    ]);
+  } finally {
+    setLocale("zh-CN");
+  }
+  expect(render(config, false)).toEqual(original);
 });

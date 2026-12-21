@@ -4,7 +4,49 @@ use serde_json::json;
 
 use super::*;
 
+#[test]
+fn language_defaults_without_rewriting_and_persists_on_change() {
+    let directory = TestDirectory::new().unwrap();
+    let mut old = json!(AppConfig::default());
+    old["system"].as_object_mut().unwrap().remove("language");
+    let original = serde_json::to_vec(&old).unwrap();
+    fs::write(directory.path(), &original).unwrap();
+    let store = ConfigStore::open_in(&directory.0).unwrap();
+    let mut system = store.get().unwrap().system;
+    assert_eq!(system.language, Language::Chinese);
+    assert_eq!(fs::read(directory.path()).unwrap(), original);
+    system.language = Language::English;
+    store.save_system(system).unwrap();
+    old["system"]["language"] = json!("en-US");
+    let reloaded = ConfigStore::open_in(&directory.0).unwrap().get().unwrap();
+    assert_eq!(json!(reloaded), old);
+    assert!(serde_json::from_str::<Language>(r#""en""#).is_err());
+}
+
 static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[test]
+fn old_config_checks_updates_by_default_and_can_opt_out() -> Result<(), Box<dyn std::error::Error>>
+{
+    let directory = TestDirectory::new()?;
+    let mut old = serde_json::to_value(AppConfig::default())?;
+    old["system"]
+        .as_object_mut()
+        .unwrap()
+        .remove("autoCheckUpdates");
+    let original = serde_json::to_vec(&old)?;
+    fs::write(directory.path(), &original)?;
+    let store = ConfigStore::open_in(&directory.0)?;
+    let mut system = store.get()?.system;
+    assert!(system.auto_check_updates);
+    assert_eq!(fs::read(directory.path())?, original);
+    system.auto_check_updates = false;
+    store.save_system(system)?;
+    old["system"]["autoCheckUpdates"] = json!(false);
+    let reloaded = ConfigStore::open_in(&directory.0)?.get()?;
+    assert_eq!(serde_json::to_value(reloaded)?, old);
+    Ok(())
+}
 
 #[test]
 fn lyrics_settings_keep_schema_two_and_reject_credentials_and_invalid_patches() {
@@ -392,6 +434,7 @@ fn migrates_real_version_one_config_losslessly_to_v2() -> Result<(), Box<dyn std
 
     let system = &loaded.system;
     assert!(system.auto_start);
+    assert!(system.auto_check_updates);
     assert!(!system.minimize_to_tray_on_close);
     assert!(system.close_behavior_remembered);
     assert!(system.hotkey_enabled);
@@ -404,9 +447,11 @@ fn migrates_real_version_one_config_losslessly_to_v2() -> Result<(), Box<dyn std
         Some("Ctrl+Alt+Shift+F10")
     );
 
-    // 原配置各节点逐项保留，磁盘追加语音与歌词默认字段并将 schemaVersion 置 2。
+    // 原配置各节点逐项保留，补齐语音、歌词和自动检查默认值。
     let mut expected: Value = serde_json::from_str(LEGACY_V1_SAMPLE)?;
     expected["schemaVersion"] = json!(2);
+    expected["system"]["language"] = json!("zh-CN");
+    expected["system"]["autoCheckUpdates"] = json!(true);
     expected["overlays"]["voice"]["multiServer"] = json!({
         "enabled": false,
         "maxVisibleServers": 3,

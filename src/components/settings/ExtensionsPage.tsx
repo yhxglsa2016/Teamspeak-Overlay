@@ -1,3 +1,4 @@
+import { t, localize, localizeError } from "../../i18n";
 import { OverlayLocation } from "./OverlayLocation";
 import { invoke } from "@tauri-apps/api/core";
 import { credentialRequest, lyricsLockDisabled, type LyricsControls } from "./lyricsSettings";
@@ -103,29 +104,29 @@ export function ExtensionsPage({ config, onPatch, beforeAction, controls }: Exte
   return (
     <>
       <header className="settings-page-header">
-        <h1 className="settings-page-title">歌词悬浮窗</h1>
-        <p className="settings-page-sub">连接歌词机器人，调整歌词的位置和外观。</p>
+        <h1 className="settings-page-title">{t("歌词悬浮窗")}</h1>
+        <p className="settings-page-sub">{t("连接歌词机器人，调整歌词的位置和外观。")}</p>
       </header>
-      <SettingsTabs label="歌词悬浮窗" labels={["显示与位置", "机器人连接", "歌词外观"]}>
+      <SettingsTabs label={t("歌词悬浮窗")} labels={[t("显示与位置"), t("机器人连接"), t("歌词外观")]}>
         <>
           <SettingsCard>
-            <SettingRow title="启用歌词悬浮窗">
-              <ToggleSwitch label="启用歌词悬浮窗" checked={config.enabled} disabled={busy}
+            <SettingRow title={t("启用歌词悬浮窗")}>
+              <ToggleSwitch label={t("启用歌词悬浮窗")} checked={config.enabled} disabled={busy}
                 onChange={(enabled) => onPatch({ enabled })} />
             </SettingRow>
-            <SettingRow title="显示歌词悬浮窗">
-              <ToggleSwitch label="显示歌词悬浮窗" checked={status?.userVisible ?? config.visible} disabled={busy || !config.enabled}
+            <SettingRow title={t("显示歌词悬浮窗")}>
+              <ToggleSwitch label={t("显示歌词悬浮窗")} checked={status?.userVisible ?? config.visible} disabled={busy || !config.enabled}
                 onChange={controls.onVisible} />
             </SettingRow>
-            <SettingRow title="锁定方式">
-              <SegmentedControl ariaLabel="歌词锁定方式" value={config.lockMode} disabled={busy}
-                options={[{ value: "linked", label: "与语音联动" }, { value: "independent", label: "独立锁定" }]}
+            <SettingRow title={t("锁定方式")}>
+              <SegmentedControl ariaLabel={t("歌词锁定方式")} value={config.lockMode} disabled={busy}
+                options={[{ value: "linked", label: t("与语音联动") }, { value: "independent", label: t("独立锁定") }]}
                 onChange={(lockMode) => onPatch({ lockMode })} />
             </SettingRow>
-            <SettingRow title="解锁拖动位置"
-              status={linked ? "与语音悬浮窗同步" : "仅控制歌词悬浮窗"}
-              description="显示歌词并解锁后可拖动示例歌词，松手后自动保存位置。">
-              <ToggleSwitch label="解锁拖动位置" checked={location?.locked === false}
+            <SettingRow title={t("解锁拖动位置")}
+              status={linked ? t("与语音悬浮窗同步") : t("仅控制歌词悬浮窗")}
+              description={t("显示歌词并解锁后可拖动示例歌词，松手后自动保存位置。")}>
+              <ToggleSwitch label={t("解锁拖动位置")} checked={location?.locked === false}
                 disabled={acting || lyricsLockDisabled(config, controls)}
                 onChange={(unlocked) => controls.onLocked(!unlocked)} />
             </SettingRow>
@@ -133,82 +134,82 @@ export function ExtensionsPage({ config, onPatch, beforeAction, controls }: Exte
               {config.enabled ? (
                 <OverlayLocation label="overlay-lyrics" runtime={location ?? null} />
               ) : (
-                <span className="settings-row-desc">启用后可查看歌词位置</span>
+                <span className="settings-row-desc">{t("启用后可查看歌词位置")}</span>
               )}
               <button type="button" className="settings-btn" disabled={busy}
-                onClick={() => void act("reset_lyrics_overlay_position")}>重置到主屏底部</button>
+                onClick={() => void act("reset_lyrics_overlay_position")}>{t("重置到主屏底部")}</button>
             </div>
           </SettingsCard>
         </>
         <>
           <SettingsCard className="settings-bot-connection">
-            <SettingRow title="服务地址" description="例如 http://127.0.0.1:3000。连接其他设备时请使用 HTTPS 或 WSS。">
-              <input className="settings-input" aria-label="服务地址" value={urlDraft} disabled={busy}
+            <SettingRow title={t("服务地址")} description={t("例如 http://127.0.0.1:3000。连接其他设备时请使用 HTTPS 或 WSS。")}>
+              <input className="settings-input" aria-label={t("服务地址")} value={urlDraft} disabled={busy}
                 aria-invalid={!urlValid} onChange={(event) => setUrlDraft(event.currentTarget.value)} />
             </SettingRow>
-            {!urlValid && <p role="alert">请输入有效的服务地址，地址可包含端口，WS 地址可带 /ws。</p>}
-            <SettingRow title="机器人 ID" description="只有一个可用机器人时可以留空。需要指定时，填写机器人的 botId。">
-              <input className="settings-input" aria-label="机器人 ID" value={botDraft} disabled={busy}
+            {!urlValid && <p role="alert">{t("请输入有效的服务地址，地址可包含端口，WS 地址可带 /ws。")}</p>}
+            <SettingRow title={t("机器人 ID")} description={t("只有一个可用机器人时可以留空。需要指定时，填写机器人的 botId。")}>
+              <input className="settings-input" aria-label={t("机器人 ID")} value={botDraft} disabled={busy}
                 aria-invalid={!botValid} onChange={(event) => setBotDraft(event.currentTarget.value)} />
             </SettingRow>
-            {!botValid && <p role="alert">机器人 ID 最多 128 字节，不能包含换行符等控制字符。</p>}
-            <SettingRow title="服务配置">
+            {!botValid && <p role="alert">{t("机器人 ID 最多 128 字节，不能包含换行符等控制字符。")}</p>}
+            <SettingRow title={t("服务配置")}>
               <button className="settings-btn" disabled={busy || !sourceDirty || !urlValid || !botValid}
-                onClick={() => onPatch({ serviceUrl: url || null, botId: botId || null })}>保存服务配置</button>
+                onClick={() => onPatch({ serviceUrl: url || null, botId: botId || null })}>{t("保存服务配置")}</button>
             </SettingRow>
-            <SettingRow title="登录方式">
-              <SegmentedControl ariaLabel="歌词登录方式" value={config.authMode} disabled={busy}
-                options={[{ value: "apiKey", label: "API Key" }, { value: "session", label: "用户名和密码" }]}
+            <SettingRow title={t("登录方式")}>
+              <SegmentedControl ariaLabel={t("歌词登录方式")} value={config.authMode} disabled={busy}
+                options={[{ value: "apiKey", label: "API Key" }, { value: "session", label: t("用户名和密码") }]}
                 onChange={(authMode) => onPatch({ authMode })} />
             </SettingRow>
-            {session && <SettingRow title="机器人 WebUI 用户名">
-              <input className="settings-input" aria-label="机器人 WebUI 用户名" value={username}
+            {session && <SettingRow title={t("机器人 WebUI 用户名")}>
+              <input className="settings-input" aria-label={t("机器人 WebUI 用户名")} value={username}
                 autoComplete="off" disabled={busy} onChange={(event) => setUsername(event.currentTarget.value)} />
             </SettingRow>}
-            <SettingRow title={session ? "机器人 WebUI 密码" : "API Key"}
-              description={session ? "使用用户名和密码登录机器人管理页，仅保存登录会话。" : undefined}>
-              <input type="password" className="settings-input" aria-label={session ? "机器人 WebUI 密码" : "API Key"}
+            <SettingRow title={session ? t("机器人 WebUI 密码") : "API Key"}
+              description={session ? t("使用用户名和密码登录机器人管理页，仅保存登录会话。") : undefined}>
+              <input type="password" className="settings-input" aria-label={session ? t("机器人 WebUI 密码") : "API Key"}
                 value={secret} autoComplete="new-password" disabled={busy}
                 onChange={(event) => setSecret(event.currentTarget.value)} />
             </SettingRow>
-            <SettingRow title="登录信息" status={status?.hasCredential ? "已保存" : "未保存"}>
+            <SettingRow title={t("登录信息")} status={status?.hasCredential ? t("已保存") : t("未保存")}>
               <div className="settings-seg">
                 <button className="settings-btn" disabled={busy || sourceDirty || !url || !secret || (session && !username)}
-                  onClick={saveCredential}>保存登录信息</button>
+                  onClick={saveCredential}>{t("保存登录信息")}</button>
                 <button className="settings-btn" disabled={busy || !status?.hasCredential}
                   onClick={() => void act("clear_lyrics_credential", undefined, () => {
                     setSecret("");
                     setUsername("");
-                  })}>清除登录信息</button>
+                  })}>{t("清除登录信息")}</button>
               </div>
             </SettingRow>
-            <SettingRow title="连接状态">
-              <span role="status">{status ? phases[status.status] : "正在读取状态"}</span>
+            <SettingRow title={t("连接状态")}>
+              <span role="status">{status ? localize(phases[status.status]) : t("正在读取状态")}</span>
               <button className="settings-btn" disabled={busy || sourceDirty || !config.enabled}
-                onClick={() => void act("reconnect_lyrics")}>重新连接</button>
+                onClick={() => void act("reconnect_lyrics")}>{t("重新连接")}</button>
             </SettingRow>
-            {error && <p role="alert">{error}</p>}
+            {error && <p role="alert">{localizeError(error)}</p>}
           </SettingsCard>
         </>
         <>
           <SettingsCard className="settings-lyrics-appearance">
-            <div className="settings-card-head"><h2 className="settings-card-title">歌词外观</h2></div>
-            <SettingRow title="显示模式">
-              <SegmentedControl ariaLabel="歌词显示模式" value={config.displayMode} disabled={busy}
-                options={[{ value: "doubleLine", label: "双行" }, { value: "singleLine", label: "单行" }]}
+            <div className="settings-card-head"><h2 className="settings-card-title">{t("歌词外观")}</h2></div>
+            <SettingRow title={t("显示模式")}>
+              <SegmentedControl ariaLabel={t("歌词显示模式")} value={config.displayMode} disabled={busy}
+                options={[{ value: "doubleLine", label: t("双行") }, { value: "singleLine", label: t("单行") }]}
                 onChange={(displayMode) => onPatch({ displayMode })} />
             </SettingRow>
             {(["primaryColor", "secondaryColor"] as const).map((key) => {
-              const label = key === "primaryColor" ? "主歌词颜色" : "副歌词颜色";
-              return <SettingRow key={key} title={label}>
-                <input type="color" aria-label={label} value={config[key]} disabled={busy}
+              const label = key === "primaryColor" ? t("主歌词颜色") : t("副歌词颜色");
+              return <SettingRow key={key} title={localize(label)}>
+                <input type="color" aria-label={localize(label)} value={config[key]} disabled={busy}
                   onChange={(event) => onPatch({ [key]: event.currentTarget.value })} />
               </SettingRow>;
             })}
             {appearanceRanges.map(({ key, label, min, max, step, format }) =>
-              <SettingRow key={key} title={label}>
+              <SettingRow key={key} title={localize(label)}>
                 <RangeControl min={min} max={max} step={step} value={config[key]} disabled={busy}
-                  ariaLabel={label} formatValue={format} onChange={(value) => onPatch({ [key]: value })} />
+                  ariaLabel={localize(label)} formatValue={format} onChange={(value) => onPatch({ [key]: value })} />
               </SettingRow>
             )}
           </SettingsCard>

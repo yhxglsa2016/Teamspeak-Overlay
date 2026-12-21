@@ -1,6 +1,49 @@
 //! 面向用户的公共错误转换、分类与脱敏。
 
-use std::fmt::Display;
+use crate::config::Language;
+use std::{
+    collections::HashMap,
+    fmt::Display,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        LazyLock,
+    },
+};
+
+// Native command errors share the settings dictionary. Keep logging and
+// classification in the original language, before rendering the response.
+static ENGLISH: AtomicBool = AtomicBool::new(false);
+static MESSAGES: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../src/i18n/errors.json")).unwrap_or_default()
+});
+
+pub(crate) fn set_language(language: Language) {
+    ENGLISH.store(language == Language::English, Ordering::Relaxed);
+}
+
+fn render_message(language: Language, message: String) -> String {
+    if language == Language::English {
+        if let Some(translation) = MESSAGES.get(&message) {
+            return translation.clone();
+        }
+        if let Some(field) = message
+            .strip_prefix("配置字段 ")
+            .and_then(|s| s.strip_suffix(" 超出允许范围或违反约束"))
+        {
+            return format!("Invalid setting: {field}");
+        }
+    }
+    message
+}
+
+pub(crate) fn command_error(message: String) -> String {
+    let language = if ENGLISH.load(Ordering::Relaxed) {
+        Language::English
+    } else {
+        Language::Chinese
+    };
+    render_message(language, message)
+}
 
 use crate::logging::redact_text;
 
@@ -80,11 +123,11 @@ pub fn diagnose(error: impl Display) -> (ErrorCategory, String) {
     (classify_user_message(&message), message)
 }
 
-/// 在命令边界统一记录脱敏后的失败诊断并返回可读中文错误。
+/// 在命令边界统一记录脱敏后的失败诊断并按界面语言返回错误。
 pub fn report_error(context: &'static str, error: impl Display) -> String {
     let (category, message) = diagnose(error);
     tracing::warn!(category = category.code(), error = %message, "{}", context);
-    message
+    command_error(message)
 }
 
 #[cfg(test)]
@@ -93,6 +136,21 @@ mod tests {
     use crate::{
         config::bridge::BridgeConfigError, config::ConfigError, window_auth::WindowAccessDenied,
     };
+
+    #[test]
+    fn command_translations_share_the_ui_dictionary() {
+        let message = WindowAccessDenied.to_string();
+        assert_eq!(
+            render_message(Language::English, message.clone()),
+            "This window cannot perform that action."
+        );
+        assert_eq!(render_message(Language::Chinese, message.clone()), message);
+        let invalid = ConfigError::InvalidField("dataSource.ts6Port").to_string();
+        assert_eq!(
+            render_message(Language::English, invalid),
+            "Invalid setting: dataSource.ts6Port"
+        );
+    }
 
     fn assert_readable_chinese(message: &str) {
         assert!(

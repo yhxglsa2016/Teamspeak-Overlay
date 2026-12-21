@@ -1,3 +1,4 @@
+import { t } from "../../i18n";
 import type { LyricsOverlayConfig } from "../../types/config";
 import { ToggleSwitch } from "./SettingsControls";
 import { lyricsLockDisabled, type LyricsControls } from "./lyricsSettings";
@@ -32,21 +33,21 @@ export function QuickControls({
   const independent = lyrics.enabled && lyrics.lockMode === "independent";
   const linked = lyrics.enabled && lyrics.lockMode === "linked";
   return (
-    <div className="settings-quick-card" role="group" aria-label="快捷控制">
-      <div className="settings-quick-title">快捷控制</div>
-      <QuickRow label="显示语音悬浮窗" checked={voice.userVisible}
+    <div className="settings-quick-card" role="group" aria-label={t("快捷控制")}>
+      <div className="settings-quick-title">{t("快捷控制")}</div>
+      <QuickRow label={t("显示语音悬浮窗")} checked={voice.userVisible}
         disabled={voiceDisabled} onChange={onVoiceVisible} />
       {lyrics.enabled && (
-        <QuickRow label="显示歌词悬浮窗" checked={controls.status?.userVisible ?? lyrics.visible}
+        <QuickRow label={t("显示歌词悬浮窗")} checked={controls.status?.userVisible ?? lyrics.visible}
           disabled={controls.busy} onChange={controls.onVisible} />
       )}
-      <QuickRow label={independent ? "解锁语音拖动" : "解锁拖动位置"}
-        title={linked ? "同时控制语音和歌词悬浮窗的位置锁定" : undefined}
+      <QuickRow label={independent ? t("解锁语音拖动") : t("解锁拖动位置")}
+        title={linked ? t("同时控制语音和歌词悬浮窗的位置锁定") : undefined}
         checked={!voice.locked} disabled={voiceDisabled || (linked && controls.busy)}
         onChange={(unlocked) => onVoiceLocked(!unlocked)} />
       {independent && (
-        <QuickRow label="解锁歌词拖动"
-          title="只切换位置锁定，不改变歌词显示状态"
+        <QuickRow label={t("解锁歌词拖动")}
+          title={t("只切换位置锁定，不改变歌词显示状态")}
           checked={controls.status?.location?.locked === false}
           disabled={lyricsLockDisabled(lyrics, controls)}
           onChange={(unlocked) => controls.onLocked(!unlocked)} />

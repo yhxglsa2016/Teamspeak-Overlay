@@ -343,8 +343,16 @@ fn build_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     if !OverlayRegistry::default().can_create_window(OverlayId::Lyrics) {
         return Err("歌词悬浮窗未注册".into());
     }
+    let language = store(app)?
+        .as_ref()
+        .as_ref()
+        .map_err(ToString::to_string)?
+        .get()
+        .map_err(|error| error.to_string())?
+        .system
+        .language;
     WebviewWindowBuilder::new(app, OVERLAY_LYRICS, WebviewUrl::default())
-        .title("歌词悬浮窗")
+        .title(crate::system::window_title(OVERLAY_LYRICS, language))
         .visible(false)
         .focused(false)
         .focusable(false)

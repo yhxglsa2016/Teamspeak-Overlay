@@ -1,3 +1,4 @@
+import { t } from "../../i18n";
 import { invoke } from "@tauri-apps/api/core";
 
 export async function saveTs3BridgePort(
@@ -9,7 +10,7 @@ export async function saveTs3BridgePort(
   } catch (cause) {
     return {
       port: effectivePort,
-      error: typeof cause === "string" ? cause : "修改 TS3 Bridge 端口失败",
+      error: typeof cause === "string" ? cause : t("修改 TS3 Bridge 端口失败"),
     };
   }
 }
@@ -19,6 +20,6 @@ export async function openTs3PluginDirectory(): Promise<string | null> {
     await invoke("open_ts3_plugin_directory");
     return null;
   } catch (cause) {
-    return typeof cause === "string" ? cause : "打开插件目录失败";
+    return typeof cause === "string" ? cause : t("打开插件目录失败");
   }
 }

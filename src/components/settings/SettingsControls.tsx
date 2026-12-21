@@ -1,3 +1,4 @@
+import { t, localize } from "../../i18n";
 import { CircleHelp } from "lucide-react";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { StatusPillModel } from "./settingsModel";
@@ -32,7 +33,7 @@ export function SettingsTabs({ label, labels, children, onChange }: {
     <>
       <div className="settings-tabs" role="tablist" aria-label={label}>
         {labels.map((name, index) => (
-          <button key={name} type="button" role="tab" id={`${id}-tab-${index}`}
+          <button key={index} type="button" role="tab" id={`${id}-tab-${index}`}
             aria-selected={selected === index} aria-controls={`${id}-panel-${index}`}
             tabIndex={selected === index ? 0 : -1}
             onClick={() => select(index)}
@@ -51,8 +52,8 @@ export function SettingsTabs({ label, labels, children, onChange }: {
           </button>
         ))}
       </div>
-      {labels.map((name, index) => (
-        <div key={name} role="tabpanel" id={`${id}-panel-${index}`}
+      {labels.map((_, index) => (
+        <div key={index} role="tabpanel" id={`${id}-panel-${index}`}
           aria-labelledby={`${id}-tab-${index}`} hidden={selected !== index}>
           {typeof children[index] === "function" ? children[index](select) : children[index]}
         </div>
@@ -108,7 +109,7 @@ export function SettingHelp({ title, children }: { title: string; children: Reac
     <span className="settings-help" onMouseLeave={() => {
       if (!pinned.current) tip.current?.hidePopover();
     }}>
-      <button type="button" aria-label={`${title}说明`} aria-describedby={id}
+      <button type="button" aria-label={t("{0}说明", { 0: title })} aria-describedby={id}
         popoverTarget={id}
         onMouseEnter={(event) => show(event.currentTarget)}
         onFocus={(event) => {
@@ -211,7 +212,7 @@ export function SegmentedControl<T extends string>({
           disabled={disabled}
           onClick={() => onChange(option.value)}
         >
-          {option.label}
+          {localize(option.label)}
         </button>
       ))}
     </div>

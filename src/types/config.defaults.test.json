@@ -50,6 +50,8 @@
   },
   "system": {
     "autoStart": false,
+    "language": "zh-CN",
+    "autoCheckUpdates": true,
     "minimizeToTrayOnClose": true,
     "closeBehaviorRemembered": false,
     "hotkeyEnabled": false,
