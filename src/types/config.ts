@@ -76,6 +76,8 @@ export interface SystemConfig {
   hotkeyEnabled: boolean;
   toggleLockHotkey: string | null;
   toggleVisibilityHotkey: string | null;
+  toggleLyricsLockHotkey?: string | null;
+  toggleLyricsVisibilityHotkey?: string | null;
 }
 
 /** 字段级配置补丁：与 Rust `AppConfigPatch` 严格对应，不包含运行态位置/显隐/锁定与密钥。 */

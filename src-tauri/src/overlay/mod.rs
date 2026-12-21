@@ -368,9 +368,10 @@ impl OverlayManager {
         let mut ops = NativeLockOps;
         let result = apply_lock_transition(&self.state, locked, &mut ops);
         if let Ok(snapshot) = self.snapshot() {
-            lyrics::voice_lock_changed(&self.app, snapshot.voice.locked);
+            let linked = lyrics::voice_lock_changed(&self.app, snapshot.voice.locked);
             self.emit_state(&snapshot);
             if result.is_ok() {
+                linked?;
                 return Ok(snapshot);
             }
         }

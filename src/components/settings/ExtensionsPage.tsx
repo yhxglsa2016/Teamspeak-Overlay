@@ -114,7 +114,7 @@ export function ExtensionsPage({ config, onPatch, beforeAction, controls }: Exte
                 onChange={(enabled) => onPatch({ enabled })} />
             </SettingRow>
             <SettingRow title="显示歌词悬浮窗">
-              <ToggleSwitch label="显示歌词悬浮窗" checked={config.visible} disabled={busy || !config.enabled}
+              <ToggleSwitch label="显示歌词悬浮窗" checked={status?.userVisible ?? config.visible} disabled={busy || !config.enabled}
                 onChange={controls.onVisible} />
             </SettingRow>
             <SettingRow title="锁定方式">
@@ -124,7 +124,7 @@ export function ExtensionsPage({ config, onPatch, beforeAction, controls }: Exte
             </SettingRow>
             <SettingRow title="解锁拖动位置"
               status={linked ? "与语音悬浮窗同步" : "仅控制歌词悬浮窗"}
-              description="解锁后可拖动示例歌词，松手后自动保存位置。">
+              description="显示歌词并解锁后可拖动示例歌词，松手后自动保存位置。">
               <ToggleSwitch label="解锁拖动位置" checked={location?.locked === false}
                 disabled={acting || lyricsLockDisabled(config, controls)}
                 onChange={(unlocked) => controls.onLocked(!unlocked)} />

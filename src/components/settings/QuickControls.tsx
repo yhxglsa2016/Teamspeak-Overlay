@@ -37,7 +37,7 @@ export function QuickControls({
       <QuickRow label="显示语音悬浮窗" checked={voice.userVisible}
         disabled={voiceDisabled} onChange={onVoiceVisible} />
       {lyrics.enabled && (
-        <QuickRow label="显示歌词悬浮窗" checked={lyrics.visible}
+        <QuickRow label="显示歌词悬浮窗" checked={controls.status?.userVisible ?? lyrics.visible}
           disabled={controls.busy} onChange={controls.onVisible} />
       )}
       <QuickRow label={independent ? "解锁语音拖动" : "解锁拖动位置"}
@@ -46,7 +46,7 @@ export function QuickControls({
         onChange={(unlocked) => onVoiceLocked(!unlocked)} />
       {independent && (
         <QuickRow label="解锁歌词拖动"
-          title={!lyrics.visible && controls.status?.location?.locked ? "请先显示歌词悬浮窗" : undefined}
+          title="只切换位置锁定，不改变歌词显示状态"
           checked={controls.status?.location?.locked === false}
           disabled={lyricsLockDisabled(lyrics, controls)}
           onChange={(unlocked) => controls.onLocked(!unlocked)} />

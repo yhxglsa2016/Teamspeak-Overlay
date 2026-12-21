@@ -105,3 +105,41 @@ unsafe extern "system" fn window_proc(
     // SAFETY: Forward the original message to the next handler for this HWND.
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires two free Windows global shortcuts on an interactive desktop"]
+fn windows_releases_and_restores_lyrics_shortcuts() {
+    use super::hotkeys::{Bindings, Hotkeys};
+    use crate::config::{AppConfig, ControlMode};
+
+    // NULL HWND 将快捷键临时绑定到专用测试线程，不触碰正在运行的应用。
+    std::thread::spawn(|| {
+        let mut config = AppConfig::default().system;
+        config.hotkey_enabled = true;
+        config.toggle_lyrics_lock_hotkey = Some("Ctrl+Alt+Shift+F21".into());
+        config.toggle_lyrics_visibility_hotkey = Some("Ctrl+Alt+Shift+F22".into());
+        let bindings = |mode| Bindings::parse(&config, mode).unwrap();
+        let mut h = Hotkeys::new(WindowsHotkeys { hwnd: 0 });
+        let mut probe = WindowsHotkeys { hwnd: 0 };
+        let lock = "Ctrl+Alt+Shift+F21".parse().unwrap();
+        let visibility = "Ctrl+Alt+Shift+F22".parse().unwrap();
+        h.reconcile(bindings(ControlMode::Independent)).unwrap();
+        assert!(probe.register(101, lock).is_err());
+        h.reconcile(bindings(ControlMode::Linked)).unwrap();
+        probe.register(101, lock).unwrap();
+        assert!(probe.register(102, visibility).is_err());
+        assert!(h.reconcile(bindings(ControlMode::Independent)).is_err());
+        probe.unregister(101).unwrap();
+        h.reconcile(bindings(ControlMode::Independent)).unwrap();
+        assert!(probe.register(101, lock).is_err());
+        h.reconcile(bindings(ControlMode::VoiceOnly)).unwrap();
+        probe.register(101, lock).unwrap();
+        probe.register(102, visibility).unwrap();
+        probe.unregister(101).unwrap();
+        probe.unregister(102).unwrap();
+        h.shutdown().unwrap();
+    })
+    .join()
+    .unwrap();
+}

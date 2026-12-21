@@ -8,7 +8,7 @@ use tauri::{
 
 use crate::{
     config::{
-        ConfigError, ConfigStore, LyricsDisplayMode, LyricsLockMode, LyricsOverlayConfig,
+        ConfigError, ConfigStore, ControlMode, LyricsDisplayMode, LyricsOverlayConfig,
         VoiceOverlayPosition,
     },
     platform::windows::{enumerate_monitors, overlay_hwnd as native, WindowCallbacks},
@@ -36,7 +36,7 @@ struct Runtime {
     updates: Option<Channel<LyricsEvent>>,
     native_ready: bool,
     creating: bool,
-    lock_mode: LyricsLockMode,
+    mode: ControlMode,
     location: Option<LyricsLocation>,
     status: Option<crate::commands::lyrics::LyricsStatus>,
     projection: Option<Projection>,
@@ -51,7 +51,7 @@ impl Default for Runtime {
             updates: None,
             native_ready: false,
             creating: false,
-            lock_mode: LyricsLockMode::Linked,
+            mode: ControlMode::VoiceOnly,
             location: None,
             status: None,
             projection: None,
@@ -60,10 +60,9 @@ impl Default for Runtime {
 }
 
 impl Runtime {
-    fn follow_voice(&mut self, locked: bool, mode: LyricsLockMode) -> bool {
-        let changed = self.voice_locked != locked;
+    fn follow_voice(&mut self, locked: bool, mode: ControlMode) -> bool {
         self.voice_locked = locked;
-        if changed && mode == LyricsLockMode::Linked {
+        if mode == ControlMode::Linked {
             locked
         } else {
             self.locked
@@ -215,7 +214,11 @@ pub(crate) fn settings_status(
     snapshot: &Snapshot,
 ) -> crate::commands::lyrics::LyricsStatus {
     let location = app.state::<LyricsOverlay>().state().location;
-    crate::commands::lyrics::LyricsStatus::from_snapshot(snapshot, location)
+    crate::commands::lyrics::LyricsStatus::from_snapshot(
+        snapshot,
+        config(app).is_ok_and(|c| c.visible),
+        location,
+    )
 }
 
 fn notify_settings(app: &AppHandle) {
@@ -368,7 +371,7 @@ fn initialize_window(app: &AppHandle, window: &WebviewWindow) -> Result<(), Stri
             1.0,
             WindowCallbacks {
                 on_position_committed: Box::new(move |rect| log_result(commit_drag(&commit, rect))),
-                on_quick_lock: Box::new(move || log_result(set_locked(&lock, true))),
+                on_quick_lock: Box::new(move || log_result(set_settings_locked(&lock, true))),
                 on_display_change: Box::new(move || log_result(reflow(&display))),
             },
         )?;
@@ -458,7 +461,7 @@ pub(crate) fn mark_ready(app: &AppHandle, updates: Channel<LyricsEvent>) -> Resu
     Ok(())
 }
 
-pub(crate) fn set_locked(app: &AppHandle, locked: bool) -> Result<(), String> {
+fn set_locked(app: &AppHandle, locked: bool) -> Result<(), String> {
     let manager = app.state::<LyricsOverlay>();
     let change = {
         let state = manager.state();
@@ -491,27 +494,64 @@ pub(crate) fn set_locked(app: &AppHandle, locked: bool) -> Result<(), String> {
     if change {
         refresh_location(app);
     }
+    sync_tray(app);
     publish(app)
 }
 
 pub(crate) fn set_settings_locked(app: &AppHandle, locked: bool) -> Result<(), String> {
-    if config(app)?.lock_mode == LyricsLockMode::Linked {
-        let voice = app.state::<super::OverlayManager>();
-        if voice.snapshot()?.voice.locked != locked {
-            voice.set_locked(locked)?;
+    match ControlMode::from(&config(app)?) {
+        ControlMode::VoiceOnly => Ok(()),
+        ControlMode::Linked => {
+            // 原生歌词快捷锁定回调可能嵌套在歌词 HWND 的消息处理中。
+            native::for_voice(|| app.state::<super::OverlayManager>().set_locked(locked))
+                .map(|_| ())
         }
+        ControlMode::Independent => set_locked(app, locked),
     }
-    // 歌词快捷锁定可与语音暂时不同，即使语音无需切换也要应用歌词目标状态。
-    set_locked(app, locked)
 }
 
-pub(crate) fn voice_lock_changed(app: &AppHandle, locked: bool) {
-    let Ok(config) = config(app) else { return };
+pub(crate) fn voice_lock_changed(app: &AppHandle, locked: bool) -> Result<(), String> {
+    let Ok(config) = config(app) else {
+        return Ok(());
+    };
+    let mode = ControlMode::from(&config);
     let next = app
         .state::<LyricsOverlay>()
         .state()
-        .follow_voice(locked, config.lock_mode);
-    log_result(set_locked(app, next));
+        .follow_voice(locked, mode);
+    if mode == ControlMode::Linked {
+        set_locked(app, next)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn toggle_independent_lock(app: &AppHandle) -> Result<(), String> {
+    let config = config(app)?;
+    if ControlMode::from(&config) != ControlMode::Independent {
+        return Ok(());
+    }
+    let locked = app.state::<LyricsOverlay>().state().locked;
+    set_locked(app, !locked)
+}
+
+pub(crate) fn toggle_visibility(app: &AppHandle) -> Result<(), String> {
+    let config = config(app)?;
+    if config.enabled {
+        set_visible(app, !config.visible)?;
+    }
+    Ok(())
+}
+
+fn sync_tray(app: &AppHandle) {
+    if let Some(tray) = app.try_state::<crate::tray::TrayController>() {
+        if let Ok(config) = config(app) {
+            let locked = app.state::<LyricsOverlay>().state().locked;
+            if let Err(error) = tray.sync_lyrics(ControlMode::from(&config), config.visible, locked)
+            {
+                tracing::warn!(%error,"更新歌词托盘菜单失败");
+            }
+        }
+    }
 }
 
 fn flush_drag() -> bool {
@@ -547,6 +587,8 @@ pub(crate) fn set_visible(app: &AppHandle, visible: bool) -> Result<(), String> 
     before_hiding(!visible, flush_drag, |_| {
         save(app, |config| config.visible = visible)
     })?;
+    notify_settings(app);
+    sync_tray(app);
     publish(app)
 }
 
@@ -568,14 +610,15 @@ fn sync_config(app: &AppHandle) -> Result<(), String> {
     let manager = app.state::<LyricsOverlay>();
     let (ready, follow, create) = {
         let mut state = manager.state();
-        let follow = (state.lock_mode != config.lock_mode
-            && config.lock_mode == LyricsLockMode::Linked)
-            .then_some(state.voice_locked);
-        state.lock_mode = config.lock_mode;
+        let mode = ControlMode::from(&config);
+        let follow =
+            (state.mode != mode && mode == ControlMode::Linked).then_some(state.voice_locked);
+        state.mode = mode;
         let create = config.enabled && !state.native_ready && !state.creating;
         state.creating |= create;
         (state.native_ready, follow, create)
     };
+    sync_tray(app);
     if let Some(locked) = follow {
         set_locked(app, locked)?;
     }
@@ -599,7 +642,10 @@ fn sync_config(app: &AppHandle) -> Result<(), String> {
 
 pub(crate) fn schedule_config(app: &AppHandle) {
     let handle = app.clone();
-    let _ = app.run_on_main_thread(move || log_result(sync_config(&handle)));
+    let _ = app.run_on_main_thread(move || {
+        crate::system::SystemIntegration::sync_mode(&handle);
+        log_result(sync_config(&handle));
+    });
 }
 
 pub(crate) fn observe(app: &AppHandle) {
@@ -656,11 +702,11 @@ mod tests {
             display_changes: 1,
         };
         let status =
-            crate::commands::lyrics::LyricsStatus::from_snapshot(&snapshot, Some(location));
+            crate::commands::lyrics::LyricsStatus::from_snapshot(&snapshot, true, Some(location));
         assert_eq!(
             serde_json::to_value(status).unwrap(),
             serde_json::json!({
-                "status": "playing", "hasCredential": true,
+                "status": "playing", "hasCredential": true,"userVisible":true,
                 "location": {
                     "ready": true, "locked": false, "physicalX": -1500, "physicalY": 800,
                     "width": 720, "height": 100, "dpi": 144, "dragMoves": 12, "displayChanges": 1
@@ -728,16 +774,16 @@ mod tests {
     fn linked_lock_follows_voice_transitions_and_independent_lock_retains_own_state() {
         let mut runtime = Runtime::default();
         assert!(runtime.locked);
-        runtime.locked = runtime.follow_voice(false, LyricsLockMode::Linked);
+        runtime.locked = runtime.follow_voice(false, ControlMode::Linked);
         assert!(!runtime.locked);
-        // Quick lock changes lyrics only and remains in effect until the next voice transition.
+        // 联动模式即使语音状态未变也要纠正偏差。
         runtime.locked = true;
         assert!(!runtime.voice_locked);
-        assert!(runtime.follow_voice(false, LyricsLockMode::Linked));
-        assert!(runtime.follow_voice(true, LyricsLockMode::Linked));
-        assert!(!runtime.follow_voice(false, LyricsLockMode::Linked));
+        assert!(!runtime.follow_voice(false, ControlMode::Linked));
+        assert!(runtime.follow_voice(true, ControlMode::Linked));
+        assert!(!runtime.follow_voice(false, ControlMode::Linked));
         runtime.locked = false;
-        assert!(!runtime.follow_voice(true, LyricsLockMode::Independent));
+        assert!(!runtime.follow_voice(true, ControlMode::Independent));
         assert!(Runtime::default().locked);
     }
 

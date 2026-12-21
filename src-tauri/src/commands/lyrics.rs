@@ -17,6 +17,7 @@ use crate::{
 pub(crate) struct LyricsStatus {
     status: Phase,
     has_credential: bool,
+    user_visible: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     location: Option<overlay::LyricsLocation>,
 }
@@ -24,9 +25,11 @@ pub(crate) struct LyricsStatus {
 impl LyricsStatus {
     pub(crate) fn from_snapshot(
         snapshot: &Snapshot,
+        user_visible: bool,
         location: Option<overlay::LyricsLocation>,
     ) -> Self {
         Self {
+            user_visible,
             location,
             status: snapshot.status,
             has_credential: snapshot.has_credential,
@@ -63,7 +66,7 @@ pub(crate) fn save_lyrics_overlay_position(
 #[tauri::command]
 pub(crate) fn lock_lyrics_overlay(window: WebviewWindow) -> Result<(), String> {
     WindowRole::OverlayLyrics.require(window.label())?;
-    overlay::set_locked(window.app_handle(), true)
+    overlay::set_settings_locked(window.app_handle(), true)
 }
 
 #[tauri::command]
@@ -182,13 +185,14 @@ mod tests {
         assert!(serde_json::from_value::<CredentialRequest>(extra).is_err());
         let status = LyricsStatus {
             status: Phase::AuthenticationRequired,
+            user_visible: false,
             location: None,
             has_credential: true,
         };
         assert_eq!(
             serde_json::to_value(status).unwrap(),
             json!({
-                "status": "authenticationRequired", "hasCredential": true
+                "status": "authenticationRequired", "hasCredential": true, "userVisible": false
             })
         );
     }

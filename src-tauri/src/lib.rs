@@ -403,9 +403,6 @@ pub fn run() -> Result<(), StartupError> {
             app.state::<overlay::OverlayManager>()
                 .initialize_voice_window(window.hwnd()?.0)?;
 
-            if initial_config.overlays.lyrics.enabled {
-                overlay::lyrics::schedule_config(app.handle());
-            }
             overlay::lyrics::observe(app.handle());
 
             let sources = app
@@ -459,8 +456,11 @@ pub fn run() -> Result<(), StartupError> {
             let main = app.get_webview_window(MAIN).ok_or("缺少主窗口配置")?;
             app.manage(system::SystemIntegration::start(
                 &main,
-                config_ready.then_some(&initial_config.system),
+                config_ready.then_some(&initial_config),
             ));
+            if initial_config.overlays.lyrics.enabled {
+                overlay::lyrics::schedule_config(app.handle());
+            }
             let start_in_tray = initial_config.system.auto_start
                 && std::env::args_os()
                     .skip(1)

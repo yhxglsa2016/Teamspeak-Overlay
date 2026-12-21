@@ -668,7 +668,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
           controls={lyricsControls}
         />}
 
-        <SystemPage windowHandle={windowHandle} active={page === "system"}
+        <SystemPage lyrics={config.overlays.lyrics} windowHandle={windowHandle} active={page === "system"}
           developerEnabled={developerEnabled} mockBusy={mockBusy}
           onDeveloperChange={(enabled) => void changeDeveloperMode(enabled)}
           onAlert={reportAlert} modalOpen={modal !== null} />

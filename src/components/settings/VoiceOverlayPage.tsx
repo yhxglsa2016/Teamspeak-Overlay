@@ -116,6 +116,8 @@ export function VoiceOverlayPage({
             </SettingRow>
             <SettingRow
               title="解锁拖动位置"
+              status={config.overlays.lyrics.enabled && config.overlays.lyrics.lockMode === "linked"
+                ? "与歌词悬浮窗同步" : undefined}
               description="开启后可拖动悬浮窗。锁定后，鼠标点击会直接作用于下方的窗口。"
             >
               <ToggleSwitch

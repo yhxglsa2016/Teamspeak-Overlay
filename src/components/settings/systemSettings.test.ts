@@ -2,7 +2,7 @@ import { expect, test, vi } from "vitest";
 
 import { createDefaultConfig } from "../../types/config";
 import {
-  createRecordingRequests, describeSystemError, interpretRecordingKey, INVALID_SHORTCUT, normalizeShortcut,
+  createRecordingRequests, hotkeyActions, describeSystemError, interpretRecordingKey, INVALID_SHORTCUT, normalizeShortcut,
   reconcileRecordingSession, saveSystemChange, type SystemStatus,
 } from "./systemSettings";
 
@@ -165,4 +165,29 @@ test("uses the confirmed server settings for saves and clearing, and preserves t
     .rejects.toBe(conflict);
   expect(describeSystemError(conflict)).toBe(conflict);
   expect(current.config.toggleVisibilityHotkey).toBe("Alt+V");
+});
+
+test("快捷键按歌词模式展示，锁定联动但显隐独立", () => {
+  const actions = (enabled: boolean, lockMode: "linked" | "independent") =>
+    hotkeyActions({ enabled, lockMode }).map(({ setting }) => setting);
+  expect(actions(false, "independent")).toEqual(["toggleLockHotkey", "toggleVisibilityHotkey"]);
+  expect(actions(true, "linked")).toEqual([
+    "toggleLockHotkey", "toggleVisibilityHotkey", "toggleLyricsVisibilityHotkey",
+  ]);
+  expect(hotkeyActions({ enabled: true, lockMode: "linked" })[0].label).toContain("全部");
+  expect(actions(true, "independent")).toEqual([
+    "toggleLockHotkey", "toggleLyricsLockHotkey", "toggleVisibilityHotkey", "toggleLyricsVisibilityHotkey",
+  ]);
+});
+
+test("歌词组合与语音组合统一检查，支持清空", async () => {
+  const current = status();
+  const submit = vi.fn().mockResolvedValue(current);
+  current.config.toggleLyricsLockHotkey = "Alt+Shift+L";
+  for (const setting of ["toggleLockHotkey", "toggleVisibilityHotkey", "toggleLyricsVisibilityHotkey"] as const) {
+    await expect(saveSystemChange(current, { setting, value: "shift+alt+l" }, submit)).rejects.toThrow("同一个快捷键");
+  }
+  expect(submit).not.toHaveBeenCalled();
+  await saveSystemChange(current, { setting: "toggleLyricsLockHotkey", value: null }, submit);
+  expect(submit).toHaveBeenCalledWith({ setting: "toggleLyricsLockHotkey", value: null });
 });

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 use crate::{
-    config::{ConfigError, ConfigStore, SystemConfig},
+    config::{AppConfig, ConfigError, ConfigStore, ControlMode, SystemConfig},
     tray,
     window_auth::{WindowAccessDenied, WindowRole, MAIN},
 };
@@ -27,6 +27,7 @@ const CLOSE_PROMPT_EVENT: &str = "system://close-prompt";
 pub(crate) struct SystemIntegration(Mutex<Runtime>);
 
 struct Runtime {
+    mode: ControlMode,
     hotkeys: Result<Hotkeys<WindowsHotkeys>, String>,
     recording: Recording,
     autostart_error: Option<String>,
@@ -55,6 +56,8 @@ pub(crate) enum SystemChange {
     HotkeyEnabled(bool),
     ToggleLockHotkey(Option<String>),
     ToggleVisibilityHotkey(Option<String>),
+    ToggleLyricsLockHotkey(Option<String>),
+    ToggleLyricsVisibilityHotkey(Option<String>),
 }
 
 #[derive(Clone, Serialize)]
@@ -106,20 +109,19 @@ fn format_binding(value: Option<String>) -> Result<Option<String>, String> {
 }
 
 impl SystemIntegration {
-    pub(crate) fn start(window: &WebviewWindow, config: Option<&SystemConfig>) -> Self {
+    pub(crate) fn start(window: &WebviewWindow, config: Option<&AppConfig>) -> Self {
         let mut runtime = Runtime {
+            mode: ControlMode::VoiceOnly,
             hotkeys: WindowsHotkeys::attach(window).map(Hotkeys::new),
             recording: Recording::default(),
             autostart_error: None,
             hotkey_error: None,
         };
         if let Some(config) = config {
-            runtime.autostart_error = autostart::desired(config.auto_start)
+            runtime.autostart_error = autostart::desired(config.system.auto_start)
                 .and_then(|desired| autostart::apply(&mut WindowsAutostart, desired, || Ok(())))
                 .err();
-            runtime.hotkey_error = Bindings::parse(config)
-                .and_then(|wanted| runtime.apply_hotkeys(wanted, || Ok(()), || Ok(())))
-                .err();
+            runtime.reconcile(config);
         }
         for error in [&runtime.autostart_error, &runtime.hotkey_error]
             .into_iter()
@@ -132,6 +134,29 @@ impl SystemIntegration {
 
     fn lock(&self) -> Result<MutexGuard<'_, Runtime>, String> {
         self.0.lock().map_err(|_| "系统设置暂不可用".to_owned())
+    }
+
+    // RegisterHotKey 与注销均在窗口所属线程执行。
+    pub(crate) fn sync_mode(app: &AppHandle) {
+        let Some(system) = app.try_state::<Self>() else {
+            return;
+        };
+        let Ok(mut runtime) = system.lock() else {
+            return;
+        };
+        let store = app.state::<ConfigState>();
+        let Some(config) = store.as_ref().ok().and_then(|store| store.get().ok()) else {
+            return;
+        };
+        if runtime.mode == ControlMode::from(&config.overlays.lyrics) {
+            return;
+        }
+        runtime.reconcile(&config);
+        let status = runtime.status(config.system);
+        drop(runtime);
+        if let Err(error) = app.emit_to(MAIN, STATUS_EVENT, status) {
+            tracing::warn!(%error,"推送快捷键状态失败");
+        }
     }
 
     pub(crate) fn shutdown(&self) {
@@ -156,6 +181,17 @@ impl SystemIntegration {
 }
 
 impl Runtime {
+    fn reconcile(&mut self, config: &AppConfig) {
+        self.mode = ControlMode::from(&config.overlays.lyrics);
+        self.hotkey_error = Bindings::parse(&config.system, self.mode)
+            .and_then(|wanted| match &mut self.hotkeys {
+                Ok(keys) => keys.reconcile(wanted),
+                Err(error) if wanted != Bindings::default() => Err(error.clone()),
+                Err(_) => Ok(()),
+            })
+            .err();
+    }
+
     fn apply_hotkeys(
         &mut self,
         wanted: Bindings,
@@ -190,7 +226,9 @@ impl Runtime {
         store: &ConfigStore,
         change: SystemChange,
     ) -> Result<SystemStatus, String> {
-        let mut config = store.get().map_err(|error| error.to_string())?.system;
+        let current = store.get().map_err(|error| error.to_string())?;
+        let mode = ControlMode::from(&current.overlays.lyrics);
+        let mut config = current.system;
         let previous = config.clone();
         let save = |config: &SystemConfig| {
             store
@@ -217,6 +255,12 @@ impl Runtime {
             SystemChange::ToggleLockHotkey(value) => {
                 config.toggle_lock_hotkey = format_binding(value)?;
             }
+            SystemChange::ToggleLyricsLockHotkey(value) => {
+                config.toggle_lyrics_lock_hotkey = format_binding(value)?;
+            }
+            SystemChange::ToggleLyricsVisibilityHotkey(value) => {
+                config.toggle_lyrics_visibility_hotkey = format_binding(value)?;
+            }
             SystemChange::ToggleVisibilityHotkey(value) => {
                 config.toggle_visibility_hotkey = format_binding(value)?;
             }
@@ -224,9 +268,10 @@ impl Runtime {
         let wanted = if disabling_hotkeys {
             Bindings::default()
         } else {
-            Bindings::parse(&config)?
+            Bindings::parse(&config, mode)?
         };
         self.apply_hotkeys(wanted, || save(&config), || save(&previous))?;
+        self.mode = mode;
         self.hotkey_error = None;
         Ok(self.status(config))
     }
@@ -266,9 +311,11 @@ fn handle_hotkey(app: &AppHandle, id: i32) -> bool {
         let result = match action {
             Action::ToggleLock => tray::toggle_overlay_lock(app),
             Action::ToggleVisibility => tray::toggle_overlay_visibility(app),
+            Action::LyricsLock => crate::overlay::lyrics::toggle_independent_lock(app),
+            Action::LyricsVisibility => crate::overlay::lyrics::toggle_visibility(app),
         };
         if let Err(error) = result {
-            tracing::warn!(%error, "快捷键操作语音悬浮窗失败");
+            tracing::warn!(%error, "快捷键操作悬浮窗失败");
         }
     }
     true
@@ -438,6 +485,7 @@ mod tests {
     #[test]
     fn focus_loss_or_failed_delivery_consumes_the_session_and_restores_hotkey_dispatch() {
         let mut runtime = Runtime {
+            mode: ControlMode::VoiceOnly,
             hotkeys: Err("测试环境".into()),
             recording: Recording::default(),
             autostart_error: None,

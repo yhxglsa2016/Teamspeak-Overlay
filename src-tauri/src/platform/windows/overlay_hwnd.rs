@@ -203,6 +203,21 @@ fn with_slot<T>(lyrics: bool, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+pub(crate) fn for_voice<T>(f: impl FnOnce() -> T) -> T {
+    with_slot(false, f)
+}
+
+#[cfg(test)]
+#[test]
+fn nested_lyrics_lock_targets_voice_and_restores_the_lyrics_slot() {
+    for_lyrics(|| {
+        assert!(LYRICS_ACTIVE.get());
+        for_voice(|| assert!(!LYRICS_ACTIVE.get()));
+        assert!(LYRICS_ACTIVE.get());
+    });
+    assert!(!LYRICS_ACTIVE.get());
+}
+
 pub(crate) fn for_lyrics<T>(f: impl FnOnce() -> T) -> T {
     with_slot(true, f)
 }

@@ -7,6 +7,7 @@ export type LyricsStatus = {
     "connecting" | "selectBot" | "botUnavailable" | "idle" | "paused" |
     "playing" | "reconnecting" | "authenticationRequired";
   hasCredential: boolean;
+  userVisible?: boolean;
   location?: {
     ready: boolean;
     locked: boolean;
@@ -53,5 +54,5 @@ export interface LyricsControls {
 
 export function lyricsLockDisabled(config: LyricsOverlayConfig, controls: LyricsControls) {
   const location = controls.status?.location;
-  return controls.busy || !config.enabled || !location?.ready || (!config.visible && location.locked);
+  return controls.busy || !config.enabled || !location?.ready;
 }

@@ -1,4 +1,4 @@
-import type { SystemConfig } from "../../types/config";
+import type { LyricsOverlayConfig, SystemConfig } from "../../types/config";
 
 export interface SystemStatus {
   config: SystemConfig;
@@ -9,10 +9,28 @@ export interface SystemStatus {
 
 type EditableSystemSetting = Exclude<keyof SystemConfig, "closeBehaviorRemembered">;
 export type SystemChange = {
-  [Setting in EditableSystemSetting]: { setting: Setting; value: SystemConfig[Setting] };
+  [Setting in EditableSystemSetting]: { setting: Setting; value: Exclude<SystemConfig[Setting], undefined> };
 }[EditableSystemSetting];
 
-export type BindingSetting = "toggleLockHotkey" | "toggleVisibilityHotkey";
+const bindings = [
+  "toggleLockHotkey", "toggleVisibilityHotkey", "toggleLyricsLockHotkey", "toggleLyricsVisibilityHotkey",
+] as const;
+export type BindingSetting = typeof bindings[number];
+
+export function hotkeyActions(lyrics: Pick<LyricsOverlayConfig, "enabled" | "lockMode">) {
+  const linked = lyrics.enabled && lyrics.lockMode === "linked";
+  const actions: { setting: BindingSetting; label: string }[] = [
+    { setting: "toggleLockHotkey", label: linked ? "锁定或解锁全部悬浮窗" : "锁定或解锁语音悬浮窗" },
+  ];
+  if (lyrics.enabled && !linked) {
+    actions.push({ setting: "toggleLyricsLockHotkey", label: "锁定或解锁歌词悬浮窗" });
+  }
+  actions.push({ setting: "toggleVisibilityHotkey", label: "显示或隐藏语音悬浮窗" });
+  if (lyrics.enabled) {
+    actions.push({ setting: "toggleLyricsVisibilityHotkey", label: "显示或隐藏歌词悬浮窗" });
+  }
+  return actions;
+}
 
 export interface RecordingEvent {
   session: number;
@@ -128,14 +146,13 @@ export async function saveSystemChange(
   change: SystemChange,
   submit: (change: SystemChange) => Promise<SystemStatus>,
 ): Promise<SystemStatus> {
-  if ((change.setting === "toggleLockHotkey" || change.setting === "toggleVisibilityHotkey") &&
-      change.value !== null) {
-    const other = change.setting === "toggleLockHotkey"
-      ? current.config.toggleVisibilityHotkey
-      : current.config.toggleLockHotkey;
+  if (typeof change.value === "string") {
     const normalized = normalizeShortcut(change.value);
     if (!normalized) throw new Error(INVALID_SHORTCUT);
-    if (other && normalizeShortcut(other) === normalized) {
+    if (bindings.some((key) => {
+      const other = current.config[key];
+      return key !== change.setting && other && normalizeShortcut(other) === normalized;
+    })) {
       throw new Error("两个动作不能使用同一个快捷键");
     }
     change = { ...change, value: normalized };

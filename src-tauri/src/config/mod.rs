@@ -24,6 +24,24 @@ pub use model::{
 use model::{LegacyV1AppConfig, LEGACY_SCHEMA_VERSION, SCHEMA_VERSION};
 use persistence::{backup_corrupt, write_atomic};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ControlMode {
+    #[default]
+    VoiceOnly,
+    Linked,
+    Independent,
+}
+
+impl From<&LyricsOverlayConfig> for ControlMode {
+    fn from(lyrics: &LyricsOverlayConfig) -> Self {
+        match (lyrics.enabled, lyrics.lock_mode) {
+            (false, _) => Self::VoiceOnly,
+            (true, LyricsLockMode::Linked) => Self::Linked,
+            (true, LyricsLockMode::Independent) => Self::Independent,
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("无法定位 AppData 配置目录")]

@@ -1010,3 +1010,16 @@ fn failed_atomic_replacement_preserves_disk_and_memory() -> Result<(), Box<dyn s
     assert_eq!(ConfigStore::open_in(&directory.0)?.get()?, next);
     Ok(())
 }
+
+#[test]
+fn lyrics_shortcuts_are_optional_and_survive_round_trip() {
+    let mut config = super::AppConfig::default();
+    let old = serde_json::to_value(&config).unwrap();
+    assert!(old["system"].get("toggleLyricsLockHotkey").is_none());
+    assert_eq!(super::AppConfig::from_wire(old).unwrap(), config);
+    config.system.toggle_lyrics_lock_hotkey = Some("Alt+L".into());
+    config.system.toggle_lyrics_visibility_hotkey = Some("Alt+V".into());
+    let saved = serde_json::to_value(&config).unwrap();
+    assert_eq!(saved["system"]["toggleLyricsVisibilityHotkey"], "Alt+V");
+    assert_eq!(super::AppConfig::from_wire(saved).unwrap(), config);
+}

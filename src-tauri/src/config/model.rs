@@ -185,6 +185,10 @@ pub struct SystemConfig {
     pub toggle_lock_hotkey: Option<String>,
     #[serde(default)]
     pub toggle_visibility_hotkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toggle_lyrics_lock_hotkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toggle_lyrics_visibility_hotkey: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -407,6 +411,8 @@ impl Default for AppConfig {
                 hotkey_enabled: false,
                 toggle_lock_hotkey: None,
                 toggle_visibility_hotkey: None,
+                toggle_lyrics_lock_hotkey: None,
+                toggle_lyrics_visibility_hotkey: None,
             },
         }
     }

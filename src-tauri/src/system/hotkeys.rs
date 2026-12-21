@@ -7,7 +7,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_SPACE, VK_TAB, VK_UP,
 };
 
-use crate::config::SystemConfig;
+use crate::config::{ControlMode, SystemConfig};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct Hotkey {
@@ -120,13 +120,15 @@ impl fmt::Display for Hotkey {
 pub(super) enum Action {
     ToggleLock,
     ToggleVisibility,
+    LyricsLock,
+    LyricsVisibility,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Bindings([Option<Hotkey>; 2]);
+pub(super) struct Bindings([Option<Hotkey>; 4]);
 
 impl Bindings {
-    pub(super) fn parse(config: &SystemConfig) -> Result<Self, String> {
+    pub(super) fn parse(config: &SystemConfig, mode: ControlMode) -> Result<Self, String> {
         let parse = |name, value: Option<&str>| {
             value
                 .map(str::parse::<Hotkey>)
@@ -135,14 +137,27 @@ impl Bindings {
         };
         let lock = parse("切换锁定／编辑", config.toggle_lock_hotkey.as_deref())?;
         let visible = parse("切换显示／隐藏", config.toggle_visibility_hotkey.as_deref())?;
-        if lock.is_some() && lock == visible {
-            return Err("两个动作不能使用同一个快捷键".to_owned());
+        let lyrics_lock = parse("歌词位置锁定", config.toggle_lyrics_lock_hotkey.as_deref())?;
+        let lyrics_visible = parse(
+            "歌词显示",
+            config.toggle_lyrics_visibility_hotkey.as_deref(),
+        )?;
+        let mut keys = [lock, visible, lyrics_lock, lyrics_visible];
+        for (i, key) in keys.iter().enumerate() {
+            if key.is_some() && keys[..i].contains(key) {
+                return Err("两个动作不能使用同一个快捷键".to_owned());
+            }
         }
-        Ok(Self(if config.hotkey_enabled {
-            [lock, visible]
-        } else {
-            [None; 2]
-        }))
+        if !config.hotkey_enabled {
+            return Ok(Self::default());
+        }
+        if mode != ControlMode::Independent {
+            keys[2] = None;
+        }
+        if mode == ControlMode::VoiceOnly {
+            keys[3] = None;
+        }
+        Ok(Self(keys))
     }
 
     fn keys(self) -> impl Iterator<Item = Hotkey> {
@@ -179,20 +194,27 @@ impl<B: HotkeyBackend> Hotkeys<B> {
     }
 
     pub(super) fn show_active_bindings(&self, config: &mut SystemConfig) {
-        let [lock, visibility] = self.active.0;
-        config.hotkey_enabled = lock.is_some() || visibility.is_some();
+        let [lock, visibility, lyrics_lock, lyrics_visibility] = self.active.0;
+        config.hotkey_enabled = self.active.keys().next().is_some();
         config.toggle_lock_hotkey = lock.map(|key| key.to_string());
         config.toggle_visibility_hotkey = visibility.map(|key| key.to_string());
+        config.toggle_lyrics_lock_hotkey = lyrics_lock.map(|key| key.to_string());
+        config.toggle_lyrics_visibility_hotkey = lyrics_visibility.map(|key| key.to_string());
     }
 
     pub(super) fn action(&self, id: i32) -> Option<(Action, Hotkey)> {
-        [Action::ToggleLock, Action::ToggleVisibility]
-            .into_iter()
-            .zip(self.active.0)
-            .find_map(|(action, key)| {
-                key.filter(|key| self.registered.get(key) == Some(&id))
-                    .map(|key| (action, key))
-            })
+        [
+            Action::ToggleLock,
+            Action::ToggleVisibility,
+            Action::LyricsLock,
+            Action::LyricsVisibility,
+        ]
+        .into_iter()
+        .zip(self.active.0)
+        .find_map(|(action, key)| {
+            key.filter(|key| self.registered.get(key) == Some(&id))
+                .map(|key| (action, key))
+        })
     }
 
     fn register(&mut self, key: Hotkey) -> Result<(), String> {
@@ -225,6 +247,33 @@ impl<B: HotkeyBackend> Hotkeys<B> {
             }
         });
         result
+    }
+
+    // 启动和切换模式时配置已生效。逐项恢复，单个冲突不能停用其余动作。
+    pub(super) fn reconcile(&mut self, wanted: Bindings) -> Result<(), String> {
+        let mut errors = Vec::new();
+        self.active = Bindings(wanted.0.map(|key| {
+            key.filter(|&key| {
+                if let Err(error) = self.register(key) {
+                    errors.push(error);
+                    false
+                } else {
+                    true
+                }
+            })
+        }));
+        if let Err(error) = self.remove_unused(self.active) {
+            errors.push(error);
+        }
+        self.recovery_error = None;
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "部分全局快捷键未生效，请在「通用与系统」中重新设置。{}",
+                errors.join("；")
+            ))
+        }
     }
 
     pub(super) fn replace(
@@ -383,15 +432,44 @@ mod tests {
         config.toggle_lock_hotkey = Some("Ctrl+Alt+K".into());
         config.toggle_visibility_hotkey = Some("alt+ctrl+k".into());
         assert_eq!(
-            Bindings::parse(&config),
+            Bindings::parse(&config, ControlMode::VoiceOnly),
             Err("两个动作不能使用同一个快捷键".to_owned())
         );
     }
 
     #[test]
+    fn mode_changes_release_and_restore_each_lyrics_binding_without_losing_voice() {
+        let mut config = crate::config::AppConfig::default().system;
+        config.hotkey_enabled = true;
+        config.toggle_lock_hotkey = Some("Ctrl+A".into());
+        config.toggle_visibility_hotkey = Some("Ctrl+B".into());
+        config.toggle_lyrics_lock_hotkey = Some("Ctrl+C".into());
+        config.toggle_lyrics_visibility_hotkey = Some("Ctrl+D".into());
+        let bindings = |mode| Bindings::parse(&config, mode).unwrap();
+        let mut h = Hotkeys::new(FakeOs::default());
+        h.reconcile(bindings(ControlMode::Independent)).unwrap();
+        assert_eq!(h.action(3), Some((Action::LyricsLock, key("Ctrl+C"))));
+        assert_eq!(h.action(4), Some((Action::LyricsVisibility, key("Ctrl+D"))));
+        h.reconcile(bindings(ControlMode::Linked)).unwrap();
+        assert_eq!(h.action(3), None);
+        assert_eq!(h.backend.active.len(), 3);
+        h.reconcile(bindings(ControlMode::VoiceOnly)).unwrap();
+        assert_eq!(h.backend.active.len(), 2);
+        h.backend.occupied = Some(key("Ctrl+C"));
+        assert!(h.reconcile(bindings(ControlMode::Independent)).is_err());
+        assert_eq!(h.backend.active.len(), 3);
+        assert_eq!(h.action(1), Some((Action::ToggleLock, key("Ctrl+A"))));
+        h.backend.occupied = None;
+        h.reconcile(bindings(ControlMode::Independent)).unwrap();
+        assert_eq!(h.backend.active.len(), 4);
+        config.toggle_lyrics_visibility_hotkey = Some("ctrl+a".into());
+        assert!(Bindings::parse(&config, ControlMode::VoiceOnly).is_err());
+    }
+
+    #[test]
     fn os_conflict_removes_partial_new_registrations_without_touching_the_old_ones() {
-        let old = [Some(key("Ctrl+A")), Some(key("Alt+B"))];
-        let candidate = [Some(key("Ctrl+C")), Some(key("Alt+D"))];
+        let old = [Some(key("Ctrl+A")), Some(key("Alt+B")), None, None];
+        let candidate = [Some(key("Ctrl+C")), Some(key("Alt+D")), None, None];
         let mut hotkeys = Hotkeys::new(FakeOs {
             occupied: candidate[1],
             ..Default::default()
@@ -423,11 +501,11 @@ mod tests {
 
     #[test]
     fn failed_save_restores_previous_registrations_and_actions() {
-        let old = Bindings([Some(key("Ctrl+A")), Some(key("Alt+B"))]);
+        let old = Bindings([Some(key("Ctrl+A")), Some(key("Alt+B")), None, None]);
         let mut hotkeys = Hotkeys::new(FakeOs::default());
         hotkeys.replace(old, || Ok(()), || Ok(())).unwrap();
         let original = hotkeys.backend.active.clone();
-        let next = Bindings([Some(key("Ctrl+C")), None]);
+        let next = Bindings([Some(key("Ctrl+C")), None, None, None]);
         assert_eq!(
             hotkeys.replace(
                 next,
@@ -442,8 +520,8 @@ mod tests {
 
     #[test]
     fn failed_unregistration_rolls_back_saved_config_and_reacquires_released_bindings() {
-        let old = Bindings([Some(key("Ctrl+A")), Some(key("Alt+B"))]);
-        let next = Bindings([Some(key("Ctrl+C")), None]);
+        let old = Bindings([Some(key("Ctrl+A")), Some(key("Alt+B")), None, None]);
+        let next = Bindings([Some(key("Ctrl+C")), None, None, None]);
         let saved = std::cell::Cell::new(old);
         let mut hotkeys = Hotkeys::new(FakeOs::default());
         hotkeys.replace(old, || Ok(()), || Ok(())).unwrap();
@@ -477,9 +555,9 @@ mod tests {
     fn failed_unregistration_and_reregistration_only_keep_the_surviving_action() {
         let lock = key("Ctrl+A");
         let visibility = key("Alt+B");
-        let old = Bindings([Some(lock), Some(visibility)]);
+        let old = Bindings([Some(lock), Some(visibility), None, None]);
         let saved = std::cell::Cell::new(old);
-        let next = Bindings([Some(key("Ctrl+C")), None]);
+        let next = Bindings([Some(key("Ctrl+C")), None, None, None]);
         let mut hotkeys = Hotkeys::new(FakeOs::default());
         hotkeys.replace(old, || Ok(()), || Ok(())).unwrap();
         hotkeys.backend.fail_unregister = Some(1);
@@ -497,7 +575,7 @@ mod tests {
             },
         );
         assert!(result.unwrap_err().contains("恢复原有快捷键失败"));
-        assert_eq!(hotkeys.active, Bindings([Some(lock), None]));
+        assert_eq!(hotkeys.active, Bindings([Some(lock), None, None, None]));
         assert_eq!(hotkeys.backend.active, BTreeMap::from([(1, lock)]));
         assert_eq!(hotkeys.action(1), Some((Action::ToggleLock, lock)));
         assert!(hotkeys.action(2).is_none());
@@ -520,8 +598,8 @@ mod tests {
     fn failed_unregistration_and_config_restore_keep_the_committed_candidate_actions() {
         let lock = key("Ctrl+A");
         let replacement = key("Ctrl+C");
-        let old = Bindings([Some(lock), Some(key("Alt+B"))]);
-        let next = Bindings([Some(replacement), None]);
+        let old = Bindings([Some(lock), Some(key("Alt+B")), None, None]);
+        let next = Bindings([Some(replacement), None, None, None]);
         let saved = std::cell::Cell::new(old);
         let mut hotkeys = Hotkeys::new(FakeOs::default());
         hotkeys.replace(old, || Ok(()), || Ok(())).unwrap();
@@ -557,7 +635,7 @@ mod tests {
 
     #[test]
     fn reapplies_and_reassigns_bindings_without_registering_twice_and_shutdown_releases_all() {
-        let keys = [Some(key("Ctrl+A")), Some(key("Alt+B"))];
+        let keys = [Some(key("Ctrl+A")), Some(key("Alt+B")), None, None];
         let mut hotkeys = Hotkeys::new(FakeOs::default());
         hotkeys
             .replace(Bindings(keys), || Ok(()), || Ok(()))
@@ -566,7 +644,11 @@ mod tests {
             .replace(Bindings(keys), || Ok(()), || Ok(()))
             .unwrap();
         hotkeys
-            .replace(Bindings([keys[1], keys[0]]), || Ok(()), || Ok(()))
+            .replace(
+                Bindings([keys[1], keys[0], None, None]),
+                || Ok(()),
+                || Ok(()),
+            )
             .unwrap();
         assert_eq!(hotkeys.backend.registrations, 2);
         assert_eq!(

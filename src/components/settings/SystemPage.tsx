@@ -13,6 +13,7 @@ import {
 } from "./diagnosticsActions";
 import {
   type BindingSetting,
+  hotkeyActions,
   createRecordingRequests,
   describeSystemError,
   HOTKEY_RECORDING_EVENT,
@@ -27,10 +28,7 @@ import {
   type SystemStatus,
 } from "./systemSettings";
 
-const ACTIONS = [
-  { setting: "toggleLockHotkey", label: "锁定或解锁语音悬浮窗" },
-  { setting: "toggleVisibilityHotkey", label: "显示或隐藏语音悬浮窗" },
-] as const;
+import type { LyricsOverlayConfig } from "../../types/config";
 
 interface Recording {
   session: number;
@@ -49,8 +47,9 @@ function allocateRecordingSession() {
 }
 
 export function SystemPage({
-  windowHandle, active, onAlert, modalOpen, developerEnabled, mockBusy, onDeveloperChange,
+  lyrics, windowHandle, active, onAlert, modalOpen, developerEnabled, mockBusy, onDeveloperChange,
 }: {
+  lyrics: LyricsOverlayConfig;
   developerEnabled: boolean;
   mockBusy: boolean;
   onDeveloperChange: (enabled: boolean) => void;
@@ -227,6 +226,9 @@ export function SystemPage({
     if (!active || modalOpen) cancelOnNavigation();
   }, [active, modalOpen]);
   useEffect(() => {
+    cancelOnNavigation();
+  }, [lyrics.enabled, lyrics.lockMode]);
+  useEffect(() => {
     const cancelOnBlur = () => cancelOnNavigation();
     window.addEventListener("blur", cancelOnBlur);
     return () => window.removeEventListener("blur", cancelOnBlur);
@@ -294,7 +296,7 @@ export function SystemPage({
               </SettingRow>
             </SettingsCard>
             <SettingsCard>
-              <SettingRow title="全局快捷键" description="开启后，在其他应用中也能用快捷键控制语音悬浮窗。">
+              <SettingRow title="全局快捷键" description="开启后，可在其他应用中使用。切换锁定方式会保留已设置的组合。">
                 <ToggleSwitch
                   checked={status.config.hotkeyEnabled}
                   disabled={busy || !!recording}
@@ -302,7 +304,8 @@ export function SystemPage({
                   label="全局快捷键"
                 />
               </SettingRow>
-              {ACTIONS.map(({ setting, label }) => {
+              {hotkeyError && <p className="settings-row-desc" role="alert">{hotkeyError}</p>}
+              {hotkeyActions(lyrics).map(({ setting, label }) => {
                 const isRecording = recording?.setting === setting;
                 const shortcut = status.config[setting];
                 return (
