@@ -108,7 +108,7 @@ async fn apply_runtime_sync_steps<FO, FOFut, FC, FR, FRFut>(
     config: &AppConfig,
     sync_overlay: FO,
     sync_coordinator: FC,
-    sync_ts6_port: FR,
+    sync_clients: FR,
 ) -> Result<(), String>
 where
     FO: FnOnce(VoiceOverlayConfig) -> FOFut,
@@ -129,8 +129,8 @@ where
     if let Err(error) = sync_coordinator(next_source_mode, next_preferred) {
         errors.push(format!("同步数据源配置失败：{error}"));
     }
-    if let Err(error) = sync_ts6_port(next_ts6_port).await {
-        errors.push(format!("切换 TS6 端口失败：{error}"));
+    if let Err(error) = sync_clients(next_ts6_port).await {
+        errors.push(format!("同步客户端连接失败：{error}"));
     }
     if errors.is_empty() {
         Ok(())
@@ -149,6 +149,7 @@ async fn apply_runtime_sync(
     overlay: &OverlayManager,
     coordinator: &SourceCoordinator,
     runtime: Option<Arc<Ts6Runtime>>,
+    bridge: Option<Arc<crate::config::bridge::BridgeRuntime>>,
 ) -> Result<(), String> {
     sync_guard
         .sync_revision(revision, || {
@@ -166,13 +167,27 @@ async fn apply_runtime_sync(
                         .map_err(|error| error.to_string())
                 },
                 |port| async move {
+                    let mut errors = Vec::new();
                     if let Some(runtime) = runtime {
-                        if runtime.port() != port {
-                            runtime
-                                .set_port(port)
-                                .await
-                                .map_err(|error| error.to_string())?;
+                        if let Err(error) = runtime
+                            .configure(port, config.data_source.mode.connects_ts6())
+                            .await
+                        {
+                            errors.push(error.to_string());
                         }
+                    }
+                    if let Some(bridge) = bridge {
+                        if let Err(error) = bridge.sync_mode(config).await {
+                            let _ = coordinator.update_ts3_status(crate::domain::Ts3Status {
+                                port: Some(config.data_source.ts3_bridge_port),
+                                last_error: Some(error.to_string()),
+                                ..Default::default()
+                            });
+                            errors.push(error.to_string());
+                        }
+                    }
+                    if !errors.is_empty() {
+                        return Err(errors.join("；"));
                     }
                     Ok(())
                 },
@@ -228,6 +243,10 @@ pub async fn update_config(
         &overlay,
         &coordinator,
         runtime.as_ref().cloned(),
+        window
+            .state::<Option<Arc<crate::config::bridge::BridgeRuntime>>>()
+            .as_ref()
+            .cloned(),
     )
     .await
 }
@@ -271,6 +290,10 @@ pub async fn patch_config(
         &overlay,
         &coordinator,
         runtime.as_ref().cloned(),
+        window
+            .state::<Option<Arc<crate::config::bridge::BridgeRuntime>>>()
+            .as_ref()
+            .cloned(),
     )
     .await?;
     Ok(merged)
@@ -453,6 +476,6 @@ mod tests {
         );
         let error = result.unwrap_err();
         assert!(error.contains("同步悬浮窗状态失败"), "error={error}");
-        assert!(error.contains("切换 TS6 端口失败"), "error={error}");
+        assert!(error.contains("同步客户端连接失败"), "error={error}");
     }
 }

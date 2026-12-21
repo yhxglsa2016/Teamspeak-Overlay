@@ -530,6 +530,7 @@ struct EventRoute {
     next_generation: u64,
     active_generation: Option<u64>,
     closed: bool,
+    paused: bool,
 }
 
 /// TS3 Bridge 监听生命周期与配置事务控制器。
@@ -578,6 +579,55 @@ impl BridgeRuntime {
     }
 
     pub fn start(&mut self, config: &AppConfig) -> Result<(), BridgeConfigError> {
+        if !config.data_source.mode.listens_ts3() {
+            self.route
+                .lock()
+                .map_err(|_| BridgeConfigError::RuntimeUnavailable)?
+                .paused = true;
+            return Ok(());
+        }
+        let mut active = self
+            .active
+            .try_lock()
+            .map_err(|_| BridgeConfigError::RuntimeUnavailable)?;
+        self.listen(config, &mut active)
+    }
+
+    pub async fn sync_mode(&self, config: &AppConfig) -> Result<(), BridgeConfigError> {
+        let mut active = self.active.lock().await;
+        let paused = !config.data_source.mode.listens_ts3();
+        {
+            let mut route = self
+                .route
+                .lock()
+                .map_err(|_| BridgeConfigError::RuntimeUnavailable)?;
+            if route.closed {
+                return Err(BridgeConfigError::RuntimeUnavailable);
+            }
+            if route.paused == paused {
+                return Ok(());
+            }
+            route.paused = paused;
+            if paused {
+                route.active_generation = None;
+                (self.sink)(BridgeEvent::Stopped);
+            }
+        }
+        if paused {
+            if let Some(server) = active.take() {
+                server.shutdown().await;
+            }
+        } else if active.is_none() {
+            self.listen(config, &mut active)?;
+        }
+        Ok(())
+    }
+
+    fn listen(
+        &self,
+        config: &AppConfig,
+        active: &mut Option<BridgeServer>,
+    ) -> Result<(), BridgeConfigError> {
         let port = config.data_source.ts3_bridge_port;
         validate_bridge_port(port, config.data_source.ts6_port)?;
         let secret = prepare_derived_ini(&self.ini_path, port)?;
@@ -585,8 +635,11 @@ impl BridgeRuntime {
             .route
             .lock()
             .map_err(|_| BridgeConfigError::RuntimeUnavailable)?;
+        if route.closed {
+            return Err(BridgeConfigError::RuntimeUnavailable);
+        }
         let (server, generation) = self.bind(port, Arc::new(secret), &mut route)?;
-        *self.active.get_mut() = Some(server);
+        *active = Some(server);
         route.active_generation = Some(generation);
         (self.sink)(BridgeEvent::Listening { port });
         Ok(())
@@ -670,6 +723,9 @@ impl BridgeRuntime {
     ) -> Result<Option<BridgeServer>, BridgeConfigError> {
         // 通用配置、拖拽和托盘写入也用此锁，无法读到端口事务的中间状态。
         let mut current = store.lock()?;
+        if !current.config.data_source.mode.listens_ts3() {
+            return Err(BridgeConfigError::RuntimeUnavailable);
+        }
         validate_bridge_port(port, current.config.data_source.ts6_port)?;
         if active.as_ref().is_some_and(|server| server.port() == port) {
             return Ok(None);
@@ -1016,6 +1072,34 @@ mod tests {
         Ok(String::from_utf16_lossy(
             text.strip_suffix(&[0]).unwrap_or(text),
         ))
+    }
+
+    #[tokio::test]
+    async fn ts6_only_pauses_bridge_and_resume_reuses_ini() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::config::model::DataSourceMode;
+        let directory = TestDirectory::new()?;
+        let port = allocate_test_port(&[])?;
+        let store = setup_store(directory.path(), port)?;
+        let mut config = store.get()?;
+        config.data_source.mode = DataSourceMode::Ts6;
+        store.update(config.clone())?;
+        let runtime = BridgeRuntime::initialize_in(directory.path(), &config, |_| {})?;
+        assert_port_closed(port).await;
+        assert!(runtime.switch_port(&store, port).await.is_err());
+        config.data_source.mode = DataSourceMode::Auto;
+        runtime.sync_mode(&config).await?;
+        let ini = fs::read(runtime.ini_path())?;
+        let _stream = connect_port(port).await;
+        config.data_source.mode = DataSourceMode::Ts6;
+        runtime.sync_mode(&config).await?;
+        assert_port_closed(port).await;
+        config.data_source.mode = DataSourceMode::Ts3;
+        runtime.sync_mode(&config).await?;
+        let _resumed = connect_port(port).await;
+        assert_eq!(fs::read(runtime.ini_path())?, ini);
+        runtime.shutdown().await;
+        Ok(())
     }
 
     #[tokio::test]

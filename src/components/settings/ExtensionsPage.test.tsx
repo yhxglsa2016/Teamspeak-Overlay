@@ -13,7 +13,7 @@ it("按鉴权模式显示凭据输入，输入默认为空", () => {
   const config = createDefaultConfig().overlays.lyrics;
   const render = (authMode: typeof config.authMode) => renderToStaticMarkup(
     <ExtensionsPage config={{ ...config, authMode }} onPatch={vi.fn()}
-      beforeAction={vi.fn()} onVisibilityChanged={vi.fn()} />,
+      beforeAction={vi.fn()} controls={{ busy: false, onVisible: vi.fn(), onLocked: vi.fn() }} />,
   );
   expect(render("apiKey")).toContain('aria-label="API Key"');
   const session = render("session");
@@ -75,7 +75,7 @@ it("订阅已保存和清除状态，忽略晚到的初始取值并在卸载时�
 it.each(["linked", "independent"] as const)("歌词位置使用统一开关并说明 %s 的作用范围", (lockMode) => {
   const config = { ...createDefaultConfig().overlays.lyrics, enabled: true, lockMode };
   const html = renderToStaticMarkup(
-    <ExtensionsPage config={config} onPatch={vi.fn()} beforeAction={vi.fn()} onVisibilityChanged={vi.fn()} />,
+    <ExtensionsPage config={config} onPatch={vi.fn()} beforeAction={vi.fn()} controls={{ busy: false, onVisible: vi.fn(), onLocked: vi.fn() }} />,
   );
   expect(html).toContain('aria-label="解锁拖动位置"');
   expect(html).toContain(lockMode === "linked" ? "与语音悬浮窗同步" : "仅控制歌词悬浮窗");

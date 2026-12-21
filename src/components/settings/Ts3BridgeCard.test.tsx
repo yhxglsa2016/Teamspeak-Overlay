@@ -39,9 +39,10 @@ const base: SourceStatus = {
   },
 };
 
-function render(ts3: Partial<SourceStatus["ts3"]>, activeSource = base.activeSource) {
+function render(ts3: Partial<SourceStatus["ts3"]>, activeSource = base.activeSource, mode = base.mode) {
   return renderToStaticMarkup(
     <Ts3BridgeCard
+      mode={mode}
       sourceStatus={{ ...base, ts3: { ...base.ts3, ...ts3 }, activeSource, activeSources: activeSource === "none" ? [] : [activeSource] }}
       configuredPort={23579}
       ts6Port={5899}
@@ -94,4 +95,12 @@ test("opens the plugin directory without any user-supplied path and reports fail
   expect(ipc).toHaveBeenCalledExactlyOnceWith("open_ts3_plugin_directory");
   ipc.mockRejectedValueOnce("找不到插件安装包");
   await expect(openTs3PluginDirectory()).resolves.toBe("找不到插件安装包");
+});
+
+test("仅 TS6 时隐藏 TS3 的旧错误和端口操作，保留插件目录入口", () => {
+  const markup = render({ lastError: "监听失败" }, "none", "ts6");
+  expect(markup).toContain("已暂停");
+  expect(markup).not.toContain("监听异常");
+  expect(markup).not.toContain("保存端口");
+  expect(markup).toContain("打开插件目录");
 });

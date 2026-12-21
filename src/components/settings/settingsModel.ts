@@ -518,11 +518,15 @@ export function ts6StatusGuidance(status: SourceStatus): string {
 export function describeTs6Status(
   status: SourceStatus | null,
   busy = false,
+  mode = status?.mode,
 ): Ts6StatusDetails {
-  if (!status) {
+  const paused = mode === "ts3";
+  if (paused || !status) {
     return {
-      pill: { label: "读取中", tone: "off" },
-      guidance: "正在读取 TS6 Remote Apps 状态…",
+      pill: { label: paused ? "已暂停" : "读取中", tone: "off" },
+      guidance: paused
+        ? "当前选择「仅 TS3」，已暂停 TS6 连接。已有配对信息和端口设置会保留。"
+        : "正在读取 TS6 Remote Apps 状态…",
       inServer: null,
       ready: null,
       lastError: null,
@@ -610,10 +614,14 @@ export function describeActiveSource(status: SourceStatus | null): ActiveSourceM
   }
 }
 
-export function describeTs3Status(status: SourceStatus | null): {
+export function describeTs3Status(status: SourceStatus | null, mode = status?.mode): {
   pill: StatusPillModel;
   guidance: string;
 } {
+  if (mode === "ts6") return {
+    pill: { label: "已暂停", tone: "off" },
+    guidance: "当前选择「仅 TS6」，已暂停 TS3 监听。切回「自动」或「仅 TS3」后恢复监听。",
+  };
   if (!status) return { pill: { label: "读取中", tone: "off" }, guidance: "正在读取 Bridge 状态。" };
   const ts3 = status.ts3;
   if (ts3.lastError) return { pill: { label: "监听异常", tone: "error" }, guidance: "检查端口占用后保存端口，或改用其他端口。" };

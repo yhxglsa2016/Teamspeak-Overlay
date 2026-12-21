@@ -43,3 +43,15 @@ export function subscribeLyricsStatus(
   }).catch(() => { if (!disposed) onError(); });
   return () => { disposed = true; unlisten?.(); };
 }
+
+export interface LyricsControls {
+  status?: LyricsStatus;
+  busy: boolean;
+  onVisible: (visible: boolean) => void;
+  onLocked: (locked: boolean) => void;
+}
+
+export function lyricsLockDisabled(config: LyricsOverlayConfig, controls: LyricsControls) {
+  const location = controls.status?.location;
+  return controls.busy || !config.enabled || !location?.ready || (!config.visible && location.locked);
+}

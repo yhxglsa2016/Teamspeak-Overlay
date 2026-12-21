@@ -363,7 +363,12 @@ pub fn run() -> Result<(), StartupError> {
                             port: initial_config.data_source.ts6_port,
                             ..Default::default()
                         };
-                        match Ts6Runtime::spawn(Arc::clone(&coordinator), auth_config, key_store) {
+                        match Ts6Runtime::spawn_with_mode(
+                            Arc::clone(&coordinator),
+                            auth_config,
+                            key_store,
+                            initial_config.data_source.mode.connects_ts6(),
+                        ) {
                             Ok(runtime) => Some(Arc::new(runtime)),
                             Err(error) => {
                                 tracing::warn!(%error, "TS6 运行时适配器启动失败");

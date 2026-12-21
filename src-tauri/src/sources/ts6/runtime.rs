@@ -68,7 +68,8 @@ enum RuntimeCommand {
     Repair {
         reply: oneshot::Sender<Result<(), Ts6RuntimeError>>,
     },
-    SetPort {
+    Configure {
+        enabled: bool,
         port: u16,
         reply: oneshot::Sender<Result<(), Ts6RuntimeError>>,
     },
@@ -98,6 +99,15 @@ impl Ts6Runtime {
         config: Ts6AuthConfig,
         key_store: Ts6ApiKeyStore,
     ) -> Result<Self, Ts6RuntimeError> {
+        Self::spawn_with_mode(coordinator, config, key_store, true)
+    }
+
+    pub fn spawn_with_mode(
+        coordinator: Arc<SourceCoordinator>,
+        config: Ts6AuthConfig,
+        key_store: Ts6ApiKeyStore,
+        enabled: bool,
+    ) -> Result<Self, Ts6RuntimeError> {
         if config.port == 0 {
             return Err(Ts6RuntimeError::InvalidPort);
         }
@@ -117,6 +127,7 @@ impl Ts6Runtime {
             key_store,
             Arc::clone(&applied_port),
             command_rx,
+            enabled,
         ));
         Ok(Self {
             commands: command_tx,
@@ -155,12 +166,17 @@ impl Ts6Runtime {
     ///
     /// 若运行时已停止或通道已关闭，明确返回 [`Ts6RuntimeError::Unavailable`]，绝不静默成功。
     pub async fn set_port(&self, port: u16) -> Result<(), Ts6RuntimeError> {
+        self.configure(port, true).await
+    }
+
+    pub async fn configure(&self, port: u16, enabled: bool) -> Result<(), Ts6RuntimeError> {
         if port == 0 {
             return Err(Ts6RuntimeError::InvalidPort);
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         self.commands
-            .send(RuntimeCommand::SetPort {
+            .send(RuntimeCommand::Configure {
+                enabled,
                 port,
                 reply: reply_tx,
             })
@@ -937,6 +953,26 @@ impl Driver {
         }
     }
 
+    async fn pause(&mut self, port: u16) {
+        // 拒绝授权后仍须显式重新配对，切换来源不能绕过该状态。
+        let rejected = self
+            .client
+            .as_ref()
+            .map(Ts6AuthClient::status)
+            .filter(|s| s.state == Ts6AuthState::Rejected);
+        self.stop_client().await;
+        self.config.port = port;
+        self.applied_port.store(port, Ordering::Release);
+        self.reset_session_state();
+        let previous = std::mem::take(&mut self.auth_state);
+        self.publish_status();
+        if let Some(status) =
+            rejected.or_else(|| (previous.state == Ts6AuthState::Rejected).then_some(previous))
+        {
+            self.auth_state = status;
+        }
+    }
+
     async fn handle_set_port(&mut self, port: u16) -> Result<(), Ts6RuntimeError> {
         if port == 0 {
             return Err(Ts6RuntimeError::InvalidPort);
@@ -999,9 +1035,12 @@ async fn run_supervisor(
     key_store: Ts6ApiKeyStore,
     applied_port: Arc<AtomicU16>,
     mut command_rx: mpsc::UnboundedReceiver<RuntimeCommand>,
+    enabled: bool,
 ) {
     let mut driver = Driver::new(coordinator, config, key_store, applied_port);
-    driver.start_client();
+    if enabled {
+        driver.start_client();
+    }
 
     loop {
         let wake = tokio::select! {
@@ -1033,8 +1072,17 @@ async fn run_supervisor(
                 let result = driver.handle_repair().await;
                 let _ = reply.send(result);
             }
-            Wake::Command(Some(RuntimeCommand::SetPort { port, reply })) => {
-                let result = driver.handle_set_port(port).await;
+            Wake::Command(Some(RuntimeCommand::Configure {
+                enabled,
+                port,
+                reply,
+            })) => {
+                let result = if enabled {
+                    driver.handle_set_port(port).await
+                } else {
+                    driver.pause(port).await;
+                    Ok(())
+                };
                 let _ = reply.send(result);
             }
             Wake::Command(Some(RuntimeCommand::Resync(request))) => {
@@ -2947,6 +2995,36 @@ mod tests {
             .await
             .expect("饱和流下 shutdown 不得死锁");
         assert!(shutdown_started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn paused_ts6_skips_startup_and_reconnect_until_resumed() {
+        let directory = TestDirectory::new().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (_, coordinator, _) = setup_coordinator(DataSourceMode::Ts3, PreferredSource::Ts6);
+        let runtime = Ts6Runtime::spawn_with_mode(
+            coordinator,
+            test_auth_config(port),
+            Ts6ApiKeyStore::in_directory(directory.path()),
+            false,
+        )
+        .unwrap();
+        for _ in 0..2 {
+            assert!(runtime.repair().await.is_err());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(150), listener.accept())
+                    .await
+                    .is_err()
+            );
+            runtime.configure(port, true).await.unwrap();
+            let (_peer, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            runtime.configure(port, false).await.unwrap();
+        }
+        runtime.shutdown().await;
     }
 
     #[tokio::test]

@@ -1,7 +1,6 @@
 import { OverlayLocation } from "./OverlayLocation";
 import { invoke } from "@tauri-apps/api/core";
-import { credentialRequest, subscribeLyricsStatus, type LyricsStatus } from "./lyricsSettings";
-import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { credentialRequest, lyricsLockDisabled, type LyricsControls } from "./lyricsSettings";
 import { useEffect, useState } from "react";
 import type { AppConfigPatch, LyricsOverlayConfig } from "../../types/config";
 import { RangeControl, SegmentedControl, SettingRow, SettingsCard, SettingsTabs, ToggleSwitch } from "./SettingsControls";
@@ -50,16 +49,17 @@ interface ExtensionsProps {
   config: LyricsOverlayConfig;
   onPatch: (patch: LyricsPatch) => void;
   beforeAction: () => Promise<void>;
-  onVisibilityChanged: (visible: boolean) => void;
+  controls: LyricsControls;
 }
 
-export function ExtensionsPage({ config, onPatch, beforeAction, onVisibilityChanged }: ExtensionsProps) {
-  const [status, setStatus] = useState<LyricsStatus>();
+export function ExtensionsPage({ config, onPatch, beforeAction, controls }: ExtensionsProps) {
+  const { status } = controls;
   const [urlDraft, setUrlDraft] = useState(config.serviceUrl ?? "");
   const [botDraft, setBotDraft] = useState(config.botId ?? "");
   const [secret, setSecret] = useState("");
   const [username, setUsername] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [acting, setBusy] = useState(false);
+  const busy = acting || controls.busy;
   const [error, setError] = useState("");
 
   useEffect(() => { setUrlDraft(config.serviceUrl ?? ""); }, [config.serviceUrl]);
@@ -68,11 +68,6 @@ export function ExtensionsPage({ config, onPatch, beforeAction, onVisibilityChan
     setSecret("");
     setUsername("");
   }, [config.authMode, config.serviceUrl]);
-  useEffect(() => subscribeLyricsStatus(
-    getCurrentWebviewWindow(),
-    setStatus,
-    () => setError("读取歌词连接状态失败"),
-  ), []);
 
   async function act(command: string, args?: Record<string, unknown>, done?: () => void) {
     setBusy(true);
@@ -120,8 +115,7 @@ export function ExtensionsPage({ config, onPatch, beforeAction, onVisibilityChan
             </SettingRow>
             <SettingRow title="显示歌词悬浮窗">
               <ToggleSwitch label="显示歌词悬浮窗" checked={config.visible} disabled={busy || !config.enabled}
-                onChange={(visible) => void act("set_lyrics_overlay_visible", { visible },
-                  () => onVisibilityChanged(visible))} />
+                onChange={controls.onVisible} />
             </SettingRow>
             <SettingRow title="锁定方式">
               <SegmentedControl ariaLabel="歌词锁定方式" value={config.lockMode} disabled={busy}
@@ -132,8 +126,8 @@ export function ExtensionsPage({ config, onPatch, beforeAction, onVisibilityChan
               status={linked ? "与语音悬浮窗同步" : "仅控制歌词悬浮窗"}
               description="解锁后可拖动示例歌词，松手后自动保存位置。">
               <ToggleSwitch label="解锁拖动位置" checked={location?.locked === false}
-                disabled={busy || !config.enabled || !location?.ready || (!config.visible && location.locked)}
-                onChange={(unlocked) => void act("set_lyrics_overlay_locked", { locked: !unlocked })} />
+                disabled={acting || lyricsLockDisabled(config, controls)}
+                onChange={(unlocked) => controls.onLocked(!unlocked)} />
             </SettingRow>
             <div className="settings-position">
               {config.enabled ? (

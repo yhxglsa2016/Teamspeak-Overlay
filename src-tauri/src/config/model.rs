@@ -59,6 +59,15 @@ pub enum DataSourceMode {
     Ts3,
 }
 
+impl DataSourceMode {
+    pub fn connects_ts6(self) -> bool {
+        self != Self::Ts3
+    }
+    pub fn listens_ts3(self) -> bool {
+        self != Self::Ts6
+    }
+}
+
 impl From<DataSourceMode> for crate::domain::DataSourceMode {
     fn from(mode: DataSourceMode) -> Self {
         match mode {

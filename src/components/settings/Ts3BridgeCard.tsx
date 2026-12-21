@@ -6,6 +6,7 @@ import { describeTs3Status, validatePorts } from "./settingsModel";
 import { openTs3PluginDirectory, saveTs3BridgePort } from "./ts3BridgeActions";
 
 interface Ts3BridgeCardProps {
+  mode: SourceStatus["mode"];
   sourceStatus: SourceStatus | null;
   configuredPort: number;
   ts6Port: number;
@@ -14,6 +15,7 @@ interface Ts3BridgeCardProps {
 }
 
 export function Ts3BridgeCard({
+  mode,
   sourceStatus,
   configuredPort,
   ts6Port,
@@ -26,9 +28,9 @@ export function Ts3BridgeCard({
   const [saving, setSaving] = useState(false);
   useEffect(() => setDraft(String(currentPort)), [currentPort]);
 
-  const details = describeTs3Status(sourceStatus);
+  const details = describeTs3Status(sourceStatus, mode);
   const validation = validatePorts(String(ts6Port), draft);
-  const canSave = !saving &&
+  const canSave = mode !== "ts6" && !saving &&
     (draft.trim() !== String(currentPort) || Boolean(ts3 && !ts3.serverListening));
 
   async function save() {
@@ -54,33 +56,35 @@ export function Ts3BridgeCard({
       <div className="settings-status-guide" role="status">
         <p className="settings-row-desc">{details.guidance}</p>
       </div>
-      <dl className="settings-mock-meta">
-        <div><dt>插件版本</dt><dd>{ts3?.pluginVersion ?? "—"}</dd></div>
-        <div><dt>Bridge 协议版本</dt><dd>{ts3?.bridgeProtocolVersion ?? "—"}</dd></div>
-        <div><dt>已同步连接数</dt><dd>{ts3?.readyConnectionCount ?? "—"}</dd></div>
-        {ts3?.syncing && <div><dt>同步状态</dt><dd>有连接正在同步</dd></div>}
-        <div><dt>监听端口</dt><dd>{ts3?.serverListening ? currentPort : "—"}</dd></div>
-      </dl>
-      <form className="settings-row" onSubmit={(event) => { event.preventDefault(); void save(); }}>
-        <div className="settings-row-text">
-          <label className="settings-row-title" htmlFor="ts3-port">TS3 Bridge 端口</label>
-          <SettingHelp title="TS3 Bridge 端口">范围 1024 ~ 65535，不能与 TS6 端口相同</SettingHelp>
-        </div>
-        <div className="settings-control-cluster">
-          <input
-            id="ts3-port"
-            className={`settings-input settings-input--mono${validation.ok ? "" : " settings-input--invalid"}`}
-            inputMode="numeric"
-            value={draft}
-            disabled={saving}
-            aria-invalid={!validation.ok}
-            onChange={(event) => setDraft(event.currentTarget.value)}
-          />
-          <button type="submit" className="settings-btn settings-btn--primary" disabled={!canSave}>
-            {saving ? "保存中…" : "保存端口"}
-          </button>
-        </div>
-      </form>
+      {mode !== "ts6" && <>
+        <dl className="settings-mock-meta">
+          <div><dt>插件版本</dt><dd>{ts3?.pluginVersion ?? "—"}</dd></div>
+          <div><dt>Bridge 协议版本</dt><dd>{ts3?.bridgeProtocolVersion ?? "—"}</dd></div>
+          <div><dt>已同步连接数</dt><dd>{ts3?.readyConnectionCount ?? "—"}</dd></div>
+          {ts3?.syncing && <div><dt>同步状态</dt><dd>有连接正在同步</dd></div>}
+          <div><dt>监听端口</dt><dd>{ts3?.serverListening ? currentPort : "—"}</dd></div>
+        </dl>
+        <form className="settings-row" onSubmit={(event) => { event.preventDefault(); void save(); }}>
+          <div className="settings-row-text">
+            <label className="settings-row-title" htmlFor="ts3-port">TS3 Bridge 端口</label>
+            <SettingHelp title="TS3 Bridge 端口">范围 1024 ~ 65535，不能与 TS6 端口相同</SettingHelp>
+          </div>
+          <div className="settings-control-cluster">
+            <input
+              id="ts3-port"
+              className={`settings-input settings-input--mono${validation.ok ? "" : " settings-input--invalid"}`}
+              inputMode="numeric"
+              value={draft}
+              disabled={saving}
+              aria-invalid={!validation.ok}
+              onChange={(event) => setDraft(event.currentTarget.value)}
+            />
+            <button type="submit" className="settings-btn settings-btn--primary" disabled={!canSave}>
+              {saving ? "保存中…" : "保存端口"}
+            </button>
+          </div>
+        </form>
+      </>}
       <div className="settings-row">
         <div className="settings-row-text">
           <div className="settings-row-title">安装插件

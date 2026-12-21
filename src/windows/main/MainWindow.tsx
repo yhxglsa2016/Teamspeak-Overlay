@@ -20,7 +20,8 @@ import {
 import { CloseBehaviorDialog, SettingsAlert } from "../../components/settings/SettingsDialog";
 import { CLOSE_PROMPT_EVENT } from "../../components/settings/systemSettings";
 import { SystemPage } from "../../components/settings/SystemPage";
-import { ToggleSwitch } from "../../components/settings/SettingsControls";
+import { QuickControls } from "../../components/settings/QuickControls";
+import { subscribeLyricsStatus, type LyricsControls, type LyricsStatus } from "../../components/settings/lyricsSettings";
 import { VoiceOverlayPage } from "../../components/settings/VoiceOverlayPage";
 import type {
   AppConfig,
@@ -84,6 +85,8 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
   const [mockBusy, setMockBusy] = useState(false);
   const [ts6RepairBusy, setTs6RepairBusy] = useState(false);
   const [overlayBusy, setOverlayBusy] = useState(false);
+  const [lyricsBusy, setLyricsBusy] = useState(false);
+  const [lyricsStatus, setLyricsStatus] = useState<LyricsStatus>();
   const [alerts, setAlerts] = useState<{ message: string; tone: "error" | "warning" }[]>([]);
   const [closePrompt, setClosePrompt] = useState(false);
   const [closeBusy, setCloseBusy] = useState(false);
@@ -322,6 +325,38 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
     document.documentElement.style.setProperty("--accent-rgb", css.accentRgb);
   }, [accentColor]);
 
+  useEffect(() => subscribeLyricsStatus(
+    windowHandle, setLyricsStatus, () => reportAlert("读取歌词连接状态失败"),
+  ), [windowHandle]);
+
+  async function flushSettings() {
+    patchSchedulerRef.current?.flush();
+    await patchSchedulerRef.current?.whenIdle();
+  }
+
+  async function runLyricsAction(change: { visible: boolean } | { locked: boolean }) {
+    setLyricsBusy(true);
+    try {
+      await flushSettings();
+      const lyrics = configRef.current?.overlays.lyrics;
+      if (!lyrics?.enabled) return;
+      if ("visible" in change) {
+        await invoke("set_lyrics_overlay_visible", change);
+        const current = configRef.current;
+        if (current) applyConfig({
+          ...current,
+          overlays: { ...current.overlays, lyrics: { ...current.overlays.lyrics, ...change } },
+        });
+      } else {
+        await invoke("set_lyrics_overlay_locked", change);
+      }
+    } catch (cause) {
+      reportAlert(describeError(cause));
+    } finally {
+      setLyricsBusy(false);
+    }
+  }
+
   async function runOverlayAction(
     command: string,
     args: Record<string, unknown> | undefined,
@@ -330,6 +365,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
     setOverlayBusy(true);
     setNotice(null);
     try {
+      if (command === "set_voice_overlay_locked") await flushSettings();
       const snapshot = await invoke<OverlayStateSnapshot>(command, args);
       overlayRef.current = snapshot;
       setOverlay(snapshot);
@@ -351,10 +387,12 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
   }
 
   function handleToggleLocked(locked: boolean) {
+    const lyrics = configRef.current?.overlays.lyrics;
+    const target = lyrics?.enabled && lyrics.lockMode === "linked" ? "语音和歌词悬浮窗" : "语音悬浮窗";
     void runOverlayAction(
       "set_voice_overlay_locked",
       { locked },
-      locked ? "语音悬浮窗已锁定" : "已解锁，可拖动语音悬浮窗",
+      locked ? target + "已锁定" : "已解锁，可拖动" + target,
     );
   }
 
@@ -464,8 +502,8 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
     }
   }, [legacyPluginConnected]);
 
-  const ts3Error = sourceStatus?.ts3.lastError;
-  const ts6State = sourceStatus?.ts6.authState;
+  const ts3Error = sourceStatus?.mode === "ts6" ? null : sourceStatus?.ts3.lastError;
+  const ts6State = sourceStatus?.mode === "ts3" ? null : sourceStatus?.ts6.authState;
   const ts6Error = ts6State === "rejected" || ts6State === "incompatible"
     ? sourceStatus?.ts6.lastError
     : null;
@@ -505,7 +543,12 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
 
   const navBadges = deriveNavBadges(sourceStatus, mockState, overlay?.voice ?? null, config?.overlays.lyrics.enabled);
   const shared = deriveSharedOverlayStatus(overlay?.voice ?? null, config);
-  const quickDisabled = overlayBusy || !(overlay?.voice.ready ?? false);
+  const lyricsControls: LyricsControls = {
+    status: lyricsStatus,
+    busy: lyricsBusy || (overlayBusy && config.overlays.lyrics.lockMode === "linked"),
+    onVisible: (visible) => void runLyricsAction({ visible }),
+    onLocked: (locked) => void runLyricsAction({ locked }),
+  };
   const voiceReady = overlay?.voice.ready ?? false;
 
   return (
@@ -553,27 +596,9 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
           )}
         </nav>
 
-        <div className="settings-quick-card" aria-label="快捷控制">
-          <div className="settings-quick-title">快捷控制</div>
-          <div className="settings-quick-row">
-            <span>显示语音悬浮窗</span>
-            <ToggleSwitch
-              checked={shared.userVisible}
-              disabled={quickDisabled}
-              onChange={handleToggleVisible}
-              label="显示语音悬浮窗"
-            />
-          </div>
-          <div className="settings-quick-row">
-            <span>解锁拖动位置</span>
-            <ToggleSwitch
-              checked={!shared.locked}
-              disabled={quickDisabled}
-              onChange={(next) => handleToggleLocked(!next)}
-              label="解锁拖动位置"
-            />
-          </div>
-        </div>
+        <QuickControls voice={shared} voiceDisabled={overlayBusy || !voiceReady}
+          onVoiceVisible={handleToggleVisible} onVoiceLocked={handleToggleLocked}
+          lyrics={config.overlays.lyrics} controls={lyricsControls} />
       </aside>
 
       <main ref={contentRef} className="settings-content">
@@ -639,17 +664,8 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
         {page === "extensions" && <ExtensionsPage
           config={config.overlays.lyrics}
           onPatch={(lyrics) => updateConfigPatch({ overlays: { lyrics } })}
-          beforeAction={async () => {
-            patchSchedulerRef.current?.flush();
-            await patchSchedulerRef.current?.whenIdle();
-          }}
-          onVisibilityChanged={(visible) => {
-            const current = configRef.current;
-            if (current) applyConfig({
-              ...current,
-              overlays: { ...current.overlays, lyrics: { ...current.overlays.lyrics, visible } },
-            });
-          }}
+          beforeAction={flushSettings}
+          controls={lyricsControls}
         />}
 
         <SystemPage windowHandle={windowHandle} active={page === "system"}

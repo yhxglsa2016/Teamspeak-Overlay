@@ -648,7 +648,7 @@ test("describes all nine TS6 auth states with badges guidance and repair state",
       ts6: { authState: "ready", inServer: true, ready: true, lastError: null },
     }),
   );
-  expect(readyManualLockedOut.guidance).toContain("完成，悬浮窗当前未使用 TS6");
+  expect(readyManualLockedOut.guidance).toContain("已暂停 TS6 连接");
 
   const readySyncing = describeTs6Status(
     makeSourceStatus({
@@ -882,4 +882,18 @@ test("activeSources takes precedence over the legacy projection", () => {
   expect(describeActiveSource({ ...mixed, activeSources: [] })).toMatchObject({
     kind: "none", label: "未连接", tone: "off",
   });
+});
+
+test("手动模式优先显示暂停，隐藏另一端的旧错误和配对操作", () => {
+  const status = makeSourceStatus({
+    ts6: { authState: "rejected", lastError: "授权被拒绝" },
+    ts3: { lastError: "监听失败" },
+  });
+  const ts6 = describeTs6Status(status, false, "ts3");
+  expect(ts6.pill).toEqual({ label: "已暂停", tone: "off" });
+  expect(ts6.lastError).toBeNull();
+  expect(ts6.repair.disabled).toBe(true);
+  expect(describeTs3Status(status, "ts6").pill).toEqual({ label: "已暂停", tone: "off" });
+  expect(describeTs3Status(status, "auto").pill.label).toBe("监听异常");
+  expect(describeTs6Status(null, false, "ts3").pill.label).toBe("已暂停");
 });
