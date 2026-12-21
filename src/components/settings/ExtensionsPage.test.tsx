@@ -20,7 +20,7 @@ it("按鉴权模式显示凭据输入，输入默认为空", () => {
   expect(session).toContain('aria-label="机器人 WebUI 用户名"');
   expect(session).toContain('aria-label="机器人 WebUI 密码"');
   expect(session).toContain("未保存");
-  expect(session).toContain("清除凭据");
+  expect(session).toContain("清除登录信息");
   expect(session).toContain("重新连接");
   expect(session).not.toContain('aria-label="API Key"');
 });
@@ -70,4 +70,16 @@ it("订阅已保存和清除状态，忽略晚到的初始取值并在卸载时�
   expect(onStatus.mock.calls).toEqual([[saved], [cleared]]);
   unsubscribe();
   expect(stop).toHaveBeenCalledOnce();
+});
+
+it.each(["linked", "independent"] as const)("歌词位置使用统一开关并说明 %s 的作用范围", (lockMode) => {
+  const config = { ...createDefaultConfig().overlays.lyrics, enabled: true, lockMode };
+  const html = renderToStaticMarkup(
+    <ExtensionsPage config={config} onPatch={vi.fn()} beforeAction={vi.fn()} onVisibilityChanged={vi.fn()} />,
+  );
+  expect(html).toContain('aria-label="解锁拖动位置"');
+  expect(html).toContain(lockMode === "linked" ? "与语音悬浮窗同步" : "仅控制歌词悬浮窗");
+  expect(html).toContain("重置到主屏底部");
+  expect(html).not.toContain(">解锁</button>");
+  expect(html).not.toContain(">锁定</button>");
 });

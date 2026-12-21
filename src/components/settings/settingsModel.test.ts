@@ -13,6 +13,7 @@ import {
   MOCK_PRESET_BUTTONS,
   MOCK_SCRIPT_BUTTONS,
   PREFERRED_SOURCE_OPTIONS,
+  TS6_AUTH_LABELS,
   TS6_REPAIR_AWAITING_HINT,
   TS6_REPAIR_BUSY_LABEL,
   TS6_REPAIR_BUTTON_LABEL,
@@ -434,7 +435,7 @@ test("derives status pills for TS6, TS3 and Mock from real source state", () => 
         ts6: { authState: "ready", inServer: true, ready: true, lastError: null },
       }),
     ),
-  ).toEqual({ label: "已连入", tone: "ok" });
+  ).toEqual({ label: "已连接", tone: "ok" });
   expect(
     ts6StatusPill(
       makeSourceStatus({
@@ -455,7 +456,7 @@ test("derives status pills for TS6, TS3 and Mock from real source state", () => 
         ts6: { authState: "ready", inServer: false, ready: false, lastError: null },
       }),
     ),
-  ).toEqual({ label: "已授权 · 等待入服", tone: "wait" });
+  ).toEqual({ label: "已授权 · 等待加入服务器", tone: "wait" });
 
   expect(
     describeTs3Status(
@@ -473,7 +474,7 @@ test("derives status pills for TS6, TS3 and Mock from real source state", () => 
         },
       }),
     ).pill,
-  ).toEqual({ label: "监听中 · 等待插件", tone: "wait" });
+  ).toEqual({ label: "等待插件连接", tone: "wait" });
   expect(
     describeTs3Status(
       makeSourceStatus({
@@ -530,7 +531,7 @@ test("describes all nine TS6 auth states with badges guidance and repair state",
       ready: false,
       label: "认证中",
       tone: "wait",
-      keyword: "身份认证",
+      keyword: "正在验证 TS6 连接",
     },
     {
       authState: "awaiting_approval",
@@ -560,7 +561,7 @@ test("describes all nine TS6 auth states with badges guidance and repair state",
       authState: "ready",
       inServer: true,
       ready: true,
-      label: "已连入",
+      label: "已连接",
       tone: "ok",
       keyword: "同步完成",
     },
@@ -613,7 +614,7 @@ test("describes all nine TS6 auth states with badges guidance and repair state",
     }),
   );
   expect(awaiting.repair.disabled).toBe(true);
-  expect(awaiting.repair.disabledReason).toContain("等待 TS6 客户端授权确认");
+  expect(awaiting.repair.disabledReason).toContain("请先在 TS6 弹窗中处理当前授权请求");
 
   const readyDriving = describeTs6Status(
     makeSourceStatus({
@@ -621,7 +622,7 @@ test("describes all nine TS6 auth states with badges guidance and repair state",
       ts6: { authState: "ready", inServer: true, ready: true, lastError: null },
     }),
   );
-  expect(readyDriving.guidance).toContain("已实时驱动语音悬浮窗");
+  expect(readyDriving.guidance).toContain("语音悬浮窗正在使用 TS6");
 
   const readyUnderMock = describeTs6Status(
     makeSourceStatus({
@@ -630,7 +631,7 @@ test("describes all nine TS6 auth states with badges guidance and repair state",
       ts6: { authState: "ready", inServer: true, ready: true, lastError: null },
     }),
   );
-  expect(readyUnderMock.guidance).toContain("已就绪（当前由 Mock 模拟预览接管）");
+  expect(readyUnderMock.guidance).toContain("完成，悬浮窗正在显示模拟数据");
 
   const readyInactiveTs3 = describeTs6Status(
     makeSourceStatus({
@@ -638,7 +639,7 @@ test("describes all nine TS6 auth states with badges guidance and repair state",
       ts6: { authState: "ready", inServer: true, ready: true, lastError: null },
     }),
   );
-  expect(readyInactiveTs3.guidance).toContain("后台已就绪（当前未作为活动数据源）");
+  expect(readyInactiveTs3.guidance).toContain("完成，悬浮窗当前未使用 TS6");
 
   const readyManualLockedOut = describeTs6Status(
     makeSourceStatus({
@@ -647,7 +648,7 @@ test("describes all nine TS6 auth states with badges guidance and repair state",
       ts6: { authState: "ready", inServer: true, ready: true, lastError: null },
     }),
   );
-  expect(readyManualLockedOut.guidance).toContain("后台已就绪（当前未作为活动数据源）");
+  expect(readyManualLockedOut.guidance).toContain("完成，悬浮窗当前未使用 TS6");
 
   const readySyncing = describeTs6Status(
     makeSourceStatus({
@@ -688,6 +689,13 @@ test("describes all nine TS6 auth states with badges guidance and repair state",
   });
 });
 
+test("客户端设置使用中文授权状态，已授权和频道同步分开显示", () => {
+  expect(TS6_AUTH_LABELS.disconnected).toBe("未连接");
+  expect(TS6_AUTH_LABELS.awaiting_approval).toBe("等待确认");
+  expect(TS6_AUTH_LABELS.synchronizing).toBe("已授权");
+  expect(TS6_AUTH_LABELS.ready).toBe("已授权");
+});
+
 test("describes active data source independently from TS6 auth state", () => {
   expect(describeActiveSource(null)).toMatchObject({
     kind: "none",
@@ -696,10 +704,10 @@ test("describes active data source independently from TS6 auth state", () => {
   });
   expect(
     describeActiveSource(makeSourceStatus({ activeSource: "ts6" })),
-  ).toMatchObject({ kind: "ts6", label: "TS6 官方通道", tone: "ok" });
+  ).toMatchObject({ kind: "ts6", label: "TS6", tone: "ok" });
   expect(
     describeActiveSource(makeSourceStatus({ activeSource: "ts3" })),
-  ).toMatchObject({ kind: "ts3", label: "TS3 自制插件", tone: "ok" });
+  ).toMatchObject({ kind: "ts3", label: "TS3", tone: "ok" });
   expect(
     describeActiveSource(makeSourceStatus({ activeSource: "mock", mockEnabled: true })),
   ).toMatchObject({ kind: "mock", label: "Mock 模拟预览", tone: "ok" });
@@ -710,8 +718,8 @@ test("describes active data source independently from TS6 auth state", () => {
       ts6: { authState: "ready", inServer: true, ready: true, lastError: null },
     }),
   );
-  expect(none).toMatchObject({ kind: "none", label: "无活动数据源", tone: "off" });
-  expect(none.detail).toContain("不会回退");
+  expect(none).toMatchObject({ kind: "none", label: "未连接", tone: "off" });
+  expect(none.detail).toContain("不会自动切换");
 });
 
 test("describes mock runtime state including script, preset and session", () => {
@@ -761,7 +769,7 @@ test("derives navigation badges from shared runtime state", () => {
     makeMockState(),
     makeOverlay({ actuallyVisible: true, hasValidData: true }),
   );
-  expect(connectedBadges.connections).toEqual({ label: "已连入", tone: "ok" });
+  expect(connectedBadges.connections).toEqual({ label: "已连接", tone: "ok" });
   expect(connectedBadges.voice).toEqual({ label: "显示中", tone: "ok" });
 
   expect(deriveNavBadges(null, null, null).voice).toEqual({ label: "等待就绪", tone: "off" });
@@ -794,6 +802,11 @@ test("merges overlay snapshot and config into a single shared status model", () 
   expect(snapshot.accentRgb).toBe("56, 189, 248");
   expect(snapshot.status.label).toContain("编辑模式");
 
+  const manuallyHidden = deriveSharedOverlayStatus(
+    makeOverlay({ locked: true, userVisible: false, actuallyVisible: false }),
+    config,
+  );
+  expect(manuallyHidden.status.label).toBe("已隐藏");
   const hidden = deriveSharedOverlayStatus(
     makeOverlay({ locked: true, actuallyVisible: false }),
     config,
@@ -803,7 +816,7 @@ test("merges overlay snapshot and config into a single shared status model", () 
     makeOverlay({ locked: true, actuallyVisible: true }),
     config,
   );
-  expect(visible.status).toEqual({ label: "锁定穿透 · 显示中", tone: "ok" });
+  expect(visible.status).toEqual({ label: "已锁定 · 显示中", tone: "ok" });
 });
 
 test("exposes complete accent presets and Mock control catalogs", () => {
@@ -864,5 +877,9 @@ test("activeSources takes precedence over the legacy projection", () => {
   const mixed = makeSourceStatus({ activeSource: "ts6", activeSources: ["ts6", "ts3"] });
   expect(describeActiveSource(mixed).label).toBe("TS6 + TS3");
   expect(deriveNavBadges(mixed, null, null).connections.label).toBe("TS6 + TS3");
-  expect(describeActiveSource({ ...mixed, activeSources: [] }).kind).toBe("none");
+  expect(describeActiveSource({ ...mixed, activeSources: ["ts3"] }).label).toBe("TS3");
+  expect(describeActiveSource({ ...mixed, activeSources: ["ts6"] }).label).toBe("TS6");
+  expect(describeActiveSource({ ...mixed, activeSources: [] })).toMatchObject({
+    kind: "none", label: "未连接", tone: "off",
+  });
 });

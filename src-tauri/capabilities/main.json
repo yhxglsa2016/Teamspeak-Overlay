@@ -4,6 +4,7 @@
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
+    "core:window:allow-available-monitors",
     "allow-overlay-status",
     "allow-get-overlay-state",
     "allow-set-voice-overlay-locked",

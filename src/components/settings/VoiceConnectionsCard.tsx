@@ -1,12 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { WebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { ArrowRight } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import type { VoiceConnectionsSnapshot, VoiceConnectionStatus } from "../../types/voice";
 import { connectionKeyId, resolveServerLabel, sourceShortName } from "../../windows/overlays/voice/serverLabels";
-import { SettingRow, SettingsCard } from "./SettingsControls";
+import { SettingHelp, SettingRow, SettingsCard } from "./SettingsControls";
 
-export function VoiceConnectionsCard({ windowHandle, onAlert }: {
+export function VoiceConnectionsCard({ windowHandle, onAlert, onOpenSetup }: {
+  onOpenSetup: () => void;
   windowHandle: WebviewWindow;
   onAlert: (message: string, tone?: "error" | "warning") => void;
 }) {
@@ -59,28 +61,36 @@ export function VoiceConnectionsCard({ windowHandle, onAlert }: {
   return (
     <SettingsCard>
       <div className="settings-card-head">
-        <div className="settings-card-title">连接管理</div>
+        <div className="settings-card-title">已连接会话
+          <SettingHelp title="已连接会话">隐藏后，悬浮窗将不再显示该会话。重启软件后恢复显示。</SettingHelp>
+        </div>
       </div>
-      <p className="settings-row-desc">隐藏设置仅本次运行有效（重启后恢复）。</p>
       {error ? (
         <SettingRow title="无法读取连接列表">
           <button type="button" className="settings-btn" onClick={() => setRefreshCount((count) => count + 1)}>
             刷新
           </button>
         </SettingRow>
-      ) : !snapshot?.connections.length ? (
-        <p className="settings-row-desc">{snapshot ? "暂无在线连接" : "正在读取连接…"}</p>
+      ) : !snapshot ? (
+        <p className="settings-row-desc">正在读取连接…</p>
+      ) : snapshot.connections.length === 0 ? (
+        <div className="settings-connections-empty">
+          <span>暂未连接到客户端，请先检查 TS6 授权或 TS3 插件。</span>
+          <button type="button" onClick={onOpenSetup}>
+            前往客户端设置 <ArrowRight size={14} aria-hidden="true" />
+          </button>
+        </div>
       ) : snapshot.connections.map((connection) => {
         const { key, serverName, hidden, reconnecting, selected, syncState, inServer } = connection;
         const state = reconnecting ? "重连中" : hidden ? "已隐藏" :
-          selected ? "正在展示" : !inServer ? "未入服" :
-            syncState === "ready" ? "未入选" : "同步中";
+          selected ? "显示中" : !inServer ? "未加入服务器" :
+            syncState === "ready" ? "未显示" : "同步中";
         const label = resolveServerLabel(key, serverName).label;
         return (
           <SettingRow
             key={connectionKeyId(key)}
             title={`${sourceShortName(key.source)} · ${label}`}
-            description={state}
+            status={state}
           >
             <button type="button" className="settings-btn" disabled={busy}
               aria-label={`${hidden ? "取消隐藏" : "隐藏"} ${label}`}

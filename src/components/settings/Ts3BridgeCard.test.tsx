@@ -52,9 +52,9 @@ function render(ts3: Partial<SourceStatus["ts3"]>, activeSource = base.activeSou
 }
 
 test.each([
-  ["监听中 · 等待插件", {}],
-  ["插件已连接 · 鉴权中", { pluginConnected: true }],
-  ["已认证 · 等待入服", { pluginConnected: true, pluginAuthenticated: true }],
+  ["等待插件连接", {}],
+  ["正在验证插件", { pluginConnected: true }],
+  ["已验证 · 等待加入服务器", { pluginConnected: true, pluginAuthenticated: true }],
   ["同步中", { pluginAuthenticated: true, syncing: true }],
   ["已就绪", { pluginAuthenticated: true, inServer: true, ready: true }],
   ["监听异常", { serverListening: false, lastError: "TS3 Bridge 端口已被占用" }],
@@ -68,7 +68,7 @@ test("shows the runtime port, authenticated version and Windows installation con
   expect(markup).toContain("<dt>插件版本</dt><dd>1.2.3</dd>");
   expect(markup).toContain('value="23580"');
   expect(markup).toContain("<dt>Bridge 协议版本</dt><dd>2</dd>");
-  expect(markup).toContain("正在驱动语音悬浮窗");
+  expect(markup).toContain("语音悬浮窗正在使用 TS3");
   expect(markup).toContain("打开插件目录");
   expect(markup).toContain("package_inst.exe");
   expect(markup).toContain("ts_overlay_bridge.ts3_plugin");

@@ -1,9 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { WebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { AudioLines, Cable, Layers, SlidersHorizontal } from "lucide-react";
+import { AudioLines, Cable, CircleCheck, Code, Layers, SlidersHorizontal } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { ConnectionsPage } from "../../components/settings/ConnectionsPage";
+import { DeveloperPage } from "../../components/settings/DeveloperPage";
 import { ExtensionsPage } from "../../components/settings/ExtensionsPage";
 import {
   ConfigPatchScheduler,
@@ -42,12 +43,14 @@ import {
 } from "../../types/overlay";
 import type { SourceStatus } from "../../types/voice";
 
-type SettingsPage = "connections" | "voice" | "extensions" | "system";
+type SettingsPage = "connections" | "voice" | "extensions" | "system" | "developer";
 
-const NAV_ITEMS: readonly { id: SettingsPage; label: string; Icon: typeof Cable }[] = [
+const DEVELOPER_KEY = "settings.developerEnabled";
+
+const NAV_ITEMS: readonly { id: Exclude<SettingsPage, "developer">; label: string; Icon: typeof Cable }[] = [
   { id: "connections", label: "连接与数据源", Icon: Cable },
   { id: "voice", label: "语音悬浮窗", Icon: AudioLines },
-  { id: "extensions", label: "扩展悬浮窗", Icon: Layers },
+  { id: "extensions", label: "歌词悬浮窗", Icon: Layers },
   { id: "system", label: "通用与系统", Icon: SlidersHorizontal },
 ];
 
@@ -68,7 +71,16 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
   overlayRef.current = overlay;
   const [sourceStatus, setSourceStatus] = useState<SourceStatus | null>(null);
   const [mockState, setMockState] = useState<MockRuntimeState | null>(null);
+  const contentRef = useRef<HTMLElement>(null);
   const [page, setPage] = useState<SettingsPage>("connections");
+  useEffect(() => { contentRef.current?.scrollTo(0, 0); }, [page]);
+  const [developerEnabled, setDeveloperEnabled] = useState(() => {
+    try {
+      return localStorage.getItem(DEVELOPER_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
   const [mockBusy, setMockBusy] = useState(false);
   const [ts6RepairBusy, setTs6RepairBusy] = useState(false);
   const [overlayBusy, setOverlayBusy] = useState(false);
@@ -76,8 +88,21 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
   const [closePrompt, setClosePrompt] = useState(false);
   const [closeBusy, setCloseBusy] = useState(false);
   const closePending = useRef(false);
-  const [notice, setNotice] = useState("");
+  const noticeId = useRef(0);
+  const [notice, setNotice] = useState<{ id: number; message: string } | null>(null);
   const [exiting, setExiting] = useState(false);
+
+  function showNotice(message: string) {
+    setNotice({ id: ++noticeId.current, message });
+  }
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => {
+      setNotice((current) => current === notice ? null : current);
+    }, 2700);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
 
   function reportAlert(message: string, tone: "error" | "warning" = "error") {
     if (!message) return;
@@ -303,13 +328,13 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
     okText?: string,
   ) {
     setOverlayBusy(true);
-    setNotice("");
+    setNotice(null);
     try {
       const snapshot = await invoke<OverlayStateSnapshot>(command, args);
       overlayRef.current = snapshot;
       setOverlay(snapshot);
       syncLocalConfigFromOverlay(snapshot.voice);
-      if (okText) setNotice(okText);
+      if (okText) showNotice(okText);
     } catch (cause) {
       reportAlert(describeError(cause));
     } finally {
@@ -329,7 +354,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
     void runOverlayAction(
       "set_voice_overlay_locked",
       { locked },
-      locked ? "已切换为锁定穿透" : "已解锁编辑模式，可拖动悬浮窗位置",
+      locked ? "语音悬浮窗已锁定" : "已解锁，可拖动语音悬浮窗",
     );
   }
 
@@ -337,7 +362,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
     void runOverlayAction(
       "reset_voice_overlay_position",
       undefined,
-      "已重置位置至主屏安全位置 (24, 24)",
+      "语音悬浮窗已移到主屏左上角",
     );
   }
 
@@ -345,13 +370,13 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
     void runOverlayAction(
       "recover_voice_overlay_topmost",
       undefined,
-      "已执行事件驱动置顶恢复",
+      "已恢复语音悬浮窗置顶",
     );
   }
 
   async function runMockCommand(command: string, args?: Record<string, unknown>) {
     setMockBusy(true);
-    setNotice("");
+    setNotice(null);
     try {
       if (command === "run_mock_script" && typeof args?.script === "string" && args.script.startsWith("m")) {
         patchSchedulerRef.current?.flush();
@@ -363,10 +388,27 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
         (status) => setSourceStatus(status),
         () => undefined,
       );
+      return next;
     } catch (cause) {
       reportAlert(describeError(cause));
+      return null;
     } finally {
       setMockBusy(false);
+    }
+  }
+
+  async function changeDeveloperMode(enabled: boolean) {
+    if (mockBusy) return;
+    if (!enabled && (mockState?.enabled !== false || sourceStatus?.mockEnabled)) {
+      const stopped = await runMockCommand("stop_mock");
+      if (!stopped || stopped.enabled) return;
+    }
+    setDeveloperEnabled(enabled);
+    if (!enabled) setPage((current) => current === "developer" ? "system" : current);
+    try {
+      localStorage.setItem(DEVELOPER_KEY, String(enabled));
+    } catch {
+      reportAlert("开发者选项仅在本次会话中生效，无法保存到本机。", "warning");
     }
   }
 
@@ -398,10 +440,10 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
       return;
     }
     setTs6RepairBusy(true);
-    setNotice("");
+    setNotice(null);
     try {
       await invoke("repair_ts6_pairing");
-      setNotice("已清除本地密钥并重新发起连接，请在 TS6 客户端确认授权");
+      showNotice("已重新请求配对，请在 TS6 弹窗中确认授权");
       void invoke<SourceStatus>("get_source_status").then(
         (status) => setSourceStatus(status),
         () => undefined,
@@ -494,17 +536,32 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
               )}
             </button>
           ))}
+          {developerEnabled && (
+            <div className="settings-debug-group" role="group" aria-labelledby="debug-tools">
+              <div id="debug-tools">调试工具</div>
+              <button
+                type="button"
+                className="settings-nav-item"
+                aria-current={page === "developer" ? "page" : undefined}
+                onClick={() => setPage("developer")}
+              >
+                <Code size={16} strokeWidth={1.7} aria-hidden="true" />
+                <span className="settings-nav-label">开发者与调试</span>
+                <span className="settings-nav-badge settings-nav-badge--dev" aria-hidden="true">DEV</span>
+              </button>
+            </div>
+          )}
         </nav>
 
         <div className="settings-quick-card" aria-label="快捷控制">
           <div className="settings-quick-title">快捷控制</div>
           <div className="settings-quick-row">
-            <span>语音悬浮窗显隐</span>
+            <span>显示语音悬浮窗</span>
             <ToggleSwitch
               checked={shared.userVisible}
               disabled={quickDisabled}
               onChange={handleToggleVisible}
-              label="语音悬浮窗显隐"
+              label="显示语音悬浮窗"
             />
           </div>
           <div className="settings-quick-row">
@@ -519,16 +576,10 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
         </div>
       </aside>
 
-      <main className="settings-content">
-        {notice && (
-          <div className="settings-banner settings-banner--ok" role="status">
-            {notice}
-          </div>
-        )}
-
+      <main ref={contentRef} className="settings-content">
         {legacyPluginNotice === "shown" && (
           <div className="settings-banner settings-status-guide">
-            <p className="settings-row-desc" role="status">已连接旧版 TS3 插件（协议 v1）。请升级桥接插件以启用 TS3 多服务器支持。TS6 多服可继续使用。</p>
+            <p className="settings-row-desc" role="status">当前 TS3 插件仅支持一个服务器。升级插件后即可同时显示多个 TS3 服务器，不影响 TS6。</p>
             <button type="button" className="settings-btn" onClick={() => setLegacyPluginNotice("dismissed")}>
               关闭升级提示
             </button>
@@ -539,8 +590,6 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
             config={config}
             windowHandle={windowHandle}
             sourceStatus={sourceStatus}
-            mockState={mockState}
-            mockBusy={mockBusy}
             ts6RepairBusy={ts6RepairBusy}
             onDataSourceModeChange={(mode: DataSourceMode) =>
               updateConfigPatch(createDataSourcePatch({ mode }))
@@ -551,6 +600,17 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
             onSaveTs6Port={(ts6Port) => updateConfigPatch(createDataSourcePatch({ ts6Port }))}
             onTs3PortSaved={syncBridgePort}
             onRepairTs6Pairing={() => void handleRepairTs6Pairing()}
+            onAlert={reportAlert}
+          />
+        )}
+
+        {developerEnabled && page === "developer" && (
+          <DeveloperPage
+            lyricsEnabled={config.overlays.lyrics.enabled}
+            runtime={overlay?.voice ?? null}
+            multiServerEnabled={config.overlays.voice.multiServer.enabled}
+            mockState={mockState}
+            mockBusy={mockBusy}
             onMockPreset={handleMockPreset}
             onMockScript={handleMockScript}
             onMockRandom={handleMockRandom}
@@ -593,6 +653,8 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
         />}
 
         <SystemPage windowHandle={windowHandle} active={page === "system"}
+          developerEnabled={developerEnabled} mockBusy={mockBusy}
+          onDeveloperChange={(enabled) => void changeDeveloperMode(enabled)}
           onAlert={reportAlert} modalOpen={modal !== null} />
 
         {voiceReady ? null : (
@@ -601,6 +663,12 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
           </p>
         )}
       </main>
+      {notice && (
+        <div key={notice.id} className="settings-toast" role="status" aria-atomic="true">
+          <CircleCheck size={16} aria-hidden="true" />
+          <span>{notice.message}</span>
+        </div>
+      )}
       {modal}
     </div>
   );

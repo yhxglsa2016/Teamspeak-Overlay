@@ -529,6 +529,10 @@ mod tests {
         assert_eq!(windows.len(), 2);
         assert_eq!(windows[0]["label"], MAIN);
         assert_eq!(windows[0]["visible"], false);
+        assert_eq!(windows[0]["width"], 860);
+        assert_eq!(windows[0]["height"], 610);
+        assert_eq!(windows[0]["resizable"], false);
+        assert_eq!(windows[0]["maximizable"], false);
         let voice = &windows[1];
         assert_eq!(voice["label"], OVERLAY_VOICE);
         for flag in ["visible", "decorations", "shadow", "focus", "focusable"] {
@@ -551,6 +555,7 @@ mod tests {
             json!([
                 "core:event:allow-listen",
                 "core:event:allow-unlisten",
+                "core:window:allow-available-monitors",
                 "allow-overlay-status",
                 "allow-get-overlay-state",
                 "allow-set-voice-overlay-locked",

@@ -367,7 +367,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
               paddingRight: 0,
             }}
           >
-            <span className="truncate font-medium">语音悬浮窗 · 拖动</span>
+            <span className="truncate font-medium">拖动语音悬浮窗</span>
             <button
               type="button"
               onClick={handleQuickLock}
@@ -377,7 +377,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
               }}
               className="flex shrink-0 items-center justify-center rounded-full bg-white/15 text-[10px] font-medium text-white hover:bg-white/25"
             >
-              锁定穿透
+              锁定位置
             </button>
           </header>
 

@@ -16,9 +16,9 @@
         "label": "main",
         "title": "TeamSpeak 悬浮窗设置",
         "width": 860,
-        "height": 580,
-        "minWidth": 760,
-        "minHeight": 520,
+        "height": 610,
+        "resizable": false,
+        "maximizable": false,
         "center": true,
         "visible": false,
         "backgroundColor": "#202020"

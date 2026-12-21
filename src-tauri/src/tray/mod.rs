@@ -77,15 +77,15 @@ pub struct TrayMenuState {
 pub fn tray_menu_state(user_visible: bool, locked: bool) -> TrayMenuState {
     TrayMenuState {
         visible_label: if user_visible {
-            "隐藏 语音悬浮窗"
+            "隐藏语音悬浮窗"
         } else {
-            "显示 语音悬浮窗"
+            "显示语音悬浮窗"
         },
         visible_checked: user_visible,
         lock_label: if locked {
             "解锁位置"
         } else {
-            "锁定穿透"
+            "锁定位置"
         },
         lock_checked: !locked,
     }
@@ -465,15 +465,15 @@ mod tests {
     #[test]
     fn menu_labels_and_check_state_follow_runtime_flags() {
         let visible_unlocked = tray_menu_state(true, true);
-        assert_eq!(visible_unlocked.visible_label, "隐藏 语音悬浮窗");
+        assert_eq!(visible_unlocked.visible_label, "隐藏语音悬浮窗");
         assert!(visible_unlocked.visible_checked);
         assert_eq!(visible_unlocked.lock_label, "解锁位置");
         assert!(!visible_unlocked.lock_checked);
 
         let hidden_locked = tray_menu_state(false, false);
-        assert_eq!(hidden_locked.visible_label, "显示 语音悬浮窗");
+        assert_eq!(hidden_locked.visible_label, "显示语音悬浮窗");
         assert!(!hidden_locked.visible_checked);
-        assert_eq!(hidden_locked.lock_label, "锁定穿透");
+        assert_eq!(hidden_locked.lock_label, "锁定位置");
         assert!(hidden_locked.lock_checked);
     }
 

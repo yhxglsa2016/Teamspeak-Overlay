@@ -7,6 +7,17 @@ export type LyricsStatus = {
     "connecting" | "selectBot" | "botUnavailable" | "idle" | "paused" |
     "playing" | "reconnecting" | "authenticationRequired";
   hasCredential: boolean;
+  location?: {
+    ready: boolean;
+    locked: boolean;
+    physicalX: number;
+    physicalY: number;
+    width: number;
+    height: number;
+    dpi: number;
+    dragMoves: number;
+    displayChanges: number;
+  };
 };
 
 export function credentialRequest(mode: LyricsOverlayConfig["authMode"], secret: string, username: string) {

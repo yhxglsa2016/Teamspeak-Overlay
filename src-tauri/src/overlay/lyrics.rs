@@ -37,6 +37,7 @@ struct Runtime {
     native_ready: bool,
     creating: bool,
     lock_mode: LyricsLockMode,
+    location: Option<LyricsLocation>,
     status: Option<crate::commands::lyrics::LyricsStatus>,
     projection: Option<Projection>,
 }
@@ -51,6 +52,7 @@ impl Default for Runtime {
             native_ready: false,
             creating: false,
             lock_mode: LyricsLockMode::Linked,
+            location: None,
             status: None,
             projection: None,
         }
@@ -194,6 +196,68 @@ fn reflow_bounds(
     placement(config, monitor, saved)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LyricsLocation {
+    ready: bool,
+    locked: bool,
+    physical_x: i32,
+    physical_y: i32,
+    width: i32,
+    height: i32,
+    dpi: u32,
+    drag_moves: u32,
+    display_changes: u32,
+}
+
+pub(crate) fn settings_status(
+    app: &AppHandle,
+    snapshot: &Snapshot,
+) -> crate::commands::lyrics::LyricsStatus {
+    let location = app.state::<LyricsOverlay>().state().location;
+    crate::commands::lyrics::LyricsStatus::from_snapshot(snapshot, location)
+}
+
+fn notify_settings(app: &AppHandle) {
+    let status = settings_status(app, &app.state::<Arc<LyricsRuntime>>().snapshot());
+    let changed = app
+        .state::<LyricsOverlay>()
+        .state()
+        .status
+        .replace(status.clone())
+        .is_none_or(|previous| previous != status);
+    if changed {
+        let _ = app.emit_to(
+            EventTarget::webview_window(MAIN),
+            "lyrics-status-changed",
+            status,
+        );
+    }
+}
+
+// 仅在窗口线程读取 HWND。机器人播放进度更新复用缓存，不触发窗口查询。
+fn refresh_location(app: &AppHandle) {
+    let manager = app.state::<LyricsOverlay>();
+    if !manager.state().native_ready {
+        return;
+    }
+    let location = native::for_lyrics(native::snapshot)
+        .ok()
+        .map(|window| LyricsLocation {
+            ready: window.ready,
+            locked: window.locked,
+            physical_x: window.x,
+            physical_y: window.y,
+            width: window.width,
+            height: window.height,
+            dpi: window.dpi,
+            drag_moves: window.drag_moves,
+            display_changes: window.recoveries.display,
+        });
+    manager.state().location = location;
+    notify_settings(app);
+}
+
 fn reflow(app: &AppHandle) -> Result<(), String> {
     let config = config(app)?;
     let monitors = enumerate_monitors();
@@ -216,7 +280,9 @@ fn reflow(app: &AppHandle) -> Result<(), String> {
             return Ok(());
         }
         native::set_bounds(bounds)
-    })
+    })?;
+    refresh_location(app);
+    Ok(())
 }
 
 fn commit_drag(app: &AppHandle, rect: PhysicalRect) -> Result<(), String> {
@@ -325,6 +391,7 @@ fn initialize_window(app: &AppHandle, window: &WebviewWindow) -> Result<(), Stri
         }
         Ok(())
     })?;
+    refresh_location(app);
     publish(app)?;
     Ok(())
 }
@@ -385,6 +452,7 @@ pub(crate) fn mark_ready(app: &AppHandle, updates: Channel<LyricsEvent>) -> Resu
     drop(previous);
     if ready {
         native::for_lyrics(|| native::mark_ready(false))?;
+        refresh_location(app);
         publish(app)?;
     }
     Ok(())
@@ -420,7 +488,21 @@ pub(crate) fn set_locked(app: &AppHandle, locked: bool) -> Result<(), String> {
         state.locked = locked;
         state.protectively_hidden = false;
     }
+    if change {
+        refresh_location(app);
+    }
     publish(app)
+}
+
+pub(crate) fn set_settings_locked(app: &AppHandle, locked: bool) -> Result<(), String> {
+    if config(app)?.lock_mode == LyricsLockMode::Linked {
+        let voice = app.state::<super::OverlayManager>();
+        if voice.snapshot()?.voice.locked != locked {
+            voice.set_locked(locked)?;
+        }
+    }
+    // 歌词快捷锁定可与语音暂时不同，即使语音无需切换也要应用歌词目标状态。
+    set_locked(app, locked)
 }
 
 pub(crate) fn voice_lock_changed(app: &AppHandle, locked: bool) {
@@ -537,22 +619,7 @@ pub(crate) fn observe(app: &AppHandle) {
             let handle = app.clone();
             if app
                 .run_on_main_thread(move || {
-                    let runtime = handle.state::<Arc<LyricsRuntime>>();
-                    let snapshot = runtime.snapshot();
-                    let status = crate::commands::lyrics::LyricsStatus::from_snapshot(&snapshot);
-                    let changed = handle
-                        .state::<LyricsOverlay>()
-                        .state()
-                        .status
-                        .replace(status.clone())
-                        .is_none_or(|previous| previous != status);
-                    if changed {
-                        let _ = handle.emit_to(
-                            EventTarget::webview_window(MAIN),
-                            "lyrics-status-changed",
-                            status,
-                        );
-                    }
+                    notify_settings(&handle);
                     log_result(publish(&handle));
                 })
                 .is_err()
@@ -567,6 +634,40 @@ pub(crate) fn observe(app: &AppHandle) {
 mod tests {
     use super::*;
     use crate::{config::AppConfig, sources::lyrics::Phase, window_auth::WindowRole};
+
+    #[test]
+    fn settings_status_exposes_geometry_without_lyrics_text() {
+        let snapshot = Snapshot {
+            visible: true,
+            primary: Some("主歌词".into()),
+            secondary: Some("译文".into()),
+            status: Phase::Playing,
+            has_credential: true,
+        };
+        let location = LyricsLocation {
+            ready: true,
+            locked: false,
+            physical_x: -1500,
+            physical_y: 800,
+            width: 720,
+            height: 100,
+            dpi: 144,
+            drag_moves: 12,
+            display_changes: 1,
+        };
+        let status =
+            crate::commands::lyrics::LyricsStatus::from_snapshot(&snapshot, Some(location));
+        assert_eq!(
+            serde_json::to_value(status).unwrap(),
+            serde_json::json!({
+                "status": "playing", "hasCredential": true,
+                "location": {
+                    "ready": true, "locked": false, "physicalX": -1500, "physicalY": 800,
+                    "width": 720, "height": 100, "dpi": 144, "dragMoves": 12, "displayChanges": 1
+                }
+            })
+        );
+    }
 
     #[test]
     fn visibility_commit_consumes_completed_drag_first() {

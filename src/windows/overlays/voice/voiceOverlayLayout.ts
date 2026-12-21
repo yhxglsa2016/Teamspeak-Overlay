@@ -30,7 +30,7 @@ export interface LogicalRect {
 }
 
 /**
- * 编辑态快捷「锁定穿透」按钮相对悬浮窗左上角的精确逻辑矩形：
+ * 编辑态快捷「锁定位置」按钮相对悬浮窗左上角的精确逻辑矩形：
  * - x = padding(8) + headerWidth(200) - buttonWidth(68) = 140
  * - y = padding(8) + (headerHeight(24) - buttonHeight(20)) / 2 = 10
  */

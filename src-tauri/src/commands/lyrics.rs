@@ -17,11 +17,17 @@ use crate::{
 pub(crate) struct LyricsStatus {
     status: Phase,
     has_credential: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    location: Option<overlay::LyricsLocation>,
 }
 
 impl LyricsStatus {
-    pub(crate) fn from_snapshot(snapshot: &Snapshot) -> Self {
+    pub(crate) fn from_snapshot(
+        snapshot: &Snapshot,
+        location: Option<overlay::LyricsLocation>,
+    ) -> Self {
         Self {
+            location,
             status: snapshot.status,
             has_credential: snapshot.has_credential,
         }
@@ -63,7 +69,7 @@ pub(crate) fn lock_lyrics_overlay(window: WebviewWindow) -> Result<(), String> {
 #[tauri::command]
 pub(crate) fn set_lyrics_overlay_locked(window: WebviewWindow, locked: bool) -> Result<(), String> {
     WindowRole::Main.require(window.label())?;
-    overlay::set_locked(window.app_handle(), locked)
+    overlay::set_settings_locked(window.app_handle(), locked)
 }
 
 #[tauri::command]
@@ -96,7 +102,10 @@ pub(crate) fn get_lyrics_status(
     runtime: State<'_, Arc<LyricsRuntime>>,
 ) -> Result<LyricsStatus, String> {
     WindowRole::Main.require(window.label())?;
-    Ok(LyricsStatus::from_snapshot(&runtime.snapshot()))
+    Ok(overlay::settings_status(
+        window.app_handle(),
+        &runtime.snapshot(),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -173,6 +182,7 @@ mod tests {
         assert!(serde_json::from_value::<CredentialRequest>(extra).is_err());
         let status = LyricsStatus {
             status: Phase::AuthenticationRequired,
+            location: None,
             has_credential: true,
         };
         assert_eq!(

@@ -68,7 +68,7 @@ export function SettingsAlert({
 }) {
   return (
     <SettingsDialog
-      title={tone === "warning" ? "提醒" : "操作或配置异常"}
+      title={tone === "warning" ? "提醒" : "操作未完成"}
       message={message}
       tone={tone}
       onDismiss={onDismiss}
@@ -89,7 +89,7 @@ export function CloseBehaviorDialog({
   return (
     <SettingsDialog
       title="关闭主窗口"
-      message="请选择点击关闭按钮时的行为"
+      message="关闭设置窗口后，要让悬浮窗继续运行吗？"
       onDismiss={onDismiss}
       busy={busy}
       actions={

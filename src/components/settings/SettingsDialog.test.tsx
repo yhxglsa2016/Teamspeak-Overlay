@@ -8,7 +8,7 @@ test("offers both close actions and leaves remembering opt-in", () => {
     <CloseBehaviorDialog busy={false} onDismiss={vi.fn()} onChoose={vi.fn()} />,
   );
   expect(markup).toContain("<dialog");
-  expect(markup).toContain("请选择点击关闭按钮时的行为");
+  expect(markup).toContain("关闭设置窗口后，要让悬浮窗继续运行吗？");
   expect(markup).toContain("最小化到托盘");
   expect(markup).toContain("退出软件");
   expect(markup).toContain("记住我的选择，不再提示");

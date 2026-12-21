@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 
 import type { SourceStatus } from "../../types/voice";
-import { SettingsCard, StatusPill } from "./SettingsControls";
+import { SettingHelp, SettingsCard, StatusPill } from "./SettingsControls";
 import { describeTs3Status, validatePorts } from "./settingsModel";
 import { openTs3PluginDirectory, saveTs3BridgePort } from "./ts3BridgeActions";
 
@@ -48,7 +48,7 @@ export function Ts3BridgeCard({
   return (
     <SettingsCard>
       <div className="settings-card-head">
-        <span className="settings-card-title">TS3 自制插件</span>
+        <span className="settings-card-title">TS3 桥接插件</span>
         <StatusPill model={details.pill} />
       </div>
       <div className="settings-status-guide" role="status">
@@ -57,14 +57,14 @@ export function Ts3BridgeCard({
       <dl className="settings-mock-meta">
         <div><dt>插件版本</dt><dd>{ts3?.pluginVersion ?? "—"}</dd></div>
         <div><dt>Bridge 协议版本</dt><dd>{ts3?.bridgeProtocolVersion ?? "—"}</dd></div>
-        <div><dt>就绪连接</dt><dd>{ts3?.readyConnectionCount ?? "—"}</dd></div>
+        <div><dt>已同步连接数</dt><dd>{ts3?.readyConnectionCount ?? "—"}</dd></div>
         {ts3?.syncing && <div><dt>同步状态</dt><dd>有连接正在同步</dd></div>}
         <div><dt>监听端口</dt><dd>{ts3?.serverListening ? currentPort : "—"}</dd></div>
       </dl>
-      <form className="settings-row settings-bridge-port" onSubmit={(event) => { event.preventDefault(); void save(); }}>
+      <form className="settings-row" onSubmit={(event) => { event.preventDefault(); void save(); }}>
         <div className="settings-row-text">
           <label className="settings-row-title" htmlFor="ts3-port">TS3 Bridge 端口</label>
-          <div className="settings-row-desc">范围 1024 ~ 65535，不能与 TS6 端口相同</div>
+          <SettingHelp title="TS3 Bridge 端口">范围 1024 ~ 65535，不能与 TS6 端口相同</SettingHelp>
         </div>
         <div className="settings-control-cluster">
           <input
@@ -81,12 +81,13 @@ export function Ts3BridgeCard({
           </button>
         </div>
       </form>
-      <div className="settings-row settings-bridge-port">
+      <div className="settings-row">
         <div className="settings-row-text">
-          <div className="settings-row-title">安装插件</div>
-          <div className="settings-row-desc">
+          <div className="settings-row-title">安装插件
+            <SettingHelp title="安装插件">
             双击 <code>ts_overlay_bridge.ts3_plugin</code>。若未关联文件类型，请用 TS3 安装目录中的
             <code>package_inst.exe</code> 打开安装包，然后在 TS3 插件设置中启用。
+            </SettingHelp>
           </div>
         </div>
         <button type="button" className="settings-btn"

@@ -2,9 +2,11 @@ import { invoke } from "@tauri-apps/api/core";
 import type { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
-import { SettingRow, SettingsCard, ToggleSwitch } from "./SettingsControls";
+import { ChevronDown, FolderOpen } from "lucide-react";
+import { SettingRow, SettingsCard, SettingsTabs, ToggleSwitch } from "./SettingsControls";
 import {
   describeLogRotation,
+  formatLogFileSize,
   getDiagnosticsInfo,
   openLogsDirectory,
   type DiagnosticsInfo,
@@ -26,8 +28,8 @@ import {
 } from "./systemSettings";
 
 const ACTIONS = [
-  { setting: "toggleLockHotkey", label: "切换锁定／编辑" },
-  { setting: "toggleVisibilityHotkey", label: "切换显示／隐藏" },
+  { setting: "toggleLockHotkey", label: "锁定或解锁语音悬浮窗" },
+  { setting: "toggleVisibilityHotkey", label: "显示或隐藏语音悬浮窗" },
 ] as const;
 
 interface Recording {
@@ -46,7 +48,12 @@ function allocateRecordingSession() {
   return session;
 }
 
-export function SystemPage({ windowHandle, active, onAlert, modalOpen }: {
+export function SystemPage({
+  windowHandle, active, onAlert, modalOpen, developerEnabled, mockBusy, onDeveloperChange,
+}: {
+  developerEnabled: boolean;
+  mockBusy: boolean;
+  onDeveloperChange: (enabled: boolean) => void;
   windowHandle: WebviewWindow;
   active: boolean;
   onAlert: (message: string, tone?: "error" | "warning") => void;
@@ -251,120 +258,135 @@ export function SystemPage({ windowHandle, active, onAlert, modalOpen }: {
     <div hidden={!active}>
       <header className="settings-page-header">
         <h1 className="settings-page-title">通用与系统</h1>
+        <p className="settings-page-sub">设置启动方式、关闭窗口时的操作和快捷键，或查看诊断日志。</p>
       </header>
       {!status && <p className="settings-row-desc" role="status">正在读取系统设置…</p>}
       {status && (
-        <>
-          <SettingsCard>
-            <SettingRow title="开机自动启动" description="登录 Windows 后自动在托盘运行。">
-              <ToggleSwitch
-                checked={status.config.autoStart}
-                disabled={busy || !!recording}
-                onChange={(value) => void changeSetting({ setting: "autoStart", value })}
-                label="开机自动启动"
-              />
-            </SettingRow>
-            <SettingRow
-              title="关闭窗口时最小化到系统托盘"
-              description={status.config.closeBehaviorRemembered
-                ? "开启时点击关闭会隐藏设置窗口，悬浮窗和数据源继续运行。关闭此开关后，点击关闭会退出软件。"
-                : "首次关闭时会询问。切换此开关可直接保存关闭习惯。"}
-            >
-              <ToggleSwitch
-                checked={status.config.minimizeToTrayOnClose}
-                disabled={busy || !!recording}
-                onChange={(value) => void changeSetting({ setting: "minimizeToTrayOnClose", value })}
-                label="关闭窗口时最小化到系统托盘"
-              />
-            </SettingRow>
-          </SettingsCard>
-          <SettingsCard>
-            <SettingRow title="全局快捷键" description="默认关闭。开启后，已录制的组合键可在应用失焦时操作语音悬浮窗。">
-              <ToggleSwitch
-                checked={status.config.hotkeyEnabled}
-                disabled={busy || !!recording}
-                onChange={(value) => void changeSetting({ setting: "hotkeyEnabled", value })}
-                label="全局快捷键"
-              />
-            </SettingRow>
-            {ACTIONS.map(({ setting, label }) => {
-              const isRecording = recording?.setting === setting;
-              const shortcut = status.config[setting];
-              return (
-                <SettingRow key={setting} title={label} description={shortcut ?? "未设置"}>
-                  <div className="settings-control-cluster">
-                    <button
-                      type="button"
-                      className="settings-btn"
-                      disabled={!recordingReady || busy || (!!recording && !isRecording)}
-                      aria-label={isRecording ? "取消录制" : `${shortcut ? "修改" : "录制"}快捷键 · ${label}`}
-                      onClick={() => isRecording ? releaseRecording(recording.session) : void beginRecording(setting)}
-                    >
-                      {isRecording ? "取消录制" : shortcut ? "修改" : "录制"}
-                    </button>
-                    <button
-                      type="button"
-                      className="settings-btn"
-                      disabled={!shortcut || busy || !!recording}
-                      aria-label={`清空快捷键 · ${label}`}
-                      onClick={() => void changeSetting({ setting, value: null })}
-                    >
-                      清空
-                    </button>
-                  </div>
-                </SettingRow>
-              );
-            })}
-            {recording && <p className="settings-row-desc" role="status">请按下组合键，按 Esc 取消。</p>}
-          </SettingsCard>
-          <SettingsCard>
-            <div className="settings-card-head">
-              <span className="settings-card-title">诊断日志</span>
-            </div>
-            <dl className="settings-mock-meta">
-              <div>
-                <dt>日志目录</dt>
-                <dd>{diagnostics?.logDirectory ?? "%APPDATA%\\TeamSpeakOverlay\\logs"}</dd>
-              </div>
-              <div>
-                <dt>日志级别</dt>
-                <dd>{diagnostics?.logLevel ?? "INFO"}</dd>
-              </div>
-              <div>
-                <dt>轮转策略</dt>
-                <dd>{diagnostics ? describeLogRotation(diagnostics) : "单文件上限 5 MB，最多保留 5 个文件"}</dd>
-              </div>
-              <div>
-                <dt>脱敏保护</dt>
-                <dd>所有日志级别自动过滤敏感凭据</dd>
-              </div>
-            </dl>
-            <div className="settings-status-guide" role="status">
-              <p className="settings-row-desc">
-                结构化分级日志默认输出 INFO 级别，单文件达到 5 MB 后自动轮转并最多保留 5 个文件。写入磁盘前会强制脱敏
-                apiKey、token、tokenDpapi、clientProof、serverProof、authorization、secret 等凭据；INFO
-                默认仅记录昵称、服务器地址与 UID 的长度摘要。
-              </p>
-            </div>
-            <div className="settings-row">
-              <div className="settings-row-text">
-                <div className="settings-row-title">打开日志目录</div>
-                <div className="settings-row-desc">在资源管理器中定位诊断日志文件，便于反馈问题。</div>
-              </div>
-              <div className="settings-control-cluster">
-                <button
-                  type="button"
-                  className="settings-btn"
-                  disabled={openingLogs}
-                  onClick={() => void handleOpenLogsDirectory()}
-                >
-                  {openingLogs ? "正在打开…" : "打开日志目录"}
-                </button>
-              </div>
-            </div>
-          </SettingsCard>
-        </>
+        <SettingsTabs label="通用与系统" labels={["常规与快捷键", "诊断日志"]} onChange={() => {
+          if (currentRecording.current) releaseRecording(currentRecording.current.session);
+        }}>
+          <>
+            <SettingsCard>
+              <SettingRow title="登录 Windows 时自动启动" description="启动后在系统托盘运行。">
+                <ToggleSwitch
+                  checked={status.config.autoStart}
+                  disabled={busy || !!recording}
+                  onChange={(value) => void changeSetting({ setting: "autoStart", value })}
+                  label="登录 Windows 时自动启动"
+                />
+              </SettingRow>
+              <SettingRow
+                title="关闭窗口时最小化到系统托盘"
+                description={status.config.closeBehaviorRemembered
+                  ? "开启后，关闭设置窗口时悬浮窗会继续运行。关闭此选项后，关闭窗口将退出软件。"
+                  : "首次关闭窗口时会询问。也可以在这里提前选择。"}
+              >
+                <ToggleSwitch
+                  checked={status.config.minimizeToTrayOnClose}
+                  disabled={busy || !!recording}
+                  onChange={(value) => void changeSetting({ setting: "minimizeToTrayOnClose", value })}
+                  label="关闭窗口时最小化到系统托盘"
+                />
+              </SettingRow>
+              <SettingRow title="开发者选项" description="开启后，可在「开发者与调试」中模拟频道活动。关闭时会停止模拟。">
+                <ToggleSwitch label="开发者选项" checked={developerEnabled}
+                  disabled={mockBusy || !!recording} onChange={onDeveloperChange} />
+              </SettingRow>
+            </SettingsCard>
+            <SettingsCard>
+              <SettingRow title="全局快捷键" description="开启后，在其他应用中也能用快捷键控制语音悬浮窗。">
+                <ToggleSwitch
+                  checked={status.config.hotkeyEnabled}
+                  disabled={busy || !!recording}
+                  onChange={(value) => void changeSetting({ setting: "hotkeyEnabled", value })}
+                  label="全局快捷键"
+                />
+              </SettingRow>
+              {ACTIONS.map(({ setting, label }) => {
+                const isRecording = recording?.setting === setting;
+                const shortcut = status.config[setting];
+                return (
+                  <SettingRow key={setting} title={label} status={shortcut ?? "未设置"}>
+                    <div className="settings-control-cluster">
+                      <button
+                        type="button"
+                        className="settings-btn"
+                        disabled={!recordingReady || busy || (!!recording && !isRecording)}
+                        aria-label={isRecording ? "取消录制" : `${shortcut ? "修改" : "录制"}快捷键 · ${label}`}
+                        onClick={() => isRecording ? releaseRecording(recording.session) : void beginRecording(setting)}
+                      >
+                        {isRecording ? "取消录制" : shortcut ? "修改" : "录制"}
+                      </button>
+                      <button
+                        type="button"
+                        className="settings-btn"
+                        disabled={!shortcut || busy || !!recording}
+                        aria-label={`清空快捷键 · ${label}`}
+                        onClick={() => void changeSetting({ setting, value: null })}
+                      >
+                        清空
+                      </button>
+                    </div>
+                  </SettingRow>
+                );
+              })}
+              {recording && <p className="settings-row-desc" role="status">请按下组合键，按 Esc 取消。</p>}
+            </SettingsCard>
+          </>
+          <>
+            <DiagnosticsCard info={diagnostics} opening={openingLogs}
+              onOpen={() => void handleOpenLogsDirectory()} />
+          </>
+        </SettingsTabs>
       )}
     </div>
+  );
+}
+
+export function DiagnosticsCard({ info, opening, onOpen }: {
+  info: DiagnosticsInfo | null;
+  opening: boolean;
+  onOpen: () => void;
+}) {
+  const directory = info?.logDirectory ?? "%APPDATA%\\TeamSpeakOverlay\\logs";
+  const location = /appdata[\\/]roaming[\\/]/i.test(directory) ? "AppData\\Roaming" : "%APPDATA%";
+  return (
+    <SettingsCard className="diagnostics-card">
+      <div className="settings-card-head">
+        <h2 className="settings-card-title">诊断日志</h2>
+        <button type="button" className="settings-btn" disabled={opening} onClick={onOpen}>
+          <FolderOpen size={14} aria-hidden="true" />
+          {opening ? "正在打开…" : "打开日志目录"}
+        </button>
+      </div>
+      <dl className="diagnostics-stats">
+        <div><dt>日志级别</dt><dd>{info?.logLevel ?? "—"}</dd></div>
+        <div>
+          <dt>日志保留上限</dt>
+          <dd title={info ? describeLogRotation(info) : undefined}>
+            {info ? `${formatLogFileSize(info.maxFileBytes)} × ${info.maxFiles} 个文件` : "—"}
+          </dd>
+        </div>
+        <div>
+          <dt>脱敏保护</dt>
+          <dd>{!info ? "—" : info.redactionEnabled ? "已自动开启" : "未开启"}</dd>
+        </div>
+        <div><dt>存储位置</dt><dd><code>{location}</code></dd></div>
+      </dl>
+      <details open className="diagnostics-details">
+        <summary>
+          查看日志路径与脱敏规则
+          <span aria-hidden="true"><ChevronDown size={14} /></span>
+        </summary>
+        <div className="diagnostics-body">
+          <p>日志目录　<code>{directory}</code></p>
+          <p>
+            {info?.redactionEnabled
+              ? <>写入磁盘前自动脱敏 <code>apiKey、token、tokenDpapi、clientProof、serverProof、authorization、secret</code> 等凭据。INFO 级别仅记录昵称、服务器地址和 UID 的长度摘要。</>
+              : info ? "当前未开启脱敏保护。" : "暂时无法读取日志配置。"}
+          </p>
+        </div>
+      </details>
+    </SettingsCard>
   );
 }
