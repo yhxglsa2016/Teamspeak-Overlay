@@ -194,14 +194,15 @@ impl Runtime {
 
     fn apply_hotkeys(
         &mut self,
+        previous: Bindings,
         wanted: Bindings,
         save: impl FnOnce() -> Result<(), String>,
         restore_config: impl FnOnce() -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         match &mut self.hotkeys {
-            Ok(hotkeys) => hotkeys.replace(wanted, save, restore_config),
+            Ok(hotkeys) => hotkeys.edit(previous, wanted, save, restore_config),
             Err(error) if wanted != Bindings::default() => Err(error.clone()),
-            Err(_) => save(),
+            Err(_) => save().map(|()| None),
         }
     }
 
@@ -270,9 +271,10 @@ impl Runtime {
         } else {
             Bindings::parse(&config, mode)?
         };
-        self.apply_hotkeys(wanted, || save(&config), || save(&previous))?;
+        let old = Bindings::parse(&previous, self.mode).unwrap_or_default();
+        self.hotkey_error =
+            self.apply_hotkeys(old, wanted, || save(&config), || save(&previous))?;
         self.mode = mode;
-        self.hotkey_error = None;
         Ok(self.status(config))
     }
 }

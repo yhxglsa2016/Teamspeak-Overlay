@@ -276,6 +276,29 @@ impl<B: HotkeyBackend> Hotkeys<B> {
         }
     }
 
+    pub(super) fn edit(
+        &mut self,
+        previous: Bindings,
+        wanted: Bindings,
+        save: impl FnOnce() -> Result<(), String>,
+        restore: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Option<String>, String> {
+        // Previously unavailable shortcuts are retried only after the edit commits.
+        let mut required = wanted;
+        for ((candidate, prior), active) in required.0.iter_mut().zip(previous.0).zip(self.active.0)
+        {
+            if *candidate == prior && active.is_none() {
+                *candidate = None;
+            }
+        }
+        self.replace(required, save, restore)?;
+        Ok(if required == wanted {
+            None
+        } else {
+            self.reconcile(wanted).err()
+        })
+    }
+
     pub(super) fn replace(
         &mut self,
         next: Bindings,
@@ -464,6 +487,53 @@ mod tests {
         assert_eq!(h.backend.active.len(), 4);
         config.toggle_lyrics_visibility_hotkey = Some("ctrl+a".into());
         assert!(Bindings::parse(&config, ControlMode::VoiceOnly).is_err());
+    }
+
+    #[test]
+    fn restored_conflict_does_not_block_editing_an_unrelated_shortcut() {
+        let blocked = key("Ctrl+L");
+        let mut h = Hotkeys::new(FakeOs {
+            occupied: Some(blocked),
+            ..Default::default()
+        });
+        let old = Bindings([Some(key("Ctrl+A")), None, Some(blocked), None]);
+        assert!(h.reconcile(old).is_err());
+        let next = Bindings([Some(key("Ctrl+B")), None, Some(blocked), None]);
+        assert!(h.edit(old, next, || Ok(()), || Ok(())).unwrap().is_some());
+        assert_eq!(h.active, Bindings([Some(key("Ctrl+B")), None, None, None]));
+        assert_eq!(h.backend.active.len(), 1);
+        h.backend.occupied = None;
+        h.reconcile(next).unwrap();
+        assert_eq!(h.active, next);
+    }
+
+    #[test]
+    fn multiple_restored_conflicts_can_be_cleared_one_at_a_time() {
+        let mut h = Hotkeys::new(FakeOs::default());
+        // Negative IDs represent registrations owned by another application.
+        h.backend.active.insert(-1, key("Ctrl+A"));
+        h.backend.active.insert(-2, key("Ctrl+L"));
+        let old = Bindings([Some(key("Ctrl+A")), None, Some(key("Ctrl+L")), None]);
+        assert!(h.reconcile(old).is_err());
+        let remaining = Bindings([None, None, Some(key("Ctrl+L")), None]);
+        assert!(h
+            .edit(old, remaining, || Ok(()), || Ok(()))
+            .unwrap()
+            .is_some());
+        assert!(h
+            .edit(
+                remaining,
+                old,
+                || panic!("must reject before saving"),
+                || Ok(())
+            )
+            .is_err());
+        assert!(h
+            .edit(remaining, Bindings::default(), || Ok(()), || Ok(()))
+            .unwrap()
+            .is_none());
+        assert_eq!(h.active, Bindings::default());
+        assert_eq!(h.backend.active.len(), 2);
     }
 
     #[test]

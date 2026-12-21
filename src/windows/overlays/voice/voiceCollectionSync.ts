@@ -399,7 +399,7 @@ export function subscribeVoiceCollection(
       const revision = event.payload.collectionRevision;
       if (removal && compareDecimalU64(revision, removal.removalCollectionRevision) <= 0) continue;
       if (compareDecimalU64(revision, version.collectionRevision) > 0) {
-        deferred.push(event.kind === "activity" && isPaused() && version.layout.multiServer.enabled
+        deferred.push(event.kind === "activity" && isPaused()
           ? { ...event, silent: true } : event);
         continue;
       }
@@ -451,7 +451,7 @@ export function subscribeVoiceCollection(
       if (compareVoiceGroupCursor(activity, groupCursor) > 0) {
         deferred.push({
           ...event,
-          silent: event.silent || silent || !!state.recovery || (isPaused() && version.layout.multiServer.enabled),
+          silent: event.silent || silent || !!state.recovery || isPaused(),
         });
         continue;
       }
@@ -544,7 +544,7 @@ export function subscribeVoiceCollection(
     }),
     listen(collectionVoiceEvents.activity, (payload) => {
       if ("key" in payload) {
-        const silent = loading || !!groups.get(connectionKeyId(payload.key))?.recovery;
+        const silent = isPaused() || loading || !!groups.get(connectionKeyId(payload.key))?.recovery;
         receive({ kind: "activity", payload, silent });
       }
     }),

@@ -83,10 +83,10 @@ function network(snapshot = collection()) {
 
 const tick = async () => { await new Promise<void>((resolve) => queueMicrotask(resolve)); };
 
-function harness(net = network()) {
+function harness(net = network(), paused?: () => boolean) {
   const states: VoiceCollectionState[] = [];
   const onError = vi.fn();
-  const subscription = subscribeVoiceCollection(net.transport, (state) => states.push(state), onError);
+  const subscription = subscribeVoiceCollection(net.transport, (state) => states.push(state), onError, paused);
   disposers.push(subscription.dispose);
   return {
     ...net, ...subscription, states, onError,
@@ -329,6 +329,22 @@ describe("集合语音 IPC", () => {
     await vi.advanceTimersByTimeAsync(5000);
     expect(h.latest().collection?.groups).toEqual([b]);
     expect(h.getCollection).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])("隐藏时收到的动态不会在重显后补播，多服 %s", async (enabled) => {
+    let paused = false;
+    const snapshot = collection("9", [a]);
+    snapshot.layout = { ...layout, multiServer: { ...layout.multiServer, enabled } };
+    const h = harness(network(snapshot), () => paused);
+    await h.ready;
+    paused = true;
+    h.emit(events.activity, activity(a, "1"));
+    paused = false;
+    h.emit(events.delta, delta(a, "1"));
+    expect(h.latest().activities.size).toBe(0);
+    h.emit(events.delta, delta(a, "2"));
+    h.emit(events.activity, activity(a, "2"));
+    expect(h.latest().activities.get("ts6:1")?.map(({ sequence }) => sequence)).toEqual(["2"]);
   });
 
   it("新增组和局部重拉分别以各自基线建立静默水位", async () => {

@@ -85,6 +85,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
   const [mockBusy, setMockBusy] = useState(false);
   const [ts6RepairBusy, setTs6RepairBusy] = useState(false);
   const [overlayBusy, setOverlayBusy] = useState(false);
+  const [lyricsModeBusy, setLyricsModeBusy] = useState(false);
   const [lyricsBusy, setLyricsBusy] = useState(false);
   const [lyricsStatus, setLyricsStatus] = useState<LyricsStatus>();
   const [alerts, setAlerts] = useState<{ message: string; tone: "error" | "warning" }[]>([]);
@@ -173,7 +174,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
       applyMergedConfigResponse(fresh);
     } catch (cause) {
       try {
-        applyConfig(await invoke<AppConfig>("get_config"));
+        applyMergedConfigResponse(await invoke<AppConfig>("get_config"));
         reportAlert(describeError(cause));
       } catch (refreshCause) {
         reportAlert(describeError(cause) + "\n刷新配置失败：" + describeError(refreshCause));
@@ -184,8 +185,13 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
   function updateConfigPatch(patch: AppConfigPatch) {
     const current = configRef.current;
     if (!current) return;
-    applyConfig(applyConfigPatch(current, patch));
-    patchSchedulerRef.current?.enqueue(patch);
+    const transition = patchSchedulerRef.current?.enqueue(patch);
+    if (transition) {
+      setLyricsModeBusy(true);
+      void transition.finally(() => setLyricsModeBusy(false));
+    } else {
+      applyConfig(applyConfigPatch(current, patch));
+    }
   }
 
   function syncBridgePort(port: number) {
@@ -545,7 +551,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
   const shared = deriveSharedOverlayStatus(overlay?.voice ?? null, config);
   const lyricsControls: LyricsControls = {
     status: lyricsStatus,
-    busy: lyricsBusy || (overlayBusy && config.overlays.lyrics.lockMode === "linked"),
+    busy: lyricsBusy || lyricsModeBusy || overlayBusy,
     onVisible: (visible) => void runLyricsAction({ visible }),
     onLocked: (locked) => void runLyricsAction({ locked }),
   };
@@ -596,7 +602,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
           )}
         </nav>
 
-        <QuickControls voice={shared} voiceDisabled={overlayBusy || !voiceReady}
+        <QuickControls voice={shared} voiceDisabled={overlayBusy || lyricsModeBusy || !voiceReady}
           onVoiceVisible={handleToggleVisible} onVoiceLocked={handleToggleLocked}
           lyrics={config.overlays.lyrics} controls={lyricsControls} />
       </aside>
@@ -649,7 +655,7 @@ export function MainWindow({ windowHandle }: { windowHandle: WebviewWindow }) {
           <VoiceOverlayPage
             config={config}
             overlay={overlay}
-            busy={overlayBusy}
+            busy={overlayBusy || lyricsModeBusy}
             onSetVisible={handleToggleVisible}
             onSetLocked={handleToggleLocked}
             onResetPosition={handleResetPosition}

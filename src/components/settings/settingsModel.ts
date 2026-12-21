@@ -339,7 +339,7 @@ function defaultClearTimeout(handle: unknown): void {
  * 连续字段补丁合并与防抖队列：
  * - 同一时间窗口内多次输入（如连续拖动滑块）合并为单个最新补丁；
  * - 通过 Promise 链串行提交，避免前一次写盘尚未返回时覆盖后续输入；
- * - `peekUnconfirmed()` 暴露尚未全部确认的本地补丁，供响应返回时叠加乐观状态。
+ * - `peekUnconfirmed()` 暴露当前提交之后排队的乐观补丁，供响应返回时叠加乐观状态。
  */
 export class ConfigPatchScheduler {
   private readonly delayMs: number;
@@ -347,10 +347,9 @@ export class ConfigPatchScheduler {
   private readonly setTimeoutFn: (callback: () => void, delayMs: number) => unknown;
   private readonly clearTimeoutFn: (handle: unknown) => void;
   private pending: AppConfigPatch | null = null;
-  private unconfirmed: AppConfigPatch | null = null;
+  private readonly queued: AppConfigPatch[] = [];
   private timer: unknown = null;
   private chain: Promise<void> = Promise.resolve();
-  private outstanding = 0;
   private disposed = false;
 
   constructor(options: ConfigPatchSchedulerOptions) {
@@ -360,11 +359,17 @@ export class ConfigPatchScheduler {
     this.clearTimeoutFn = options.clearTimeout ?? defaultClearTimeout;
   }
 
-  enqueue(patch: AppConfigPatch): void {
+  enqueue(patch: AppConfigPatch): Promise<void> | undefined {
     if (this.disposed || isEmptyConfigPatch(patch)) return;
     const normalized = mergeConfigPatch(null, patch);
+    const lyrics = normalized.overlays?.lyrics;
+    // 每次切换都可能同步锁定状态，不能合并或提前显示尚未保存的控制范围。
+    if (lyrics?.enabled !== undefined || lyrics?.lockMode !== undefined) {
+      this.flush();
+      this.schedule(normalized, false);
+      return this.whenIdle();
+    }
     this.pending = mergeConfigPatch(this.pending, normalized);
-    this.unconfirmed = mergeConfigPatch(this.unconfirmed, normalized);
     if (this.timer === null) {
       this.timer = this.setTimeoutFn(() => {
         this.timer = null;
@@ -381,23 +386,25 @@ export class ConfigPatchScheduler {
     const patch = this.pending;
     this.pending = null;
     if (!patch || this.disposed) return;
-    this.outstanding += 1;
+    this.schedule(patch, true);
+  }
+
+  private schedule(patch: AppConfigPatch, optimistic: boolean): void {
+    if (optimistic) this.queued.push(patch);
     this.chain = this.chain.then(async () => {
+      // 当前提交的结果以服务端响应为准，后续响应也不能重新叠加失败的补丁。
+      if (optimistic) this.queued.shift();
       try {
         await this.submit(patch);
       } catch {
         // submit 负责错误提示与配置刷新，队列继续处理后续补丁
-      } finally {
-        this.outstanding -= 1;
-        if (this.outstanding === 0 && this.pending === null) {
-          this.unconfirmed = null;
-        }
       }
     });
   }
 
   peekUnconfirmed(): AppConfigPatch | null {
-    return this.unconfirmed;
+    const queued = this.queued.reduce<AppConfigPatch | null>(mergeConfigPatch, null);
+    return this.pending ? mergeConfigPatch(queued, this.pending) : queued;
   }
 
   whenIdle(): Promise<void> {
@@ -417,7 +424,7 @@ export class ConfigPatchScheduler {
       this.timer = null;
     }
     this.pending = null;
-    this.unconfirmed = null;
+    this.queued.length = 0;
   }
 }
 
@@ -603,11 +610,17 @@ export function describeActiveSource(status: SourceStatus | null): ActiveSourceM
         tone: "ok",
       };
     case "none":
+      if (status.mode !== "auto" && !status[status.mode].ready) {
+        return {
+          kind: "none", label: "未连接", tone: "off",
+          detail: `正在等待 ${status.mode.toUpperCase()} 就绪。手动模式不会自动切换客户端。`,
+        };
+      }
       return {
         kind: "none",
         label: "未连接",
-        detail: status.ts6.ready
-          ? "TS6 已连接，但目前没有显示其频道。手动模式不会自动切换客户端。"
+        detail: status.ts6.ready || status.ts3.ready
+          ? "客户端已就绪，暂无可显示的频道。请检查连接列表中的显示设置。"
           : "暂无可显示的频道。请在「客户端设置」中检查连接，并在客户端加入服务器。",
         tone: "off",
       };

@@ -735,6 +735,8 @@ impl Driver {
         if current != self.projected_current.as_ref() {
             if let Some(key) = current {
                 store.set_current_voice_connection(key)?;
+            } else {
+                store.clear_current_voice_connection(ConnectionSource::Ts6)?;
             }
             self.projected_current = current.cloned();
         }
@@ -1336,6 +1338,54 @@ mod tests {
             payload["apiKey"] = json!(key);
         }
         json!({"type": "auth", "status": {"code": 0, "message": "ok"}, "payload": payload})
+    }
+
+    #[test]
+    fn cleared_current_hint_restores_first_ready_connection() {
+        let (store, coordinator, _) = setup_coordinator(DataSourceMode::Ts6, PreferredSource::Ts6);
+        coordinator
+            .apply_voice_config(
+                DataSourceMode::Ts6,
+                PreferredSource::Ts6,
+                Default::default(),
+            )
+            .unwrap();
+        let directory = TestDirectory::new().unwrap();
+        let mut driver = Driver::new(
+            coordinator,
+            test_auth_config(5899),
+            Ts6ApiKeyStore::in_directory(directory.path()),
+            Arc::new(AtomicU16::new(5899)),
+        );
+        driver.active_gen = Some(1);
+        driver.auth_state.state = Ts6AuthState::Authenticated;
+        let mut send = |frame: Value| {
+            driver.handle_frame(Ts6Frame {
+                connection_gen: 1,
+                payload: frame.to_string(),
+            })
+        };
+        let mut auth = auth_ready_frame(None, 1, (1, "Self A"), (2, "Peer A"), (4, "A"));
+        auth["payload"]["connections"].as_array_mut().unwrap().push(
+            auth_ready_frame(None, 2, (1, "Self B"), (2, "Peer B"), (4, "B"))["payload"]
+                ["connections"][0]
+                .take(),
+        );
+        send(auth);
+        for (id, expected) in [
+            (json!(2), "B"),
+            (json!(0), "A"),
+            (json!(2), "B"),
+            (Value::Null, "A"),
+        ] {
+            send(json!({"type":"currentConnectionIdChanged","payload":{"connectionId":id}}));
+            let snapshot = store.collection_snapshot().unwrap();
+            assert_eq!(snapshot.groups.len(), 1);
+            assert_eq!(
+                snapshot.groups[0].snapshot.channel_name.as_deref(),
+                Some(expected)
+            );
+        }
     }
 
     #[test]

@@ -913,6 +913,19 @@ impl VoiceStateStore {
         Ok(true)
     }
 
+    pub(crate) fn clear_current_voice_connection(
+        &self,
+        source: ConnectionSource,
+    ) -> Result<(), StoreError> {
+        let mut state = self.lock()?;
+        if let Some(policy) = &mut state.connections.managed {
+            policy.arbiter.clear_current(source);
+            self.reproject(&mut state, ProjectionChange::Passive, None, None)?;
+            self.publish_connection_status(&mut state);
+        }
+        Ok(())
+    }
+
     fn reproject(
         &self,
         state: &mut State,

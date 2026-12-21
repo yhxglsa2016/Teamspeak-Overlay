@@ -390,6 +390,24 @@ test("coalesces continuous slider patches within the debounce window and submits
   ]);
 });
 
+test("歌词模式保存时不重新叠加先前写入失败的补丁", async () => {
+  const pending: (AppConfigPatch | null)[] = [];
+  const scheduler = new ConfigPatchScheduler({
+    submit: (patch) => {
+      pending.push(scheduler.peekUnconfirmed());
+      if (patch.dataSource) throw new Error("写入失败");
+    },
+  });
+  scheduler.enqueue(createDataSourcePatch({ mode: "ts3" }));
+  const transition = scheduler.enqueue({ overlays: { lyrics: { enabled: true } } });
+  const later = createVoicePatch({ scale: 1.25 });
+  scheduler.enqueue(later);
+  scheduler.flush();
+  await transition;
+  await scheduler.whenIdle();
+  expect(pending).toEqual([later, later, null]);
+});
+
 test("hands the unsent settings patch to shutdown while allowing older saves to finish", async () => {
   const submitted: AppConfigPatch[] = [];
   const releaseHolder = { release: () => {} };
@@ -720,6 +738,26 @@ test("describes active data source independently from TS6 auth state", () => {
   );
   expect(none).toMatchObject({ kind: "none", label: "未连接", tone: "off" });
   expect(none.detail).toContain("不会自动切换");
+  expect(none.detail).toContain("正在等待 TS3");
+  expect(describeActiveSource(makeSourceStatus({ mode: "ts6", activeSource: "none" })).detail)
+    .toContain("正在等待 TS6");
+});
+
+test("歌词模式逐次提交，失败的切换不影响后续操作范围", async () => {
+  const submitted: string[] = [];
+  const scheduler = new ConfigPatchScheduler({
+    submit: async (patch) => {
+      const mode = patch.overlays?.lyrics?.lockMode;
+      if (mode) submitted.push(mode);
+      if (mode === "linked") throw new Error("写入失败");
+    },
+  });
+  const first = scheduler.enqueue({ overlays: { lyrics: { lockMode: "linked" } } });
+  const second = scheduler.enqueue({ overlays: { lyrics: { lockMode: "independent" } } });
+  expect(first).toBeInstanceOf(Promise);
+  expect(scheduler.peekUnconfirmed()).toBeNull();
+  await second;
+  expect(submitted).toEqual(["linked", "independent"]);
 });
 
 test("describes mock runtime state including script, preset and session", () => {

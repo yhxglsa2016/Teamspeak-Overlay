@@ -626,10 +626,16 @@ fn sync_config(app: &AppHandle) -> Result<(), String> {
         let app = app.clone();
         // WebView2 creation runs outside the UI callback. HWND initialization is dispatched back.
         tauri::async_runtime::spawn_blocking(move || {
+            if crate::is_shutting_down(&app) {
+                return;
+            }
             let window = build_window(&app);
             let handle = app.clone();
             let _ = app.run_on_main_thread(move || {
                 handle.state::<LyricsOverlay>().state().creating = false;
+                if crate::is_shutting_down(&handle) {
+                    return;
+                }
                 log_result(window.and_then(|window| initialize_window(&handle, &window)));
             });
         });
@@ -643,6 +649,9 @@ fn sync_config(app: &AppHandle) -> Result<(), String> {
 pub(crate) fn schedule_config(app: &AppHandle) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
+        if crate::is_shutting_down(&handle) {
+            return;
+        }
         crate::system::SystemIntegration::sync_mode(&handle);
         log_result(sync_config(&handle));
     });

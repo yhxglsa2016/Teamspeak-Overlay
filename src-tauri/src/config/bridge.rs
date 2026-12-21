@@ -530,7 +530,7 @@ struct EventRoute {
     next_generation: u64,
     active_generation: Option<u64>,
     closed: bool,
-    paused: bool,
+    requested_mode: Option<super::model::DataSourceMode>,
 }
 
 /// TS3 Bridge 监听生命周期与配置事务控制器。
@@ -579,11 +579,11 @@ impl BridgeRuntime {
     }
 
     pub fn start(&mut self, config: &AppConfig) -> Result<(), BridgeConfigError> {
+        self.route
+            .lock()
+            .map_err(|_| BridgeConfigError::RuntimeUnavailable)?
+            .requested_mode = Some(config.data_source.mode);
         if !config.data_source.mode.listens_ts3() {
-            self.route
-                .lock()
-                .map_err(|_| BridgeConfigError::RuntimeUnavailable)?
-                .paused = true;
             return Ok(());
         }
         let mut active = self
@@ -604,10 +604,10 @@ impl BridgeRuntime {
             if route.closed {
                 return Err(BridgeConfigError::RuntimeUnavailable);
             }
-            if route.paused == paused {
+            if route.requested_mode == Some(config.data_source.mode) {
                 return Ok(());
             }
-            route.paused = paused;
+            route.requested_mode = Some(config.data_source.mode);
             if paused {
                 route.active_generation = None;
                 (self.sink)(BridgeEvent::Stopped);
@@ -1098,6 +1098,26 @@ mod tests {
         runtime.sync_mode(&config).await?;
         let _resumed = connect_port(port).await;
         assert_eq!(fs::read(runtime.ini_path())?, ini);
+        runtime.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_resume_can_retry_after_port_is_released(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::config::model::DataSourceMode;
+        let directory = TestDirectory::new()?;
+        let port = allocate_test_port(&[])?;
+        let mut config = config_with_bridge_port(port);
+        config.data_source.mode = DataSourceMode::Ts6;
+        let runtime = BridgeRuntime::initialize_in(directory.path(), &config, |_| {})?;
+        let other = StdTcpListener::bind(("127.0.0.1", port))?;
+        config.data_source.mode = DataSourceMode::Auto;
+        assert!(runtime.sync_mode(&config).await.is_err());
+        drop(other);
+        config.data_source.mode = DataSourceMode::Ts3;
+        runtime.sync_mode(&config).await?;
+        assert!(runtime.active.lock().await.is_some());
         runtime.shutdown().await;
         Ok(())
     }
