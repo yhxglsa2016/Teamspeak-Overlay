@@ -707,6 +707,17 @@ test("describes all nine TS6 auth states with badges guidance and repair state",
   });
 });
 
+test("TS6 自动重连只切换徽章，指引不随错误信息变化", () => {
+  const offline = describeTs6Status(makeSourceStatus());
+  const retry = describeTs6Status(makeSourceStatus({
+    ts6: { authState: "connecting", lastError: "连接超时" },
+  }));
+  expect(retry.guidance).toBe(offline.guidance);
+  expect(retry.pill.label).not.toBe(offline.pill.label);
+  expect(retry.lastError).toBe("连接超时");
+  expect(retry.guidance).not.toContain("连接超时");
+});
+
 test("客户端设置使用中文授权状态，已授权和频道同步分开显示", () => {
   expect(TS6_AUTH_LABELS.disconnected).toBe("未连接");
   expect(TS6_AUTH_LABELS.awaiting_approval).toBe("等待确认");

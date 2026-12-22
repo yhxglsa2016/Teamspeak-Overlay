@@ -65,10 +65,14 @@ test.each([
 
 test("shows the runtime port, authenticated version and Windows installation controls", () => {
   const markup = render({ pluginAuthenticated: true, pluginVersion: "1.2.3", bridgeProtocolVersion: 2, ready: true }, "ts3");
-  expect(markup).toContain("<dt>监听端口</dt><dd>23580</dd>");
-  expect(markup).toContain("<dt>插件版本</dt><dd>1.2.3</dd>");
+  expect(markup).toContain('aria-label="TS3 · 连接详情"');
+  const dialog = markup.match(/<dialog[^>]*>.*?<\/dialog>/s)?.[0] ?? "";
+  expect(dialog).not.toMatch(/<dialog[^>]* open/);
+  expect(markup.replace(dialog, "")).not.toContain("插件版本");
+  expect(dialog).toContain("<dt>监听端口</dt><dd>23580</dd>");
+  expect(dialog).toContain("<dt>插件版本</dt><dd>1.2.3</dd>");
   expect(markup).toContain('value="23580"');
-  expect(markup).toContain("<dt>Bridge 协议版本</dt><dd>2</dd>");
+  expect(dialog).toContain("<dt>Bridge 协议版本</dt><dd>2</dd>");
   expect(markup).toContain("语音悬浮窗正在使用 TS3");
   expect(markup).toContain("打开插件目录");
   expect(markup).toContain("package_inst.exe");
@@ -101,6 +105,7 @@ test("仅 TS6 时隐藏 TS3 的旧错误和端口操作，保留插件目录入�
   const markup = render({ lastError: "监听失败" }, "none", "ts6");
   expect(markup).toContain("已暂停");
   expect(markup).not.toContain("监听异常");
+  expect(markup).not.toContain("连接详情");
   expect(markup).not.toContain("保存端口");
   expect(markup).toContain("打开插件目录");
 });

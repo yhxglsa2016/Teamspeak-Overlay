@@ -491,17 +491,16 @@ export function ts6StatusGuidance(status: SourceStatus): string {
   const { authState, inServer, ready } = status.ts6;
   switch (authState) {
     case "disconnected":
-      return t("请在 TS6 的 Settings → Remote Apps 中启用本地连接，并确认两边的端口一致。");
     case "connecting":
-      return t("正在连接 TS6。请确认客户端已启动，并在 Settings → Remote Apps 中启用了本地连接。");
+      return t("请启动 TS6，在 Settings → Remote Apps 开启本地连接。");
     case "authenticating":
       return t("正在验证 TS6 连接，请稍候。");
     case "awaiting_approval":
       return t("请在 TS6 弹窗中点击「允许」，完成授权。");
     case "authenticated":
-      return t("授权成功。加入 TS6 服务器后，悬浮窗会自动同步频道成员。");
+      return t("授权成功，请在 TS6 中加入服务器。");
     case "synchronizing":
-      return t("正在同步频道成员和发言状态。同步完成后才会显示进出提示。");
+      return t("正在同步频道成员和发言状态。");
     case "ready":
       if (ready) {
         if (activeSources(status).includes("ts6")) {
@@ -517,9 +516,9 @@ export function ts6StatusGuidance(status: SourceStatus): string {
       }
       return t("请在 TS6 中加入服务器，随后会自动同步频道成员。");
     case "rejected":
-      return t("授权被拒绝或已撤销，已停止自动重试。请点击「重新配对」。");
+      return t("已停止自动重试，请点击「重新配对」。");
     case "incompatible":
-      return t("当前 TS6 版本或返回的数据不兼容。请更新 TS6 后重新配对。");
+      return t("版本或数据不兼容，请更新 TS6 后重新配对。");
   }
 }
 
@@ -533,7 +532,7 @@ export function describeTs6Status(
     return {
       pill: { label: paused ? t("已暂停") : t("读取中"), tone: "off" },
       guidance: paused
-        ? t("当前选择「仅 TS3」，已暂停 TS6 连接。已有配对信息和端口设置会保留。")
+        ? t("仅使用 TS3，已暂停 TS6 连接。到「连接概览」选择「自动」可恢复。")
         : t("正在读取 TS6 Remote Apps 状态…"),
       inServer: null,
       ready: null,
@@ -634,7 +633,7 @@ export function describeTs3Status(status: SourceStatus | null, mode = status?.mo
 } {
   if (mode === "ts6") return {
     pill: { label: t("已暂停"), tone: "off" },
-    guidance: t("当前选择「仅 TS6」，已暂停 TS3 监听。切回「自动」或「仅 TS3」后恢复监听。"),
+    guidance: t("当前仅使用 TS6。到「连接概览」选择「自动」可恢复 TS3。"),
   };
   if (!status) return { pill: { label: t("读取中"), tone: "off" }, guidance: t("正在读取 Bridge 状态。") };
   const ts3 = status.ts3;

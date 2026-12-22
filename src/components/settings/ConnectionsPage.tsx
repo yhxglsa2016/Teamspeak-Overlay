@@ -1,3 +1,4 @@
+import { ConnectionDetails } from "./SettingsDialog";
 import { t, localize } from "../../i18n";
 import type { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { useEffect, useState } from "react";
@@ -121,35 +122,31 @@ export function ConnectionsPage({
                 <span className="settings-card-title">TS6 Remote Apps</span>
                 <StatusPill model={ts6Pill} />
               </div>
-              <div className="settings-status-guide" role="status">
-                <p className="settings-row-desc">{ts6Details.guidance}</p>
-                {ts6Details.lastError && (
-                  <button type="button" className="settings-btn"
-                    onClick={() => onAlert(ts6Details.lastError ?? "", "warning")}>
-                    {t("查看连接诊断")}
-                  </button>
-                )}
-                {ts6Details.repair.showRevokeHint && (
-                  <p className="settings-revoke-hint">{t(TS6_REVOKE_GUIDANCE)}</p>
+              <div className="connection-guide">
+                <p className="settings-row-desc" role="status">{ts6Details.guidance}</p>
+                {!ts6Paused && (
+                  <ConnectionDetails client="TS6" guidance={ts6Details.guidance} error={ts6Details.lastError}>
+                    <div>
+                      <dt>{t("服务器")}</dt>
+                      <dd>{ts6Details.inServer === null ? "—" : ts6Details.inServer ? t("已加入") : t("未加入")}</dd>
+                    </div>
+                    <div>
+                      <dt>{t("频道同步")}</dt>
+                      <dd>{ts6Details.ready === null ? "—" : ts6Details.ready ? t("已完成") : t("未完成")}</dd>
+                    </div>
+                    <div><dt>{t("已同步连接数")}</dt><dd>{sourceStatus?.ts6.readyConnectionCount ?? "—"}</dd></div>
+                    {sourceStatus?.ts6.syncing && <div><dt>{t("同步状态")}</dt><dd>{t("有连接正在同步")}</dd></div>}
+                    <div>
+                      <dt>{t("授权状态")}</dt>
+                      <dd>{sourceStatus ? localize(TS6_AUTH_LABELS[sourceStatus.ts6.authState]) : "—"}</dd>
+                    </div>
+                  </ConnectionDetails>
                 )}
               </div>
+              {ts6Details.repair.showRevokeHint && (
+                <p className="settings-revoke-hint">{t(TS6_REVOKE_GUIDANCE)}</p>
+              )}
               {!ts6Paused && <>
-                <dl className="settings-mock-meta">
-                  <div>
-                    <dt>{t("服务器")}</dt>
-                    <dd>{ts6Details.inServer === null ? "—" : ts6Details.inServer ? t("已加入") : t("未加入")}</dd>
-                  </div>
-                  <div>
-                    <dt>{t("频道同步")}</dt>
-                    <dd>{ts6Details.ready === null ? "—" : ts6Details.ready ? t("已完成") : t("未完成")}</dd>
-                  </div>
-                  <div><dt>{t("已同步连接数")}</dt><dd>{sourceStatus?.ts6.readyConnectionCount ?? "—"}</dd></div>
-                  {sourceStatus?.ts6.syncing && <div><dt>{t("同步状态")}</dt><dd>{t("有连接正在同步")}</dd></div>}
-                  <div>
-                    <dt>{t("授权状态")}</dt>
-                    <dd>{sourceStatus ? localize(TS6_AUTH_LABELS[sourceStatus.ts6.authState]) : "—"}</dd>
-                  </div>
-                </dl>
                 <div className="settings-row">
                   <div className="settings-row-text">
                     <div className="settings-row-title">{t("Remote Apps 端口")} <SettingHelp title={t("Remote Apps 端口")}>{t("范围 1024 ~ 65535，不可与 TS3 Bridge 端口相同")}</SettingHelp>

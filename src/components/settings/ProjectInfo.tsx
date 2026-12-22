@@ -1,6 +1,6 @@
 import { t } from "../../i18n";
 import { invoke } from "@tauri-apps/api/core";
-import { AudioLines, ExternalLink } from "lucide-react";
+import { ExternalLink } from "lucide-react";
 import type { ReactNode } from "react";
 import { author, version } from "../../../package.json";
 import appIcon from "../../../src-tauri/icons/64x64.png";
@@ -20,9 +20,7 @@ export async function openProjectLink(target: ProjectTarget, onAlert: ProjectPro
 export function SettingsBrand({ onAlert }: ProjectProps) {
   return (
     <div className="settings-brand">
-      <span className="settings-brand-mark">
-        <AudioLines size={15} strokeWidth={2} aria-hidden="true" />
-      </span>
+      <img className="settings-brand-mark" src={appIcon} alt="" width={24} height={24} />
       <span>TeamSpeak Overlay</span>
       <button type="button" className="settings-github" aria-label={t("访问 GitHub 项目主页")}
         title={t("访问 GitHub 项目主页")} onClick={() => void openProjectLink("repository", onAlert)} />

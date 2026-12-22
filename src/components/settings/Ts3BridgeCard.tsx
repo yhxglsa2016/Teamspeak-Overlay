@@ -1,3 +1,4 @@
+import { ConnectionDetails } from "./SettingsDialog";
 import { t } from "../../i18n";
 import { useEffect, useState } from "react";
 
@@ -54,17 +55,19 @@ export function Ts3BridgeCard({
         <span className="settings-card-title">{t("TS3 桥接插件")}</span>
         <StatusPill model={details.pill} />
       </div>
-      <div className="settings-status-guide" role="status">
-        <p className="settings-row-desc">{details.guidance}</p>
+      <div className="connection-guide">
+        <p className="settings-row-desc" role="status">{details.guidance}</p>
+        {mode !== "ts6" && (
+          <ConnectionDetails client="TS3" guidance={details.guidance} error={ts3?.lastError}>
+            <div><dt>{t("插件版本")}</dt><dd>{ts3?.pluginVersion ?? "—"}</dd></div>
+            <div><dt>{t("Bridge 协议版本")}</dt><dd>{ts3?.bridgeProtocolVersion ?? "—"}</dd></div>
+            <div><dt>{t("已同步连接数")}</dt><dd>{ts3?.readyConnectionCount ?? "—"}</dd></div>
+            {ts3?.syncing && <div><dt>{t("同步状态")}</dt><dd>{t("有连接正在同步")}</dd></div>}
+            <div><dt>{t("监听端口")}</dt><dd>{ts3?.serverListening ? currentPort : "—"}</dd></div>
+          </ConnectionDetails>
+        )}
       </div>
       {mode !== "ts6" && <>
-        <dl className="settings-mock-meta">
-          <div><dt>{t("插件版本")}</dt><dd>{ts3?.pluginVersion ?? "—"}</dd></div>
-          <div><dt>{t("Bridge 协议版本")}</dt><dd>{ts3?.bridgeProtocolVersion ?? "—"}</dd></div>
-          <div><dt>{t("已同步连接数")}</dt><dd>{ts3?.readyConnectionCount ?? "—"}</dd></div>
-          {ts3?.syncing && <div><dt>{t("同步状态")}</dt><dd>{t("有连接正在同步")}</dd></div>}
-          <div><dt>{t("监听端口")}</dt><dd>{ts3?.serverListening ? currentPort : "—"}</dd></div>
-        </dl>
         <form className="settings-row" onSubmit={(event) => { event.preventDefault(); void save(); }}>
           <div className="settings-row-text">
             <label className="settings-row-title" htmlFor="ts3-port">{t("TS3 Bridge 端口")}</label>

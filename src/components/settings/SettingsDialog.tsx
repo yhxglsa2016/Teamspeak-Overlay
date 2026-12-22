@@ -10,10 +10,11 @@ interface SettingsDialogProps {
   children?: ReactNode;
   tone?: "error" | "warning";
   busy?: boolean;
+  open?: boolean;
 }
 
 function SettingsDialog({
-  title, message, onDismiss, actions, children, tone, busy = false,
+  title, message, onDismiss, actions, children, tone, busy = false, open = true,
 }: SettingsDialogProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const titleId = useId();
@@ -21,10 +22,11 @@ function SettingsDialog({
   const Icon = tone === "warning" ? TriangleAlert : CircleAlert;
 
   useEffect(() => {
+    if (!open) return;
     const modal = dialog.current;
     modal?.showModal();
     return () => modal?.close();
-  }, []);
+  }, [open]);
 
   return (
     <dialog
@@ -57,6 +59,28 @@ function SettingsDialog({
         <footer className="settings-dialog-actions">{actions}</footer>
       </div>
     </dialog>
+  );
+}
+
+export function ConnectionDetails({ client, guidance, error, children }: {
+  client: "TS6" | "TS3";
+  guidance: string;
+  error?: string | null;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const title = `${client} · ${t("连接详情")}`;
+  const close = () => setOpen(false);
+  return (
+    <>
+      <button type="button" className="settings-btn" aria-haspopup="dialog"
+        aria-label={title} onClick={() => setOpen(true)}>{t("连接详情")}</button>
+      <SettingsDialog open={open} title={title} message={guidance} onDismiss={close}
+        actions={<button type="button" className="settings-btn" onClick={close}>{t("知道了")}</button>}>
+        <dl className="connection-facts">{children}</dl>
+        {error && <p><strong>{t("最近错误")}</strong><br />{localizeError(error)}</p>}
+      </SettingsDialog>
+    </>
   );
 }
 
