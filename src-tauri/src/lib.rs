@@ -533,6 +533,21 @@ mod tests {
     }
 
     #[test]
+    fn nsis_offers_both_ui_languages_with_chinese_fallback() {
+        let config: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let nsis = &config["bundle"]["windows"]["nsis"];
+        let languages = nsis["languages"].as_array().unwrap();
+        assert_eq!(languages[0], "SimpChinese");
+        assert!(languages.iter().any(|language| language == "English"));
+        assert_eq!(nsis["displayLanguageSelector"], true);
+        assert_eq!(nsis["installerHooks"], "windows/release-metadata.nsh");
+        let hooks = include_str!("../windows/release-metadata.nsh");
+        assert!(hooks
+            .lines()
+            .any(|line| line.trim() == "!define MUI_LANGDLL_ALWAYSSHOW"));
+    }
+
+    #[test]
     fn startup_config_creates_only_main_and_a_hidden_nonactivating_overlay() {
         let config: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         let windows = config["app"]["windows"].as_array().unwrap();

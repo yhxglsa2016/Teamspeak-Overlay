@@ -24,7 +24,7 @@ The preview uses the app's own components with sample names and lyrics. The sett
 
 1. Download the x64 `-setup.exe` and `SHA256SUMS.txt` from the [latest stable release](https://github.com/yhxglsa2016/Teamspeak-Overlay/releases/latest). The installer includes the TS3 plugin package.
 2. In PowerShell, run `Get-FileHash -Algorithm SHA256 -LiteralPath '.\your-installer.exe'` using the downloaded filename. Compare the hash with the first column of the installer line. GitHub may replace spaces with dots. If the hashes differ, stop and check the version and source.
-3. Install for the current Windows user. Setup may need an internet connection to install WebView2. Switch to English under **通用与系统 → 常规与快捷键 → 界面语言 → English**.
+3. Select **English** when the language dialog appears. The published v1.1.0 installer is Chinese-only. Setup installs for the current Windows user. The app has its own language setting. Setup may need an internet connection to install WebView2. Switch to English under **通用与系统 → 常规与快捷键 → 界面语言 → English**.
 4. Connect a client below. In **Quick controls**, enable **Show voice overlay**, unlock to drag it, then lock it to let clicks pass through. The window starts at the middle of the left edge of the primary work area. Saved positions take precedence.
 
 **Try it without a server.** Under **System → General & shortcuts**, enable **Developer options**. Open **Developer tools → 5 members**. Choose **Stop and clear Mock** to return to live data.
@@ -82,3 +82,4 @@ The [Chinese build guide](README.md#本地开发与构建) lists verification co
 ## 变更记录 (Changelog)
 
 - 2026-12-22 — Added the English installation, connection and troubleshooting guide.
+- 2026-12-22 — Documented the installer language choice and the v1.1.0 exception.

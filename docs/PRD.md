@@ -690,7 +690,7 @@ Rust 在 Windows LocalAppData 下的 `TeamSpeak/Cache/Default/<服务器>/client
 ## 7. Monorepo 目录结构与固定工具链
 
 - **前端包管理器**：固定 **`pnpm`**（统一 `pnpm-lock.yaml` 与构建脚本）。
-- **安装包格式**：Tauri v2 生成适用于 Windows 10/11 x64 的简体中文 NSIS 安装程序，默认仅为当前用户安装。安装器检测 WebView2 Runtime，缺失时联网下载微软引导程序并显示安装界面（`downloadBootstrapper`，`silent: false`）。主程序与 NSIS 的安装、卸载图标使用同一个应用 ICO。托盘沿用专用图标及其连接、编辑状态变体。普通卸载仅清理指向当前安装实例的自启项，并在明确选择删除应用数据后移除 `%APPDATA%\TeamSpeakOverlay`。覆盖升级保留自启项和用户数据。
+- **安装包格式**：Tauri v2 生成适用于 Windows 10/11 x64 的双语 NSIS 安装程序，默认仅为当前用户安装。交互式安装和覆盖升级均允许选择简体中文或 English，已有安装语言用于预选，否则按系统语言匹配，未匹配时回退到简体中文。卸载向导沿用已保存的安装语言。安装器语言与应用内 `system.language` 偏好独立。安装器检测 WebView2 Runtime，缺失时联网下载微软引导程序并显示安装界面（`downloadBootstrapper`，`silent: false`）。主程序与 NSIS 的安装、卸载图标使用同一个应用 ICO。托盘沿用专用图标及其连接、编辑状态变体。普通卸载仅清理指向当前安装实例的自启项，并在明确选择删除应用数据后移除 `%APPDATA%\TeamSpeakOverlay`。覆盖升级保留自启项和用户数据。
 - **发布构建**：在根目录运行 `.\scripts\release\build-release.ps1`。脚本查找 Visual Studio 2022 或 2026 x64 工具和适配的 CMake/CTest，构建并测试插件，在构建桌面端前打包和同步插件资源。完成 NSIS 打包后用 7-Zip 解包，核对独立包、Tauri 暂存包、Release 资源副本和内置插件包的 SHA-256，再生成并回读校验 `SHA256SUMS.txt`。也可在生成独立插件包后直接运行 `pnpm exec tauri build --bundles nsis`，打包前自动同步插件资源。桌面程序、安装程序与插件的发布版本统一为 `1.0.0`，作者和发布者均为 `yhxglsa2016`。
 - **目录结构**：保持 `src/`（React 19 + TS + Tailwind v4 + Vitest）、`src-tauri/`（Tauri v2 Rust 后端）、`ts3-plugin/`（CMake + C++17 + `scripts/pack-plugin.ps1`）、`docs/PRD.md`。
 
@@ -840,3 +840,4 @@ Release 验收通过 `scripts/perf/measure-release.ps1` 采样。CPU 以各进�
 | 2026-12-21 | §6.1～6.2 补充语言偏好、即时切换与托盘四字文案。 |
 | 2026-12-22 | §6.2 将 TS6 和 TS3 的连接信息与最近错误集中到详情弹窗，简化重连指引。 |
 | 2026-12-22 | 语音悬浮窗初始位置改为主屏工作区左侧贴边居中。 |
+| 2026-12-22 | §7 补充 NSIS 双语选择、升级与卸载语言规则。 |
