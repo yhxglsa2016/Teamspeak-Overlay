@@ -158,6 +158,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
   const accent = voiceState?.accentColor ?? "#22C55E";
   const bgOpacity = voiceState?.bgOpacity ?? 0.58;
   const alignRight = voiceState?.align === "right";
+  const flushLeft = locked && !alignRight && voiceState?.logicalX === 0;
   const align: OverlayAlign = alignRight ? "right" : "left";
   const scale = clampScale(voiceState?.scale ?? 1);
   const paused = voiceState ? !voiceState.actuallyVisible : true;
@@ -321,7 +322,7 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
             style={{
               position: "absolute",
               top: EDIT_SURFACE_PADDING_PX,
-              insetInline: EDIT_SURFACE_PADDING_PX,
+              insetInline: flushLeft ? 0 : EDIT_SURFACE_PADDING_PX,
               visibility: locked ? "visible" : "hidden",
               pointerEvents: "none",
               height: ABOVE_ACTIVITY_SLOT_HEIGHT_PX,
@@ -348,7 +349,10 @@ export function VoiceOverlay({ windowHandle }: { windowHandle: WebviewWindow }) 
             width: multiServer ? EDIT_HEADER_WIDTH_PX : "max-content",
             // The header and its gap end at the same Y as the above-feed slot.
             marginTop: topOffsetLogical - EDIT_HEADER_TOTAL_HEIGHT_PX,
-            padding: EDIT_SURFACE_PADDING_PX,
+            // Keep the measured width and the unlocked header hit area unchanged.
+            padding: flushLeft
+              ? `${EDIT_SURFACE_PADDING_PX}px ${2 * EDIT_SURFACE_PADDING_PX}px ${EDIT_SURFACE_PADDING_PX}px 0`
+              : EDIT_SURFACE_PADDING_PX,
             display: "flex",
             flexDirection: "column",
             alignItems: alignRight ? "flex-end" : "flex-start",

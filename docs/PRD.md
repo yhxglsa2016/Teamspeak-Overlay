@@ -536,6 +536,7 @@ Rust 在 Windows LocalAppData 下的 `TeamSpeak/Cache/Default/<服务器>/client
 - **多显示器与混合 DPI 规则**：
   - 合法支持多显示器负坐标（如副屏在主屏左侧/上方）。
   - 保存所属显示器标识（Windows `MONITORINFOEXW.szDevice`）+ 相对工作区的逻辑坐标；窗口尺寸、系统 DPI（100%/125%/150%/200%）与用户缩放比例分别管理。
+  - 语音悬浮窗首次启动时紧贴主屏工作区左边缘（左间距 0），按初始窗口高度垂直居中。定位后保存内容锚点，后续沿用已保存的位置。
   - 启动、显示器拓扑变更、内容尺寸变化、缩放调整或拖拽提交时均**校验完整窗口矩形**是否可见（非仅检查左上角）：局部越过当前所属显示器边缘时优先钳位贴回该显示器工作区内并持久化，目标显示器拔出/不可用或无法容纳时自动回退至主屏安全位置 `(24, 24)` 并持久化；跨不同 DPI 显示器拖动时依据 `(baseLogicalSize, userScale, newDpi)` 重新计算物理尺寸，消除累乘漂移。
   - 运行态事件 `overlay://state` 定向推送至 `main` 与 `overlay-voice`。`VoiceOverlayRuntimeState.workAreaLogicalHeight` 表示所属显示器工作区逻辑高度，供动态条方向判定。前端按 §4.1 完成透明样式、事件注册和语音快照恢复后调用 `overlay_ready`。`set_voice_overlay_locked`、`set_voice_overlay_visible`、`reset_voice_overlay_position`、`recover_voice_overlay_topmost` 仅限 `main` 调用。`overlay_ready` 与 `set_voice_overlay_content_size` 仅限 `overlay-voice` 调用。`get_overlay_state` 与只允许锁定的 `lock_voice_overlay` 允许两窗口调用。
   - `set_voice_overlay_content_size` 的 `topOffsetLogical` 默认 `30px`，对应两态固定控制栏槽位。动态条向上时，两态共用 `76px`，其中末尾 `30px` 为控制栏及间距。定位时以保存的 `logicalY` 换算至物理坐标，再扣除按用户缩放与 DPI 换算的 `topOffsetLogical`，并受工作区约束。拖拽提交先约束完整窗口，再把同一物理偏移加回窗口顶部，按工作区原点和 DPI 逆换算后保存 `logicalY`。配置同步与重置位置也按锚点计算，临时偏移不写入配置。
@@ -838,3 +839,4 @@ Release 验收通过 `scripts/perf/measure-release.ps1` 采样。CPU 以各进�
 | 2026-12-21 | §6.2 简化托盘菜单，分组显示并统一勾选含义。 |
 | 2026-12-21 | §6.1～6.2 补充语言偏好、即时切换与托盘四字文案。 |
 | 2026-12-22 | §6.2 将 TS6 和 TS3 的连接信息与最近错误集中到详情弹窗，简化重连指引。 |
+| 2026-12-22 | 语音悬浮窗初始位置改为主屏工作区左侧贴边居中。 |

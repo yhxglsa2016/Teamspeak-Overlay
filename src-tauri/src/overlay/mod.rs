@@ -317,7 +317,7 @@ impl OverlayManager {
             y: voice_config.y,
             monitor_id: voice_config.monitor_id.clone(),
         };
-        let resolved = resolve_anchored_placement(
+        let resolved = layout::initial_voice_placement(
             &saved,
             base_logical,
             voice_config.scale,

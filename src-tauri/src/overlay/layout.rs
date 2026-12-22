@@ -603,6 +603,28 @@ fn primary_safe_anchored_placement(
     placed
 }
 
+pub(super) fn initial_voice_placement(
+    saved: &VoiceOverlayPosition,
+    size: LogicalSize,
+    scale: f64,
+    offset: f64,
+    monitors: &[MonitorInfo],
+) -> ResolvedPlacement {
+    // Only the unbound factory coordinates are a placeholder. Saved anchors win.
+    if saved.monitor_id.is_none() && (saved.x, saved.y) == (24, 24) {
+        if let Some(primary) = primary_monitor(monitors) {
+            let dpi = primary.effective_dpi();
+            let (_, height) = physical_size_for(size, scale, dpi);
+            let top = (primary.work_area.height() - height).max(0) / 2;
+            let y = physical_to_logical(top + top_offset_physical_px(offset, scale, dpi), dpi);
+            if let Some(placement) = try_anchored_placement(primary, 0, y, size, scale, offset) {
+                return placement;
+            }
+        }
+    }
+    resolve_anchored_placement(saved, size, scale, offset, monitors)
+}
+
 /// 按逻辑锚点坐标与临时顶部偏移解析窗口物理矩形：
 /// 成员锚点仍以 `saved.y` 为准，动态条向上展开时仅将 HWND 物理顶部临时上移，
 /// 并在当前显示器工作区内钳位保护；`logical_x/logical_y` 始终返回锚点逻辑坐标。

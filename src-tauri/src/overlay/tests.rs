@@ -928,3 +928,33 @@ fn one_hundred_multiserver_lock_cycles_keep_window_and_group_coordinates() {
         }
     }
 }
+
+#[test]
+fn first_voice_window_is_flush_left_and_centered_only_once() {
+    let mut monitors = dual_mixed_dpi_monitors();
+    monitors[0].is_primary = false;
+    monitors[1].is_primary = true;
+    let voice = AppConfig::default().overlays.voice;
+    let mut saved = VoiceOverlayPosition {
+        x: voice.x,
+        y: voice.y,
+        monitor_id: voice.monitor_id,
+    };
+    let place = |position: &VoiceOverlayPosition| {
+        super::layout::initial_voice_placement(
+            position,
+            LogicalSize::default(),
+            1.0,
+            EDIT_HEADER_TOTAL_HEIGHT_LOGICAL,
+            &monitors,
+        )
+    };
+    let rect = place(&saved).physical_rect;
+    assert_eq!(rect.x, -2560);
+    assert!((rect.y * 2 + rect.height - 1000).abs() <= 2);
+    saved.monitor_id = Some(monitors[1].id.clone());
+    assert_eq!(place(&saved).logical_x, saved.x);
+    saved.monitor_id = None;
+    saved.y = 310;
+    assert_eq!(place(&saved).logical_y, 310);
+}
