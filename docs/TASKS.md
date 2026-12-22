@@ -196,7 +196,7 @@
   - 根目录 `package.json`、`pnpm-lock.yaml`、必要的 Vite / TypeScript 配置。
   - `src/` 最小 React 验证页面。
   - `src-tauri/` 最小 Tauri v2 工程、窗口配置与 Win32 验证模块。
-  - `docs/verification/M0-windows.md`。
+  - `docs/verification/v1.0/M0-windows.md`。
   - 仅提供固定测试胶囊、锁定切换、拖拽及置顶恢复验证入口。
 - **完成定义（DoD）**
   - 最小工程能够编译、启动并创建透明无边框悬浮窗。
@@ -219,7 +219,7 @@
 - **产出与改动边界**
   - `scripts/m0/` 下的最小 Remote Apps 采样与脱敏工具。
   - `docs/fixtures/ts6/` 下的脱敏真实样本。
-  - `docs/verification/M0-ts6.md`。
+  - `docs/verification/v1.0/M0-ts6.md`。
   - 如实测与既有假设不符，先修订 `docs/PRD.md` 对应协议章节。
   - 不实现生产级 TS6 适配器。
 - **完成定义（DoD）**
@@ -246,7 +246,7 @@
   - `ts3-plugin/src/` 最小插件入口。
   - `ts3-plugin/package.ini`
   - `ts3-plugin/scripts/pack-plugin.ps1` 最小打包及结构校验实现。
-  - `docs/verification/M0-ts3.md`。
+  - `docs/verification/v1.0/M0-ts3.md`。
   - 本阶段不引入网络发送线程和完整事件队列。
 - **完成定义（DoD）**
   - 锁定官方 API 26 SDK 完整提交及校验值，支持 `TS3_SDK_DIR` 离线覆盖。
@@ -582,7 +582,7 @@ pnpm exec tauri build --no-bundle
 #### 放行条件
 
 - [x] M1-T1～M1-T9 全部完成。
-- [x] G1 自动化与人工检查全部通过（验收证据见 [M1-g1.md](./verification/M1-g1.md)）。
+- [x] G1 自动化与人工检查全部通过（验收证据见 [M1-g1.md](verification/v1.0/M1-g1.md)）。
 - [x] 无需启动 TeamSpeak 即可完整体验语音悬浮窗。
 - [x] 真实数据源能够通过既有领域契约接入，无需重写 UI 或席位算法。
 
@@ -677,7 +677,7 @@ pnpm exec tauri build --no-bundle
   - `src-tauri/src/sources/ts6/mod.rs`
   - 数据源启动、停止、事件接线与状态分发。
   - `src/windows/main/` 连接与数据源页面。
-  - `docs/verification/M2-ts6.md`。
+  - `docs/verification/v1.0/M2-ts6.md`。
 - **完成定义（DoD）**
   - 打通 TS6 → Adapter → Arbiter → Store → Overlay 全链路。
   - 设置页可以查看认证状态、连接状态、当前源、错误信息及授权引导。
@@ -736,7 +736,7 @@ pnpm exec tauri build --no-bundle
 #### 放行条件
 
 - [x] M2-T1～M2-T4 全部完成。
-- [x] G2 累积门禁通过（验收证据见 [M2-ts6.md](./verification/M2-ts6.md)）。
+- [x] G2 累积门禁通过（验收证据见 [M2-ts6.md](verification/v1.0/M2-ts6.md)）。
 - [x] TS6 在无 Mock 参与时能够稳定提供真实语音悬浮窗体验。
 - [x] TS3 尚未实现的双源行为已通过替身测试，真实双源联调明确留至 M3。
 
@@ -899,7 +899,7 @@ pnpm exec tauri build --no-bundle
   - TS3 数据源与 Source Arbiter 接线。
   - `src/windows/main/` TS3 状态卡、端口配置与安装指引。
   - `ts3-plugin/scripts/pack-plugin.ps1` 正式交付校验。
-  - `docs/verification/M3-ts3.md`。
+  - `docs/verification/v1.0/M3-ts3.md`。
 - **完成定义（DoD）**
   - 打通 TS3 Callback → Queue → TCP Bridge → Arbiter → Store → Overlay。
   - 设置页准确区分监听、插件连接、认证、入服、就绪及异常状态。
@@ -1042,7 +1042,7 @@ pnpm exec tauri build --no-bundle
   - `src-tauri/icons/`
   - 必要的 NSIS 配置与发布构建脚本。
   - TS3 插件分发资源及安装指引。
-  - `docs/verification/M4-packaging.md`。
+  - `docs/verification/v1.0/M4-packaging.md`。
 - **完成定义（DoD）**
   - 使用 Tauri v2 NSIS 生成 Windows x64 安装程序。
   - 在 WebView2 Runtime 缺失时正确检测并引导安装。
@@ -1064,7 +1064,7 @@ pnpm exec tauri build --no-bundle
 - **产出与改动边界**
   - `scripts/perf/` 性能采集与压力场景工具。
   - 必要的最小性能测量点。
-  - `docs/verification/M4-performance.md`。
+  - `docs/verification/v1.0/M4-performance.md`。
   - 仅针对实测确认的性能问题进行必要优化。
 - **完成定义（DoD）**
   - 建立 Release 构建下可重复的性能采集流程。
@@ -1089,7 +1089,7 @@ pnpm exec tauri build --no-bundle
 - **依赖**：M4-T3。
 - **依据**：PRD §8～§9；DEV_STANDARDS §5。
 - **产出与改动边界**
-  - `docs/verification/M4-release.md`
+  - 原计划产出 `M4-release.md`（未单独归档）。已有材料见 [M4 打包验证](verification/v1.0/M4-packaging.md)与[性能记录](verification/v1.0/M4-performance.md)。
   - 全量验收记录、环境信息、已知限制和发布结论。
   - 验收发现的问题按所属模块建立独立修复任务。
 - **完成定义（DoD）**
@@ -1464,35 +1464,36 @@ flowchart TD
 | 2026-12-18 | v1.8 | M1-T5（动态席位选择与稳定行位算法）由 DeepSeek-V4.1-Flash 实现、审阅加固并合并至 `dev`，全量门禁通过，勾选 M1-T5（7/28，M1 4/9）。 |
 | 2026-12-18 | v1.9 | M1-T6（胶囊/图标/去底视觉资源）与 M1-T7（Mock 引擎与固定剧本）合并至 `dev`（`1d10411`）并通过全量门禁（74 前端 + 48 Rust 单测），勾选 M1-T6/M1-T7（9/28，M1 6/9）并并行启动 M1-T8/M1-T9。 |
 | 2026-12-18 | v1.10 | M1-T8（悬浮窗渲染与动态条）与 M1-T9（Fluent Dark 设置界面与系统托盘）无冲突合入 `dev`（`d414f66`），全量自动化门禁与 Release 构建通过（108 前端 + 52 Rust 单测），标记 `⏳ 待实机` 并按指令暂留 G1 不动。 |
-| 2026-12-18 | v1.11 | 完成 G1 两轮只读终审（11 项 P0/P1 全闭环）与实机 UI 修复/固定透明槽位零跳动升级（`dev @ e66db7c`），用户实机验收 PASS；归档 `docs/verification/M1-g1.md`，勾选 M1-T4/T8/T9 与 G1 放行（12/28，2/5），准备进入 M2。 |
+| 2026-12-18 | v1.11 | 完成 G1 两轮只读终审（11 项 P0/P1 全闭环）与实机 UI 修复/固定透明槽位零跳动升级（`dev @ e66db7c`），用户实机验收 PASS；归档 `docs/verification/v1.0/M1-g1.md`，勾选 M1-T4/T8/T9 与 G1 放行（12/28，2/5），准备进入 M2。 |
 | 2026-12-18 | v1.12 | M2-T1（DPAPI/九态认证/本地 WS）、M2-T2（5 份 M0 样本回放/双路径会话/T604 夹具）与 M2-T3（Source Arbiter/30s+10s 边界/Mock 接管与隔离）三路并行完成并合入 `dev`（`0f1ccaf`），144 项 Rust 单测与 130 项前端单测全 PASS，勾选 M2-T1～M2-T3（15/28）并启动 M2-T4。 |
 | 2026-12-18 | v1.13 | 同步 PRD §9 后续演进计划：在 §1.3 明确将「TS6 & TS3 多服务器同屏上下展示悬浮窗」归入 v1.1 迭代，保持 v1.0 M0～M4 范围边界清晰。 |
-| 2026-12-18 | v1.14 | 完成 M2-T4 集成、G2 两轮只读终审（16/16 全闭环）与双服实机切换修复（`dev @ 39c9fe4`，132 前端 + 194 Rust 单测 + Release 构建），用户完成 TS6 6.0.0 实机联调并确认 G2 通过；归档 `docs/verification/M2-ts6.md`，勾选 M2-T4 与 G2 放行（16/28，3/5），准备交接进入 M3。 |
+| 2026-12-18 | v1.14 | 完成 M2-T4 集成、G2 两轮只读终审（16/16 全闭环）与双服实机切换修复（`dev @ 39c9fe4`，132 前端 + 194 Rust 单测 + Release 构建），用户完成 TS6 6.0.0 实机联调并确认 G2 通过；归档 `docs/verification/v1.0/M2-ts6.md`，勾选 M2-T4 与 G2 放行（16/28，3/5），准备交接进入 M3。 |
 | 2026-12-18 | v1.15 | M3-T1（跨语言 Bridge v1 NDJSON 协议编解码、64 KiB/512 KiB 限长与分片重组、B01/B02 共享合成夹具）合入 `dev`（`5b1e868`），Rust 198 项单测 + C++ `ctest` + `pack-plugin.ps1` + 前端 132 项单测全 PASS，勾选 M3-T1（17/28，M3 1/7）并启动 M3-T2。 |
 | 2026-12-18 | v1.16 | M3-T2（Rust Bridge Server、`127.0.0.1` + `SO_EXCLUSIVEADDRUSE`、双向 HMAC-SHA256 鉴权、5s/15s 超时、单会话 `busy` 互斥、断序重同步与有界停机）合入 `dev`（`736bd50`），Rust 216 项单测 + 前端 132 项单测全 PASS，勾选 M3-T2（18/28，M3 2/7）并启动 M3-T3。 |
 | 2026-12-18 | v1.17 | M3-T3（256-bit `BridgeSecret` + CurrentUser DPAPI、`ts3_bridge.ini` 原子派生与受限 DACL、启动自愈、`set_ts3_bridge_port` 原子切换与失败回滚）合入 `dev`（`4323e62`），Rust 230 项单测 + 前端 132 项单测全 PASS，勾选 M3-T3（19/28，M3 3/7）并启动 M3-T4。 |
 | 2026-12-18 | v1.18 | M3-T4（TS3 SDK RAII `freeMemory`、18 个回调导出、当前 Handler 跟踪与 `T301` 频道快照、C ABI 异常保护与 SDK 替身测试）合入 `dev`（`82f837f`），C++ `ctest` 2/2 + `pack-plugin.ps1` + Rust 230 项单测 + 前端 132 项单测全 PASS，标记 `M3-T4` `⏳ 待实机` 并暂停等待后续指令。 |
 | 2026-12-18 | v1.19 | M3-T5（256 条有界增量队列 + 单槽快照、字段级合并、溢出 `needs_resync` 快照优先恢复与无死锁停止/重置唤醒）合入 `dev`（`3123878`），C++ `ctest` 3/3 + `pack-plugin.ps1` + Rust 230 项单测 + 前端 132 项单测全 PASS，勾选 M3-T5（20/28，M3 4/7）并启动 M3-T6。 |
 | 2026-12-18 | v1.20 | M3-T6（插件 DPAPI 内存解密与清零、非阻塞 Winsock `WSAEventSelect` 双向鉴权、UTF-8 分片发送、重连重读 INI 与 6 步安全卸载）合入 `dev`（`b429383`），C++ `ctest` 4/4 + `pack-plugin.ps1` + Rust 230 项单测 + 前端 132 项单测全 PASS，勾选 M3-T6（21/28，M3 5/7）并启动 M3-T7。 |
-| 2026-12-18 | v1.21 | M3-T7（TS3 全链路接入 `SourceCoordinator`/双源仲裁、设置页 TS3 状态卡与插件目录入口、正式插件包 26 导出校验与 `docs/verification/M3-ts3.md` 草稿）合入 `dev`（`b785fb2`），G3 全量自动化门禁（前端 142 + Rust 232 + C++ `ctest` 4/4 + `pack-plugin.ps1` + 5/5 M0 样本 + Release 构建）全 PASS，标记 `M3-T7` `⏳ 待实机`，准备进入 G3 终审与实机验收。 |
+| 2026-12-18 | v1.21 | M3-T7（TS3 全链路接入 `SourceCoordinator`/双源仲裁、设置页 TS3 状态卡与插件目录入口、正式插件包 26 导出校验与 `docs/verification/v1.0/M3-ts3.md` 草稿）合入 `dev`（`b785fb2`），G3 全量自动化门禁（前端 142 + Rust 232 + C++ `ctest` 4/4 + `pack-plugin.ps1` + 5/5 M0 样本 + Release 构建）全 PASS，标记 `M3-T7` `⏳ 待实机`，准备进入 G3 终审与实机验收。 |
 | 2026-12-19 | v1.22 | 完成 G3 一轮只读终审（`codex/gpt-6.3-astra`，0 P0 / 4 P1 / 6 P2）、两轮闭环修复（`eeb6c2e`、`2514c75`）与二轮只读复审，10/10 全部闭环；全量自动化门禁（前端 142 + Rust 246 + C++ `ctest` 4/4 + `pack-plugin.ps1` + 5/5 M0 样本 + Release 构建）全 PASS，代码停在零缺陷待实机状态，待用户完成 TS3 3.6.x 实机验收后正式勾选 G3 放行。 |
 | 2026-12-19 | v1.23 | 按用户指令提前推进 M4 编码并留待明天统一实测：M4-T1（HKCU 开机自启、关闭到托盘、默认禁用 `RegisterHotKey` 可选全局快捷键与冲突回滚、有序退出清理及系统设置页）合入 `dev`（`b8b666d`，Rust 262 + 前端 147 全 PASS），标记 `M4-T1` `⏳ 待实机` 并启动 M4-T2。 |
 | 2026-12-19 | v1.24 | M4-T2（`tracing-appender` + 精确 5 MiB×5 字节轮转、全级别逐行脱敏、公共中文错误转换、主窗口专用日志诊断入口与设置页卡片）合入 `dev`（`c22e980`，Rust 275 + 前端 149 全 PASS），勾选 `M4-T2`（22/28，M4 1/5）并启动 M4-T3。 |
-| 2026-12-19 | v1.25 | M4-T3（统一 `1.0.0` 版本与 `yhxglsa2016` 署名、简体中文 NSIS 安装程序、WebView2 引导、TS3 插件随包资源整合、`scripts/release/build-release.ps1` 与 `docs/verification/M4-packaging.md`）合入 `dev`（`0915d49`，Rust 277 + 前端 149 + NSIS 正式打包全 PASS），标记 `M4-T3` `⏳ 待实机` 并启动 M4-T4。 |
-| 2026-12-19 | v1.26 | M4-T4（`scripts/perf/` 性能/延迟/长稳采集工具、120 人大频道压测、四组 30s Release 实测基线与 `docs/verification/M4-performance.md`）合入 `dev`（`138c441`，Rust 278 + 前端 150 + 性能汇总 4/4 全 PASS，空闲 CPU 0.021%、20 人发言 0.846%、首帧 P95 6.429ms），标记 `M4-T4` `⏳ 待实机` 并待命至 04:30 AM 定时触发 G4 终审。 |
+| 2026-12-19 | v1.25 | M4-T3（统一 `1.0.0` 版本与 `yhxglsa2016` 署名、简体中文 NSIS 安装程序、WebView2 引导、TS3 插件随包资源整合、`scripts/release/build-release.ps1` 与 `docs/verification/v1.0/M4-packaging.md`）合入 `dev`（`0915d49`，Rust 277 + 前端 149 + NSIS 正式打包全 PASS），标记 `M4-T3` `⏳ 待实机` 并启动 M4-T4。 |
+| 2026-12-19 | v1.26 | M4-T4（`scripts/perf/` 性能/延迟/长稳采集工具、120 人大频道压测、四组 30s Release 实测基线与 `docs/verification/v1.0/M4-performance.md`）合入 `dev`（`138c441`，Rust 278 + 前端 150 + 性能汇总 4/4 全 PASS，空闲 CPU 0.021%、20 人发言 0.846%、首帧 P95 6.429ms），标记 `M4-T4` `⏳ 待实机` 并待命至 04:30 AM 定时触发 G4 终审。 |
 | 2026-12-19 | v1.27 | 完成 G4 一轮只读终审（`codex/gpt-6.3-astra`，0 P0 / 6 P1 / 9 P2）、两批次闭环修复（`3f0edbc`、`4ddf08a`）、二轮只读复审与 5 处尾项收口（`5becfcc`），重新通过完整 `scripts/release/build-release.ps1` 冻结最终 1.0.0 候选安装包（NSIS `7d72ca46...`、插件包 `9226d0ab...`，Rust 297 + 前端 155 + 性能统计 9 + C++ `ctest` 4/4 全 PASS），进入 M4-T5 统一实机验收。 |
 | 2026-12-19 | v1.28 | 完成 T05 第一～五阶段（除干净机与长稳）实机反馈 7 项统一修复并合入 `dev`（`43d68b7`：首次关闭习惯弹窗、物理键位+11 标点键录制免疫中文 IME、错误弹窗化、TS3 监听日志可读与 TS6 重连降噪、锁定/编辑固定槽位零抖动、动态条 `4px` 紧邻间距、TS3 初始发言标志核查），全量门禁（Rust 300 + 前端 178 + 性能 9 + CTest 4/4）PASS 并重新冻结 1.0.0 安装包（NSIS `87cfdb3c...`）。 |
 | 2026-12-19 | v1.29 | 修复编辑态顶栏 `76px` 空白并同步 Win32 命中区合入 `dev`（`e923138`，Rust 300 + 前端 180 + CTest 4/4 + NSIS `60469952...`），独立性能/长稳测试包输出至 `E:\Code\Teamspeak-Overlay-Test`；经用户批准正式放行 v1.0.0（28/28，G0～G4 PASS；干净机与 5m/8h 长稳由用户自测），进入 GitHub 私人仓库与 CI/CD 完善。 |
 | 2026-12-19 | v1.30 | 更新 §11 看板：标记 GitHub 仓库与 CI/CD 已完成，将下一步任务指向已吸收 `codex/gpt-6.3-astra` 审核意见的 [ROADMAP_V1.1_V1.2.md](./ROADMAP_V1.1_V1.2.md) 阶段 A 技术探针（保留 v1.0 放行历史记录不变）。 |
 | 2026-12-19 | v1.31 | 完成 v1.1 模块 A 阶段 A（`MS-T01 @ 4111fa8`、`MS-T02 @ 6a378a9`、`MS-T03 @ 215d0bd`），通过 GA 两轮只读终审（一轮 `codex/gpt-6.3-astra` 13 项全部闭环修复、二轮 `antigravity/gemini-4-neon` 裁决 `GO`，新增 0 P0/0 P1），快进合入 `dev` 并更新 §11 看板，准备进入阶段 B（`MS-T04～MS-T07`）。 |
-| 2026-12-19 | v1.32 | 完成 v1.1 模块 A 阶段 B（`MS-T04 @ b95b6da`、`MS-T07 @ 363c34f`、`MS-T05 @ 480826d`、`MS-T06 @ 623610a`），GB 全量自动化门禁 PASS（Rust `fmt`/`clippy`/`test` 335/335 + 前端 `typecheck`/`test` 189/189/`build`）并归档 `docs/verification/V1.1-gb-stage-b.md`，快进合入 `dev` 并更新 §11 看板，准备进入阶段 C（`MS-T08～MS-T11`）。 |
-| 2026-12-19 | v1.33 | 完成 v1.1 模块 A 阶段 C（`MS-T08 @ 624c549`、`MS-T09 @ 73e9d6b`、`MS-T10 @ 6256507`、`MS-T11 @ cd52c7d`），GC 全量自动化门禁 PASS（Rust `fmt`/`clippy`/`test` 352/352 + 真实 Release DLL↔Rust TCP 1/2/3/5 Handler×350 人回环压测 + C++ `ctest` 4/4 + `pack-plugin.ps1` + 前端 189/189 + 两套 TS6 样本校验）并归档 `docs/verification/V1.1-gc-stage-c.md`，快进合入 `dev` 并更新 §11 看板，准备进入阶段 D（`MS-T12～MS-T15`）。 |
-| 2026-12-19 | v1.34 | 完成 v1.1 模块 A 阶段 D（`MS-T12 @ 1e14e33`、`MS-T13 @ e10a82d`、`MS-T14 @ d77f358`、`MS-T15 @ 43c257e`），GD 全量累积自动化门禁 PASS（Rust `fmt`/`clippy`/`test` 358/358 + 真实 Release DLL 回环 + C++ `ctest` 4/4 + 插件打包 + 前端 `typecheck`/`test` 253/253/`build` + 两套 TS6 样本校验）并归档 `docs/verification/V1.1-gd-stage-d.md`，快进合入 `dev` 并更新 §11 看板，模块 A 全链路编码贯通，进入阶段 E（`MS-T16～MS-T18`）。 |
-| 2026-12-19 | v1.35 | 完成 v1.1 模块 C 本地零外网真实头像缓存（`AV-T0 @ c556b6e`、`AV-T1 @ 5be4562`），全量门禁 PASS（Rust `fmt`/`clippy`/`test` 366/366 + 前端 `typecheck`/`test` 256/256/`build`）并归档 `docs/verification/V1.1-av-t1-avatar.md`，快进合入 `dev` 并更新 §11 看板，准备启动模块 B（独立歌词悬浮窗 `LY-T0～LY-T2`）。 |
-| 2026-12-19 | v1.36 | 完成 v1.1 模块 B 独立歌词悬浮窗（`LY-T0 @ 9c0b5b4`、`LY-T1 @ 158d4df`、`LY-T2 @ fdeb6d6`），全量门禁 PASS（Rust `fmt`/`clippy`/`test` 384/384 + 真实 TS3 DLL 互操作 + C++ `ctest` 4/4 + 插件打包 + 前端 `typecheck`/`test` 272/272/`build` + 两套 TS6 夹具 + Windows 歌词窗口烟测）并归档 `docs/verification/V1.1-ly-t2-overlay.md`，快进合入 `dev` 并更新 §11 看板；v1.1 三大核心模块全部编码贯通，进入统一只读总终审与实机验收阶段。 |
+| 2026-12-19 | v1.32 | 完成 v1.1 模块 A 阶段 B（`MS-T04 @ b95b6da`、`MS-T07 @ 363c34f`、`MS-T05 @ 480826d`、`MS-T06 @ 623610a`），GB 全量自动化门禁 PASS（Rust `fmt`/`clippy`/`test` 335/335 + 前端 `typecheck`/`test` 189/189/`build`）并归档 `docs/verification/v1.1/V1.1-gb-stage-b.md`，快进合入 `dev` 并更新 §11 看板，准备进入阶段 C（`MS-T08～MS-T11`）。 |
+| 2026-12-19 | v1.33 | 完成 v1.1 模块 A 阶段 C（`MS-T08 @ 624c549`、`MS-T09 @ 73e9d6b`、`MS-T10 @ 6256507`、`MS-T11 @ cd52c7d`），GC 全量自动化门禁 PASS（Rust `fmt`/`clippy`/`test` 352/352 + 真实 Release DLL↔Rust TCP 1/2/3/5 Handler×350 人回环压测 + C++ `ctest` 4/4 + `pack-plugin.ps1` + 前端 189/189 + 两套 TS6 样本校验）并归档 `docs/verification/v1.1/V1.1-gc-stage-c.md`，快进合入 `dev` 并更新 §11 看板，准备进入阶段 D（`MS-T12～MS-T15`）。 |
+| 2026-12-19 | v1.34 | 完成 v1.1 模块 A 阶段 D（`MS-T12 @ 1e14e33`、`MS-T13 @ e10a82d`、`MS-T14 @ d77f358`、`MS-T15 @ 43c257e`），GD 全量累积自动化门禁 PASS（Rust `fmt`/`clippy`/`test` 358/358 + 真实 Release DLL 回环 + C++ `ctest` 4/4 + 插件打包 + 前端 `typecheck`/`test` 253/253/`build` + 两套 TS6 样本校验）并归档 `docs/verification/v1.1/V1.1-gd-stage-d.md`，快进合入 `dev` 并更新 §11 看板，模块 A 全链路编码贯通，进入阶段 E（`MS-T16～MS-T18`）。 |
+| 2026-12-19 | v1.35 | 完成 v1.1 模块 C 本地零外网真实头像缓存（`AV-T0 @ c556b6e`、`AV-T1 @ 5be4562`），全量门禁 PASS（Rust `fmt`/`clippy`/`test` 366/366 + 前端 `typecheck`/`test` 256/256/`build`）并归档 `docs/verification/v1.1/V1.1-av-t1-avatar.md`，快进合入 `dev` 并更新 §11 看板，准备启动模块 B（独立歌词悬浮窗 `LY-T0～LY-T2`）。 |
+| 2026-12-19 | v1.36 | 完成 v1.1 模块 B 独立歌词悬浮窗（`LY-T0 @ 9c0b5b4`、`LY-T1 @ 158d4df`、`LY-T2 @ fdeb6d6`），全量门禁 PASS（Rust `fmt`/`clippy`/`test` 384/384 + 真实 TS3 DLL 互操作 + C++ `ctest` 4/4 + 插件打包 + 前端 `typecheck`/`test` 272/272/`build` + 两套 TS6 夹具 + Windows 歌词窗口烟测）并归档 `docs/verification/v1.1/V1.1-ly-t2-overlay.md`，快进合入 `dev` 并更新 §11 看板；v1.1 三大核心模块全部编码贯通，进入统一只读总终审与实机验收阶段。 |
 | 2026-12-19 | v1.37 | 完成 v1.1.0 全量统一只读总终审（`codex/gpt-6.3-astra`，1 P0 / 8 P1 / 4 P2）并两批次 13/13 全部闭环合入 `dev`（`784b116`、`fead82c`：打通 TS3 被动头像生产链路、修复 TS3 两处锁外采集竞态/v1 麦克风证据/歌词 DPI 重排/隐藏动态重播/1024 水位/单在途尺寸测量/集合首帧性能探针及 PRD 同步）；统一升级版本至 `1.1.0` 并通过完整 `scripts/release/build-release.ps1` 构建候选安装包（NSIS `db2beb9e...`、TS3 插件 `b7e0ce63...`，Rust 391 + 前端 278 + CTest 4/4 + 性能汇总 10/10 全 PASS），等待用户实机验收。 |
 | 2026-12-21 | v1.38 | §11 按用户决定从 RC.6 提前进入 v1.2，保留 v1.1 验收证据。 |
 | 2026-12-21 | v1.39 | §11 更新本轮验收顺序，T04 直接依赖 T02。 |
 | 2026-12-21 | v1.40 | §11 记录 T01 验收通过，进入 T02。 |
 | 2026-12-21 | v1.41 | §11 记录 T02 验收通过，进入 T04。 |
 | 2026-12-21 | v1.42 | §11 记录 T04 双语、T05 本地回归与 RC.7 候选校验结果及未覆盖项。 |
+| 2026-12-22 | v1.43 | 更新验证记录路径，标明 M4-T5 原计划报告未单独归档。 |

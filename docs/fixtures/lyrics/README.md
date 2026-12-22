@@ -1,6 +1,6 @@
 # 歌词协议回放夹具
 
-全部为确定性合成数据，按上游 [TSMusicBot v1.18.0 固定提交](https://github.com/ZHANGTIANYAO1/teamspeak-music-bot/tree/eef123c415b992b5c378bd5dfa8c61f828b646c5) 的结构构造。示例图片地址使用保留后缀 `.invalid`。夹具不需要网络、机器人或凭据。协议证据见 [LY-T0 探针报告](../../verification/V1.1-ly-t0-lyrics-probe.md)。
+全部为确定性合成数据，按上游 [TSMusicBot v1.18.0 固定提交](https://github.com/ZHANGTIANYAO1/teamspeak-music-bot/tree/eef123c415b992b5c378bd5dfa8c61f828b646c5) 的结构构造。示例图片地址使用保留后缀 `.invalid`。夹具不需要网络、机器人或凭据。协议证据见 [LY-T0 探针报告](../../verification/v1.1/V1.1-ly-t0-lyrics-probe.md)。
 
 | 文件 | 测试用途 |
 | --- | --- |
@@ -28,3 +28,4 @@
 | 日期 | 变更简述 |
 | --- | --- |
 | 2026-12-19 | 新增 LY-T0 合成协议夹具、回放规则和检查点。 |
+| 2026-12-22 | 同步验证记录的版本目录链接。 |

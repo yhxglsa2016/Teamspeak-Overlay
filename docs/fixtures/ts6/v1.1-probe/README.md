@@ -21,10 +21,11 @@ node scripts/v1.1/verify-ts6-multiserver.mjs
 node scripts/v1.1/verify-ts6-multiserver.mjs docs/fixtures/ts6/capture/t601-t604-join-later-and-dual-server.ndjson
 ```
 
-实机双服采集步骤、操作标记与验收清单见 [V1.1-ms-t01-ts6.md](../../../verification/V1.1-ms-t01-ts6.md)。
+实机双服采集步骤、操作标记与验收清单见 [V1.1-ms-t01-ts6.md](../../../verification/v1.1/V1.1-ms-t01-ts6.md)。
 
 ## 变更记录 (Changelog)
 
 | 日期 | 变更简述 |
 | --- | --- |
 | 2026-12-19 | 初始化 v1.1 多服探针样本目录约定与合成双服脱敏样本。 |
+| 2026-12-22 | 同步验证记录的版本目录链接。 |

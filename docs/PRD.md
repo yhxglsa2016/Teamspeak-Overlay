@@ -552,7 +552,7 @@ Rust 在 Windows LocalAppData 下的 `TeamSpeak/Cache/Default/<服务器>/client
 - v1.0 在 `OverlayRegistry` 与 `AppConfig.overlays` 中预留 `lyrics` 节点（位置、显隐、外观等基础结构），但 **v1.0 不创建 `overlay-lyrics` 窗口、不监听任何歌词端口**。
 - v1.0 预留的 `overlays.lyrics` 独立保存 `enabled: false`、`visible: false`、逻辑坐标 `(24, 320)`、`monitorId: null`、`bgOpacity: 0.58`、`scale: 1.0` 与 `align: "left"` 作为默认值。透明度与缩放采用语音窗的同一合法范围。
 - v1.1 已实现独立 `overlay-lyrics` 窗口，支持启用、显隐、锁定、编辑态拖拽及单行或双行歌词。Rust 主动连接配置的 `teamspeak-music-bot` 服务，使用 API Key 的 REST 模式或 Cookie Session 的 REST/WebSocket 模式，按选定机器人筛选播放与歌词数据。
-- API Key 或 Session 凭据由 Windows CurrentUser DPAPI 加密，独立保存在 `%APPDATA%\TeamSpeakOverlay\lyrics_token.dpapi`。设置窗口可管理凭据并读取脱敏状态。歌词窗口只接收歌词展示投影，仅可调用自身的投影读取、就绪、编辑态位置保存和锁定命令。锁定请求始终只能进入锁定态，由后端按联动设置决定作用范围。配置与日志遵循 [歌词接入与权限约束](./verification/V1.1-ly-t0-lyrics-probe.md)。
+- API Key 或 Session 凭据由 Windows CurrentUser DPAPI 加密，独立保存在 `%APPDATA%\TeamSpeakOverlay\lyrics_token.dpapi`。设置窗口可管理凭据并读取脱敏状态。歌词窗口只接收歌词展示投影，仅可调用自身的投影读取、就绪、编辑态位置保存和锁定命令。锁定请求始终只能进入锁定态，由后端按联动设置决定作用范围。配置与日志遵循 [歌词接入与权限约束](verification/v1.1/V1.1-ly-t0-lyrics-probe.md)。
 
 ---
 
@@ -706,7 +706,7 @@ Rust 在 Windows LocalAppData 下的 `TeamSpeak/Cache/Default/<服务器>/client
 | **发言延迟** | 从后端收到协议事件至悬浮窗**首次视觉变化**，P95 `< 50 ms`（不以 120~180ms 动画结束计） |
 | **稳定性** | 连续运行 8 小时无持续内存/句柄泄漏；100+ 人大频道快照不崩溃 |
 
-Release 验收通过 `scripts/perf/measure-release.ps1` 采样。CPU 以各进程累计 CPU 时间增量除以有效墙钟采样时长和逻辑处理器数，空闲与 20 人交替场景使用主进程及其关联 WebView2 树合计值。内存分别记录工作集和私有字节，句柄按进程组合计。进程更替或读取缺口须带入结论；汇总按计划采样间隔检查覆盖率与最大相邻时间戳缺口，缺口超限、覆盖不足或 WebView2 缺失时明确标记 `incomplete`，WebView2 缺失时其工作集、私有字节和句柄趋势也标记 `incomplete`。合成压测在 `ts3_bridge.ini` 出现后于有界 `5` 秒内轮询确认目标 `PID` 真正持有 Bridge 监听端口后再启动负载。长稳报告提供每小时斜率与各时段中位数，验收时结合全程原始序列复核。运行方式及实测记录见 [M4 性能验收](verification/M4-performance.md)。
+Release 验收通过 `scripts/perf/measure-release.ps1` 采样。CPU 以各进程累计 CPU 时间增量除以有效墙钟采样时长和逻辑处理器数，空闲与 20 人交替场景使用主进程及其关联 WebView2 树合计值。内存分别记录工作集和私有字节，句柄按进程组合计。进程更替或读取缺口须带入结论；汇总按计划采样间隔检查覆盖率与最大相邻时间戳缺口，缺口超限、覆盖不足或 WebView2 缺失时明确标记 `incomplete`，WebView2 缺失时其工作集、私有字节和句柄趋势也标记 `incomplete`。合成压测在 `ts3_bridge.ini` 出现后于有界 `5` 秒内轮询确认目标 `PID` 真正持有 Bridge 监听端口后再启动负载。长稳报告提供每小时斜率与各时段中位数，验收时结合全程原始序列复核。运行方式及实测记录见 [M4 性能验收](verification/v1.0/M4-performance.md)。
 
 显式设置 `TS_OVERLAY_PERF_FILE` 为尚不存在的绝对路径时，TS3 才记录性能样本。计时从包含完整帧末尾的 TCP 读取开始，覆盖解码、增量更新、仲裁与 Store 发布。分片快照另以完整发送至 Bridge 心跳回包的往返测量覆盖所有分片。发言首帧探针随集合增量分发，单服及多服各组仅在由静音开始的成员进入可见席位、完成 React 提交后采样，于首次 `requestAnimationFrame` 后的任务回报。Active20 采样没有有效首帧时汇总失败。突发中合并、未提交或不可见事件单独计数。P50、P95、P99 使用最近秩，自动结果仍需用实机画面复核。CSV 仅包含时间、当前测试连接的帧序号、固定事件类别和成员计数。采样回报命令仅授予 `overlay-voice`，禁止写入凭据与成员标识。默认运行时不创建采样文件、采样数据或帧回调。120 人合成压测保留正式统计窗口内全部突发轮次（不再截断前 `1,000` 轮），汇总输出标注总轮次、预热轮次、正式轮次与是否截断。旧报告可用声明的轮次或初版 Large120 报告每轮 64 条增量推算总轮次。已记录或保留的轮次低于总数时，标记统计已截断且不完整。
 
@@ -841,3 +841,4 @@ Release 验收通过 `scripts/perf/measure-release.ps1` 采样。CPU 以各进�
 | 2026-12-22 | §6.2 将 TS6 和 TS3 的连接信息与最近错误集中到详情弹窗，简化重连指引。 |
 | 2026-12-22 | 语音悬浮窗初始位置改为主屏工作区左侧贴边居中。 |
 | 2026-12-22 | §7 补充 NSIS 双语选择、升级与卸载语言规则。 |
+| 2026-12-22 | 同步验证记录的版本目录链接。 |
