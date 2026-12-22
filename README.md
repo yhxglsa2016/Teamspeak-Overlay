@@ -1,8 +1,20 @@
-# TeamSpeak Overlay
-
-在游戏里看清谁在说话。把 TeamSpeak 6 和 TeamSpeak 3 的频道成员按服务器分组显示，也可以在屏幕下方单独显示同步歌词。
-
-**Windows 10 / 11 x64** · **简体中文 / English** · [下载安装包](https://github.com/yhxglsa2016/Teamspeak-Overlay/releases) · [反馈问题](https://github.com/yhxglsa2016/Teamspeak-Overlay/issues)
+<p align="center"><img src="src-tauri/icons/icon.png" width="96" alt="TeamSpeak Overlay"></p>
+<h1 align="center">TeamSpeak Overlay</h1>
+<p align="center">在游戏里看清谁在说话，同时查看 TeamSpeak 6 和 3 的多个服务器。</p>
+<p align="center"><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
+<p align="center">
+  <a href="https://github.com/yhxglsa2016/Teamspeak-Overlay/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/yhxglsa2016/Teamspeak-Overlay"></a>
+  <a href="https://github.com/yhxglsa2016/Teamspeak-Overlay/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/yhxglsa2016/Teamspeak-Overlay/total"></a>
+  <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
+  <img alt="Windows 10 / 11 x64" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4">
+  <img alt="TeamSpeak 3 / 6" src="https://img.shields.io/badge/TeamSpeak-3%20%2F%206-2580C3">
+</p>
+<p align="center">
+  <strong><a href="https://github.com/yhxglsa2016/Teamspeak-Overlay/releases/latest">下载 Windows 最新版</a></strong> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="docs/FAQ.md">常见问题</a> ·
+  <a href="https://github.com/yhxglsa2016/Teamspeak-Overlay/issues/new/choose">反馈问题</a>
+</p>
 
 ![双服语音与歌词预览，绿色高亮正在发言的成员，琥珀色高亮耳语，右侧图标表示闭麦或离开](docs/images/overlay-preview.png)
 
@@ -10,7 +22,7 @@
 
 ## 快速开始
 
-1. 从 [Releases](https://github.com/yhxglsa2016/Teamspeak-Overlay/releases) 下载 Windows x64 安装程序和 `SHA256SUMS.txt`。标有 **Pre-release** 的是候选版，部分功能可能与正式版不同。
+1. 从 [最新正式版](https://github.com/yhxglsa2016/Teamspeak-Overlay/releases/latest) 下载 Windows x64 安装程序和 `SHA256SUMS.txt`。标有 **Pre-release** 的是候选版，部分功能可能与正式版不同。
 2. 核对文件后运行安装程序。应用安装到当前 Windows 用户，缺少 WebView2 Runtime 时会联网启动微软安装引导程序。
 3. 打开「连接与数据源 → 客户端设置」，按下方说明接入 TS6 或 TS3。游戏建议使用**无边框窗口模式**。
 4. 在左下角「快捷控制」打开「显示语音悬浮窗」，解锁拖动并移到合适的位置。调整好后关闭拖动，鼠标点击就能穿透到游戏。
@@ -27,6 +39,17 @@ Get-FileHash -Algorithm SHA256 -LiteralPath '.\实际下载的文件名.exe'
 </details>
 
 **还没连接 TeamSpeak？** 打开「通用与系统 → 常规与快捷键 → 开发者选项」，进入侧栏「开发者与调试」，选择「加载 5 人频道」。试完点击「停止并清空 Mock」，恢复真实数据源。
+
+## 客户端兼容性
+
+| 功能 | TeamSpeak 6 | TeamSpeak 3.6.x x64 |
+| --- | --- | --- |
+| 接入方式 | 内置 Remote Apps | 安装随附的 Bridge 插件 |
+| 成员列表、发言高亮、闭麦与静音 | 支持 | 支持 |
+| 多服务器分组与耳语提示 | 支持 | 支持 |
+| 头像 | 依赖客户端提供图片 | 依赖宿主下载和缓存，换图可能延迟 |
+
+头像不可用时显示昵称首字母。歌词需要单独的音乐机器人服务。建议使用窗口化或无边框窗口模式，独占全屏下可能看不到悬浮窗。
 
 ## 连接 TeamSpeak
 
@@ -92,6 +115,7 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D w
 cargo test --manifest-path src-tauri/Cargo.toml --locked
 node --test scripts/perf/summarize.test.mjs
 node scripts/m0/verify-ts6-fixtures.mjs
+node scripts/v1.1/verify-ts6-multiserver.mjs
 .\scripts\release\build-release.ps1
 ```
 
@@ -121,6 +145,12 @@ node scripts/m0/verify-ts6-fixtures.mjs
 | [docs/TASKS.md](docs/TASKS.md) | 任务与里程碑 |
 | [docs/verification/](docs/verification/) | 各阶段验证记录 |
 
+## 反馈与贡献
+
+- [查看版本历史](CHANGELOG.md) · [排查安装、连接与显示问题](docs/FAQ.md)
+- [报告问题或提交建议](https://github.com/yhxglsa2016/Teamspeak-Overlay/issues/new/choose) · [私密报告安全问题](SECURITY.md)
+- [贡献指南](CONTRIBUTING.md) · [社区行为准则](CODE_OF_CONDUCT.md) · [第三方组件说明](THIRD_PARTY_NOTICES.md)
+
 ## 许可证
 
 项目源码采用 [MIT 许可证](LICENSE)。第三方依赖及 SDK 各自适用其许可证。
@@ -133,3 +163,4 @@ node scripts/m0/verify-ts6-fixtures.mjs
 | --- | --- |
 | 2026-12-19 | 新增项目介绍、安装与开发指南、自动化构建和发布流程。 |
 | 2026-12-21 | 新增双服语音与歌词效果预览、设置页实机截图，更新接入、双语、托盘、正式版检查和候选构建说明。 |
+| 2026-12-22 | 增加双语导航、兼容性表、下载和社区入口。 |
